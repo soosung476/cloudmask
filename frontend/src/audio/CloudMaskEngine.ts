@@ -12,16 +12,74 @@ export interface EngineStateSnapshot {
   isPlaying: boolean;
 }
 
+export type EngineAudioState = "running" | "suspended" | "interrupted" | "closed";
+
+/**
+ * Live microphone state of the opt-in local FFT sensor.
+ * - "off":      no microphone stream open (disabled, stopped, or permission denied)
+ * - "starting": getUserMedia requested, permission prompt may be open — mic NOT yet capturing
+ * - "active":   microphone stream open and analysed locally (never recorded / transmitted)
+ */
+export type EngineFftState = "off" | "starting" | "active";
+
+/** Upper bound on how long start() waits for AudioContext.resume() before carrying on. */
+const RESUME_WAIT_MS = 1500;
+
+export interface ApplyStateResult {
+  fftGranted: boolean;
+  audioState: EngineAudioState;
+}
+
+/**
+ * Warm -1dBFS ceiling limiter settings (PRD §3.3 Master Bus).
+ * DynamicsCompressorNode applies automatic makeup gain ((1/fullRangeGain)^0.6), so we compute the
+ * static curve at 0dBFS input and add a calibrated post-trim that lands the ceiling at exactly -1dBFS.
+ */
+const LIMITER = {
+  threshold: -2,
+  knee: 3,
+  ratio: 20,
+  attack: 0.002,
+  release: 0.15,
+  ceilingDb: -1,
+} as const;
+
+function computeLimiterTrimDb(): number {
+  const { threshold, ratio } = LIMITER;
+  // Static output level for a 0dBFS input (well above the knee)
+  const fullRangeOutDb = threshold + (0 - threshold) / ratio;
+  const fullRangeGainDb = fullRangeOutDb; // input is 0dBFS
+  const fullRangeGain = Math.pow(10, fullRangeGainDb / 20);
+  const makeupDb = 20 * Math.log10(Math.pow(1 / fullRangeGain, 0.6));
+  return LIMITER.ceilingDb - (fullRangeOutDb + makeupDb);
+}
+
+/** Pre-limiter headroom so normal programme material sits clean below the threshold. */
+const BUS_HEADROOM_DB = -2;
+
 export class CloudMaskEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  private headroom: GainNode | null = null;
   private limiter: DynamicsCompressorNode | null = null;
+  private ceilingTrim: GainNode | null = null;
   private analyser: AnalyserNode | null = null;
+  private referenceAnalyser: AnalyserNode | null = null;
   private masker: SpaceMasker | null = null;
   private piano: PianoGenerator | null = null;
   private fftSensor: LocalFftSensor | null = null;
   private wakeLock: WakeLockSentinel | null = null;
+  private wakeLockPending = false;
   private manualActiveUntil = 0;
+  private startToken = 0;
+  private disposed = false;
+  private lastAudioState: EngineAudioState | null = null;
+  private audioStateListener: ((state: EngineAudioState) => void) | null = null;
+  private fftState: EngineFftState = "off";
+  private fftStartToken = 0;
+  private fftStateListener: ((state: EngineFftState) => void) | null = null;
+  private visibilityHandler: (() => void) | null = null;
+  private resumeHandler: (() => void) | null = null;
 
   private state: EngineStateSnapshot = {
     spaceMode: "cloud",
@@ -48,53 +106,107 @@ export class CloudMaskEngine {
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.ctx = new AudioCtx();
+      this.ctx = new AudioCtx({ latencyHint: "playback" });
+      const ctx = this.ctx;
 
-      this.masterGain = this.ctx.createGain();
+      this.masterGain = ctx.createGain();
       this.masterGain.gain.value = this.volumeToGain(this.state.masterVolume);
 
-      this.limiter = this.ctx.createDynamicsCompressor();
-      this.limiter.threshold.value = -4;
-      this.limiter.knee.value = 12;
-      this.limiter.ratio.value = 6;
-      this.limiter.attack.value = 0.005;
-      this.limiter.release.value = 0.18;
+      this.headroom = ctx.createGain();
+      this.headroom.gain.value = Math.pow(10, BUS_HEADROOM_DB / 20);
 
-      this.analyser = this.ctx.createAnalyser();
+      this.limiter = ctx.createDynamicsCompressor();
+      this.limiter.threshold.value = LIMITER.threshold;
+      this.limiter.knee.value = LIMITER.knee;
+      this.limiter.ratio.value = LIMITER.ratio;
+      this.limiter.attack.value = LIMITER.attack;
+      this.limiter.release.value = LIMITER.release;
+
+      this.ceilingTrim = ctx.createGain();
+      this.ceilingTrim.gain.value = Math.pow(10, computeLimiterTrimDb() / 20);
+
+      this.analyser = ctx.createAnalyser();
       this.analyser.fftSize = 256;
       this.analyser.smoothingTimeConstant = 0.82;
 
-      this.masterGain.connect(this.limiter);
-      this.limiter.connect(this.analyser);
-      this.analyser.connect(this.ctx.destination);
+      // Dedicated high-resolution tap of exactly what leaves the speakers, for FFT self-compensation
+      this.referenceAnalyser = ctx.createAnalyser();
+      this.referenceAnalyser.fftSize = 2048;
+      this.referenceAnalyser.smoothingTimeConstant = 0.6;
+      this.referenceAnalyser.minDecibels = -120;
+      this.referenceAnalyser.maxDecibels = 0;
 
-      this.masker = new SpaceMasker(this.ctx, this.masterGain);
-      this.piano = new PianoGenerator(this.ctx, this.masterGain, (ev) => {
+      this.masterGain.connect(this.headroom);
+      this.headroom.connect(this.limiter);
+      this.limiter.connect(this.ceilingTrim);
+      this.ceilingTrim.connect(this.analyser);
+      this.ceilingTrim.connect(this.referenceAnalyser);
+      this.analyser.connect(ctx.destination);
+
+      this.masker = new SpaceMasker(ctx, this.masterGain);
+      this.piano = new PianoGenerator(ctx, this.masterGain, (ev) => {
         this.onNoteCallback?.(ev);
       });
-      this.fftSensor = new LocalFftSensor(this.ctx, (boostDb, energy) => {
-        this.masker?.setAdaptiveBoostDb(boostDb);
-        this.onFftCallback?.(boostDb, energy);
-      });
+      this.fftSensor = new LocalFftSensor(
+        ctx,
+        (boostDb, energy) => {
+          this.masker?.setAdaptiveBoostDb(boostDb);
+          this.onFftCallback?.(boostDb, energy);
+        },
+        { referenceAnalyser: this.referenceAnalyser }
+      );
+
+      ctx.addEventListener("statechange", this.handleContextStateChange);
+      this.installLifecycleListeners();
+      this.emitAudioState();
     }
     return this.ctx;
   }
 
   private volumeToGain(volume: number): number {
     const n = Math.max(0, Math.min(100, volume)) / 100;
+    if (n <= 0) return 0.0001;
     return Math.max(0.0001, Math.pow(n, 1.4));
   }
 
+  /**
+   * Unlocks audio inside a user gesture WITHOUT making any sound: creates/resumes the AudioContext,
+   * acquires the Screen Wake Lock and warms the piano sample bank in the background. Used when a
+   * kiosk is tapped while the zone is remotely paused, so a later remote "play" can start audio
+   * (and the screen stays awake) without another tap.
+   */
+  async prepareUnlocked(): Promise<EngineAudioState> {
+    if (this.disposed) return "closed";
+    this.ensureContext(); // synchronous: context is created inside the gesture
+    void this.requestWakeLock();
+    await this.tryResume();
+    void this.piano?.ensureSamplesLoaded();
+    return this.getAudioState();
+  }
+
+  /**
+   * Starts generative playback. Returns as soon as the AudioContext is resumed (or RESUME_WAIT_MS
+   * elapsed): masking and piano start immediately — the piano uses its warm synth voice until the
+   * real samples finish decoding — and the optional microphone sensor starts in the background,
+   * reported through setFftStateListener(). Never blocks on sample fetches or permission prompts.
+   */
   async start(initial?: Partial<EngineStateSnapshot>): Promise<void> {
+    if (this.disposed) return;
     if (initial) {
       this.state = { ...this.state, ...initial };
     }
-    const ctx = this.ensureContext();
-    if (ctx.state === "suspended") {
-      await ctx.resume();
-    }
-
     this.state.isPlaying = true;
+    const token = ++this.startToken;
+    const ctx = this.ensureContext();
+    void this.requestWakeLock();
+    // resume() can stay pending until a user gesture under strict autoplay policies; don't hang on
+    // it — nodes scheduled now start sounding as soon as the context runs (next tap retries resume).
+    await Promise.race([
+      this.tryResume(),
+      new Promise<void>((resolve) => window.setTimeout(resolve, RESUME_WAIT_MS)),
+    ]);
+    if (!this.isStartCurrent(token)) return;
+
     this.masterGain?.gain.setTargetAtTime(
       this.volumeToGain(this.state.masterVolume),
       ctx.currentTime,
@@ -105,16 +217,68 @@ export class CloudMaskEngine {
     this.masker?.setLevel(this.state.maskingLevel, 0.4);
     this.masker?.start();
 
-    await this.piano?.ensureSamplesLoaded();
+    // PianoGenerator.start() itself gives real samples a short head start and falls back to the
+    // synth voice, so there's no need to await the sample bank here.
     this.piano?.setMode(this.state.spaceMode, 0.4);
     this.piano?.setDensity(this.state.pianoDensity);
     this.piano?.start();
 
     if (this.state.fftEnabled) {
-      await this.fftSensor?.start();
+      this.startFftInBackground();
     }
+  }
 
-    await this.requestWakeLock();
+  private isStartCurrent(token: number): boolean {
+    return !this.disposed && this.state.isPlaying && token === this.startToken;
+  }
+
+  /** Opens the mic sensor without blocking the caller; state changes are emitted to the listener. */
+  private startFftInBackground(): void {
+    const sensor = this.fftSensor;
+    if (!sensor) return;
+    if (sensor.isActive) {
+      this.setFftState("active");
+      return;
+    }
+    const token = ++this.fftStartToken;
+    this.setFftState("starting");
+    void sensor
+      .start()
+      .catch(() => false)
+      .then(() => {
+        if (token !== this.fftStartToken) return; // superseded by stopFft()/another start
+        // stop()/disable may have raced the permission prompt
+        if (this.disposed || !this.state.isPlaying || !this.state.fftEnabled) {
+          sensor.stop();
+        }
+        this.setFftState(sensor.isActive ? "active" : "off");
+      });
+  }
+
+  private stopFft(): void {
+    this.fftStartToken++;
+    this.fftSensor?.stop();
+    this.setFftState("off");
+  }
+
+  private setFftState(next: EngineFftState): void {
+    if (next === this.fftState) return;
+    this.fftState = next;
+    this.fftStateListener?.(next);
+  }
+
+  /** Current microphone sensor state (see EngineFftState). */
+  getFftState(): EngineFftState {
+    return this.fftState;
+  }
+
+  /**
+   * Subscribe to microphone sensor state changes. Drives the waiting-room privacy seal, so it is
+   * always truthful about whether a mic is open. Invoked immediately with the current state.
+   */
+  setFftStateListener(cb: ((state: EngineFftState) => void) | null): void {
+    this.fftStateListener = cb;
+    cb?.(this.fftState);
   }
 
   /**
@@ -135,9 +299,7 @@ export class CloudMaskEngine {
    */
   async playManualNote(midi: number, velocity = 0.74): Promise<void> {
     const ctx = this.ensureContext();
-    if (ctx.state === "suspended") {
-      await ctx.resume();
-    }
+    await this.tryResume();
     if (this.masterGain && !this.state.isPlaying) {
       const targetGain = this.volumeToGain(Math.max(this.state.masterVolume, 55));
       this.masterGain.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.02);
@@ -146,33 +308,40 @@ export class CloudMaskEngine {
     await this.piano?.playManualNote(midi, velocity);
   }
 
-  stop(): void {
+  /**
+   * Stops generative playback. By default the Screen Wake Lock is KEPT so a kiosk tablet paused
+   * remotely from the dashboard stays awake (and its WebSocket alive) for a remote resume.
+   * Pass `{ releaseWakeLock: true }` to let the screen sleep. dispose() always releases it.
+   */
+  stop(options?: { releaseWakeLock?: boolean }): void {
     this.state.isPlaying = false;
+    this.startToken++;
     this.masker?.stop();
     this.piano?.stop();
-    this.fftSensor?.stop();
-    this.releaseWakeLock();
+    this.stopFft();
+    if (options?.releaseWakeLock ?? false) {
+      this.releaseWakeLock();
+    }
   }
 
-  async applyState(patch: Partial<EngineStateSnapshot>): Promise<{ fftGranted?: boolean }> {
+  async applyState(patch: Partial<EngineStateSnapshot>): Promise<ApplyStateResult> {
     const prev = { ...this.state };
     this.state = { ...this.state, ...patch };
-    let fftGranted: boolean | undefined;
 
     if (!this.ctx) {
       if (this.state.isPlaying) {
         await this.start(this.state);
       }
-      return { fftGranted };
+      return this.result();
     }
 
     if (patch.isPlaying === true && !prev.isPlaying) {
       await this.start(this.state);
-      return { fftGranted };
+      return this.result();
     }
     if (patch.isPlaying === false && prev.isPlaying) {
       this.stop();
-      return { fftGranted };
+      return this.result();
     }
 
     if (patch.spaceMode && patch.spaceMode !== prev.spaceMode) {
@@ -194,14 +363,17 @@ export class CloudMaskEngine {
     }
     if (patch.fftEnabled !== undefined && patch.fftEnabled !== prev.fftEnabled) {
       if (patch.fftEnabled && this.state.isPlaying) {
-        fftGranted = await this.fftSensor?.start();
+        this.startFftInBackground();
       } else {
-        this.fftSensor?.stop();
-        fftGranted = false;
+        this.stopFft();
       }
     }
 
-    return { fftGranted };
+    return this.result();
+  }
+
+  private result(): ApplyStateResult {
+    return { fftGranted: this.isFftActive(), audioState: this.getAudioState() };
   }
 
   getSpectrumData(target: Uint8Array<ArrayBuffer>): boolean {
@@ -211,29 +383,143 @@ export class CloudMaskEngine {
     return true;
   }
 
-  private async requestWakeLock(): Promise<void> {
+  /** Current AudioContext state ('suspended' before the context exists). */
+  getAudioState(): EngineAudioState {
+    if (!this.ctx) return "suspended";
+    const s = this.ctx.state as string;
+    if (s === "running" || s === "suspended" || s === "interrupted" || s === "closed") {
+      return s;
+    }
+    return "suspended";
+  }
+
+  /** True while the opt-in local microphone speech-band sensor is actively running. */
+  isFftActive(): boolean {
+    return this.fftSensor?.isActive ?? false;
+  }
+
+  /** Subscribe to AudioContext state transitions (e.g., iOS 'interrupted' by a phone call). */
+  setAudioStateListener(cb: ((state: EngineAudioState) => void) | null): void {
+    this.audioStateListener = cb;
+    if (cb && this.ctx) {
+      cb(this.getAudioState());
+    }
+  }
+
+  private emitAudioState(): void {
+    const state = this.getAudioState();
+    if (state === this.lastAudioState) return;
+    this.lastAudioState = state;
+    this.audioStateListener?.(state);
+  }
+
+  private handleContextStateChange = (): void => {
+    this.emitAudioState();
+    const state = this.getAudioState();
+    // Auto-recover from OS/browser suspension while we're supposed to be playing.
+    // (iOS 'interrupted' resolves itself once the interruption ends; resume() is a harmless retry.)
+    if (
+      this.state.isPlaying &&
+      (state === "suspended" || state === "interrupted") &&
+      typeof document !== "undefined" &&
+      !document.hidden
+    ) {
+      void this.tryResume();
+    }
+  };
+
+  private async tryResume(): Promise<boolean> {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state === "closed") return false;
+    if (ctx.state === "running") return true;
     try {
-      if ("wakeLock" in navigator && !this.wakeLock) {
-        this.wakeLock = await navigator.wakeLock.request("screen");
-      }
+      await ctx.resume();
     } catch {
-      // Optional enhancement
+      // Requires a user gesture; the next interaction listener will retry
+    }
+    this.emitAudioState();
+    return (ctx.state as string) === "running";
+  }
+
+  private installLifecycleListeners(): void {
+    if (typeof document === "undefined" || this.visibilityHandler) return;
+
+    this.visibilityHandler = () => {
+      if (document.hidden) return;
+      if (this.state.isPlaying || this.wakeLock !== null) {
+        // Wake Lock is auto-released by the browser when hidden; re-acquire on return
+        void this.requestWakeLock();
+      }
+      if (this.state.isPlaying) {
+        void this.tryResume();
+      }
+    };
+    document.addEventListener("visibilitychange", this.visibilityHandler);
+
+    // If resume() was blocked by autoplay policy, the next touch/click/key unlocks it
+    this.resumeHandler = () => {
+      if (this.state.isPlaying && this.ctx && this.ctx.state !== "running") {
+        void this.tryResume();
+      }
+    };
+    window.addEventListener("pointerdown", this.resumeHandler, { passive: true });
+    window.addEventListener("keydown", this.resumeHandler);
+  }
+
+  private removeLifecycleListeners(): void {
+    if (this.visibilityHandler && typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this.visibilityHandler);
+    }
+    this.visibilityHandler = null;
+    if (this.resumeHandler) {
+      window.removeEventListener("pointerdown", this.resumeHandler);
+      window.removeEventListener("keydown", this.resumeHandler);
+    }
+    this.resumeHandler = null;
+  }
+
+  private async requestWakeLock(): Promise<void> {
+    if (this.disposed || this.wakeLockPending) return;
+    if (this.wakeLock && !this.wakeLock.released) return;
+    if (typeof navigator === "undefined" || !("wakeLock" in navigator)) return;
+    if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+    this.wakeLockPending = true;
+    try {
+      const sentinel = await navigator.wakeLock.request("screen");
+      if (this.disposed) {
+        void sentinel.release();
+        return;
+      }
+      // If the browser auto-releases it (tab hidden / battery saver), `sentinel.released` flips to
+      // true while we keep the reference as a "wanted" marker → re-acquired on visibilitychange.
+      this.wakeLock = sentinel;
+    } catch {
+      // Optional enhancement (unsupported / denied / not visible)
+    } finally {
+      this.wakeLockPending = false;
     }
   }
 
   private releaseWakeLock(): void {
+    const sentinel = this.wakeLock;
+    this.wakeLock = null;
+    if (!sentinel || sentinel.released) return;
     try {
-      void this.wakeLock?.release();
-      this.wakeLock = null;
+      void sentinel.release().catch(() => undefined);
     } catch {
       // Ignore
     }
   }
 
   dispose(): void {
-    this.stop();
+    this.stop({ releaseWakeLock: true });
+    this.disposed = true;
+    this.removeLifecycleListeners();
+    this.audioStateListener = null;
+    this.fftStateListener = null;
     if (this.ctx) {
-      void this.ctx.close();
+      this.ctx.removeEventListener("statechange", this.handleContextStateChange);
+      void this.ctx.close().catch(() => undefined);
       this.ctx = null;
     }
   }

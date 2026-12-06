@@ -2,6 +2,13 @@ export type SpaceMode = "cloud" | "canyon" | "deep_sea" | "blue_sky";
 export type ThemeOverride = "auto" | "light" | "dark";
 export type PlanTier = "trial" | "solo" | "clinic";
 export type BillingCycle = "monthly" | "yearly";
+export type EffectiveTier = "trial" | "solo" | "clinic" | "expired";
+/** Audio state reported by the kiosk heartbeat. */
+export type KioskAudioState = "running" | "locked" | "suspended";
+/** Audio state as stored on the zone (server adds "unknown" before any heartbeat). */
+export type ZoneKioskAudioState = KioskAudioState | "unknown";
+/** Raw AudioContext-level state reported by CloudMaskEngine. */
+export type EngineAudioState = "running" | "suspended" | "interrupted" | "closed";
 
 export interface Clinic {
   id: string;
@@ -38,17 +45,45 @@ export interface Zone {
   is_playing: boolean;
   paired: boolean;
   device_online: boolean;
+  kiosk_audio_state?: ZoneKioskAudioState;
+  kiosk_fft_active?: boolean;
+  /** ISO timestamp of the last server-side change to this zone (used for schedule catch-up). */
+  updated_at?: string;
   schedules: Schedule[];
 }
 
+export type ZonePatch = Partial<{
+  name: string;
+  space_mode: SpaceMode;
+  masking_level: number;
+  piano_density: number;
+  master_volume: number;
+  theme_override: ThemeOverride;
+  fft_enabled: boolean;
+  is_playing: boolean;
+}>;
+
+export type SchedulePayload = {
+  days_of_week: number[];
+  start_time: string;
+  space_mode: SpaceMode;
+  masking_level: number;
+  piano_density: number;
+  is_playing: boolean;
+};
+
+export type SchedulePatch = Partial<SchedulePayload & { is_active: boolean }>;
+
 export interface Subscription {
   plan_tier: PlanTier;
+  effective_tier?: EffectiveTier;
   billing_cycle: BillingCycle;
   status: string;
   max_zones: number;
   trial_ends_at: string | null;
   current_period_end: string | null;
-  has_billing_key: boolean;
+  cancel_at_period_end?: boolean;
+  has_billing_key?: boolean;
   features: {
     custom_branding: boolean;
     schedules: boolean;
@@ -78,6 +113,12 @@ export interface AuthSession {
   plan_tier: string;
 }
 
+/** Response of POST /auth/{login,signup,demo,refresh}. */
+export type AuthResponse = AuthSession;
+
+/** Response of POST /kiosks/register and POST /kiosks/me/refresh-code. */
+export type KioskRegisterResponse = KioskRegisterPayload;
+
 export interface KioskRegisterPayload {
   device_id: string;
   device_token: string;
@@ -95,7 +136,66 @@ export interface KioskBootstrapPayload {
   schedules: Schedule[];
 }
 
-export const SPACE_ORDER: SpaceMode[] = ["cloud", "canyon", "deep_sea", "blue_sky"];
+/* ---------------- WebSocket protocol ---------------- */
+
+export interface CommandUpdateZoneMessage {
+  type: "COMMAND_UPDATE_ZONE";
+  zone_id: string;
+  patch: ZonePatch;
+  request_id?: string;
+}
+
+export interface CommandAckMessage {
+  type: "COMMAND_ACK";
+  request_id?: string;
+  zone_id: string;
+  zone: Zone;
+}
+
+export interface CommandErrorMessage {
+  type: "COMMAND_ERROR";
+  request_id?: string;
+  zone_id?: string;
+  detail: string;
+  code?: string;
+}
+
+export interface DeviceStatusMessage {
+  type: "DEVICE_STATUS";
+  zone_id: string;
+  online: boolean;
+  paired: boolean;
+  is_playing?: boolean;
+  audio_state?: ZoneKioskAudioState;
+  fft_active?: boolean;
+}
+
+export interface StateSyncMessage {
+  type: "STATE_SYNC" | "PAIRING_COMPLETED";
+  zone?: Zone;
+  clinic?: Clinic;
+  schedules?: Schedule[];
+}
+
+export interface KioskHeartbeatMessage {
+  type: "HEARTBEAT";
+  is_playing: boolean;
+  audio_state: KioskAudioState;
+  fft_active: boolean;
+}
+
+export type RemoteServerMessage =
+  | CommandAckMessage
+  | CommandErrorMessage
+  | DeviceStatusMessage
+  | StateSyncMessage;
+
+export type KioskServerMessage =
+  | StateSyncMessage
+  | { type: "UNPAIRED" }
+  | { type: "HEARTBEAT_ACK"; server_time?: string };
+
+export const SPACE_ORDER: SpaceMode[] =["cloud", "canyon", "deep_sea", "blue_sky"];
 
 export interface SpaceVisualSpec {
   mode: SpaceMode;

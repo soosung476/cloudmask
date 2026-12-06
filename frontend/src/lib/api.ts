@@ -1,15 +1,18 @@
 import type {
-  AuthSession,
+  AuthResponse,
   BillingCycle,
   Clinic,
   KioskBootstrapPayload,
-  KioskRegisterPayload,
+  KioskRegisterResponse,
   PaymentLog,
   Schedule,
+  SchedulePatch,
+  SchedulePayload,
   SpaceMode,
   Subscription,
   ThemeOverride,
   Zone,
+  ZonePatch,
 } from "./types";
 
 export function getApiBaseUrl(): string {
@@ -19,52 +22,139 @@ export function getApiBaseUrl(): string {
   return "";
 }
 
+/** Port served by the Next.js dev / standalone server (`next dev`, `next start`, Docker `frontend`). */
+const NEXT_SERVER_PORT = "3000";
+/** Port the FastAPI backend listens on when it is not behind a reverse proxy. */
+const BACKEND_DIRECT_PORT = "8000";
+
+/**
+ * WebSocket base URL resolution:
+ * 1. NEXT_PUBLIC_WS_URL (explicit override, e.g. wss://ws.example.com)
+ * 2. Page served directly by the Next.js server on :3000 — localhost dev, Docker Compose, or a
+ *    LAN tablet opening http://192.168.x.x:3000. Next route handlers cannot proxy WebSocket
+ *    upgrades, so connect straight to the backend on <hostname>:8000.
+ * 3. Otherwise (standard 80/443 behind a reverse proxy that forwards /ws/* to the backend):
+ *    same origin, wss:// on HTTPS so we never produce mixed-content ws:// URLs.
+ */
 export function getWsBaseUrl(): string {
   if (process.env.NEXT_PUBLIC_WS_URL) {
     return process.env.NEXT_PUBLIC_WS_URL.replace(/\/$/, "");
   }
-  if (typeof window !== "undefined") {
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    return `${proto}//${window.location.hostname}:8000`;
+  if (typeof window === "undefined") {
+    return `ws://localhost:${BACKEND_DIRECT_PORT}`;
   }
-  return "ws://localhost:8000";
+  const { protocol, hostname, host, port } = window.location;
+  const wsProto = protocol === "https:" ? "wss:" : "ws:";
+  if (port === NEXT_SERVER_PORT) {
+    // IPv6 literals already carry brackets in `hostname` (e.g. "[::1]").
+    return `${wsProto}//${hostname}:${BACKEND_DIRECT_PORT}`;
+  }
+  return `${wsProto}//${host}`;
 }
 
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  code?: string;
+  constructor(status: number, message: string, code?: string) {
     super(message);
+    this.name = "ApiError";
     this.status = status;
+    this.code = code;
   }
 }
 
-async function request<T>(
-  path: string,
-  options: RequestInit & { token?: string; deviceToken?: string } = {}
-): Promise<T> {
-  const { token, deviceToken, headers, ...rest } = options;
+/** True when the error means "could not reach the server" rather than a server decision. */
+export function isNetworkError(err: unknown): boolean {
+  if (err instanceof ApiError) return err.status === 0 || err.status === 502 || err.status === 503 || err.status === 504;
+  return err instanceof TypeError || (err instanceof DOMException && err.name === "AbortError");
+}
+
+/* ---------------- access-token refresh plumbing ---------------- */
+
+type TokenListener = (session: AuthResponse | null) => void;
+const tokenListeners = new Set<TokenListener>();
+let refreshInFlight: Promise<AuthResponse> | null = null;
+
+/**
+ * Subscribe to access-token rotations performed transparently by the client (401 → refresh →
+ * retry). `null` is emitted when the refresh cookie is gone and the user must log in again.
+ */
+export function onAuthTokenChange(listener: TokenListener): () => void {
+  tokenListeners.add(listener);
+  return () => tokenListeners.delete(listener);
+}
+
+function emitToken(session: AuthResponse | null) {
+  for (const l of tokenListeners) {
+    try {
+      l(session);
+    } catch {
+      // A broken listener must not break the request pipeline.
+    }
+  }
+}
+
+/** Single-flight refresh: concurrent 401s share one POST /auth/refresh. */
+function refreshAccessToken(): Promise<AuthResponse> {
+  if (!refreshInFlight) {
+    refreshInFlight = rawRequest<AuthResponse>("/api/v1/auth/refresh", { method: "POST" })
+      .then((session) => {
+        emitToken(session);
+        return session;
+      })
+      .catch((err) => {
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          emitToken(null);
+        }
+        throw err;
+      })
+      .finally(() => {
+        refreshInFlight = null;
+      });
+  }
+  return refreshInFlight;
+}
+
+type RequestOptions = RequestInit & {
+  token?: string;
+  deviceToken?: string;
+  /** Internal: disables the 401 refresh-and-retry (used for auth endpoints themselves). */
+  skipAuthRefresh?: boolean;
+  timeoutMs?: number;
+};
+
+const DEFAULT_TIMEOUT_MS = 15000;
+
+async function rawRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const { token, deviceToken, headers, timeoutMs = DEFAULT_TIMEOUT_MS, ...rest } = options;
+  delete (rest as { skipAuthRefresh?: boolean }).skipAuthRefresh;
   const mergedHeaders = new Headers(headers);
-  if (!(rest.body instanceof FormData) && !mergedHeaders.has("Content-Type")) {
+  if (rest.body !== undefined && !(rest.body instanceof FormData) && !mergedHeaders.has("Content-Type")) {
     mergedHeaders.set("Content-Type", "application/json");
   }
-  if (token) {
-    mergedHeaders.set("Authorization", `Bearer ${token}`);
-  }
-  if (deviceToken) {
-    mergedHeaders.set("X-Device-Token", deviceToken);
-  }
+  if (!mergedHeaders.has("Accept")) mergedHeaders.set("Accept", "application/json");
+  if (token) mergedHeaders.set("Authorization", `Bearer ${token}`);
+  if (deviceToken) mergedHeaders.set("X-Device-Token", deviceToken);
 
-  const res = await fetch(`${getApiBaseUrl()}${path}`, {
-    ...rest,
-    headers: mergedHeaders,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${getApiBaseUrl()}${path}`, {
+      ...rest,
+      headers: mergedHeaders,
+      credentials: "include",
+      cache: "no-store",
+      signal: rest.signal ?? AbortSignal.timeout(timeoutMs),
+    });
+  } catch {
+    throw new ApiError(0, "서버에 연결할 수 없습니다. 네트워크 상태를 확인해 주세요.", "network_error");
+  }
 
   if (res.status === 204) {
     return undefined as T;
   }
 
   const text = await res.text();
-  let data: { detail?: string } | null = null;
+  let data: { detail?: unknown; code?: string } | null = null;
   if (text) {
     try {
       data = JSON.parse(text);
@@ -73,150 +163,155 @@ async function request<T>(
     }
   }
   if (!res.ok) {
-    throw new ApiError(res.status, data?.detail || "요청을 처리하지 못했습니다.");
+    throw new ApiError(res.status, formatDetail(data?.detail) || "요청을 처리하지 못했습니다.", data?.code);
   }
   return data as T;
 }
 
+function formatDetail(detail: unknown): string {
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    // FastAPI validation errors: [{loc, msg, type}, ...]
+    return detail
+      .map((d) => (d && typeof d === "object" && "msg" in d ? String((d as { msg: unknown }).msg) : ""))
+      .filter(Boolean)
+      .join(" / ");
+  }
+  return "";
+}
+
+/**
+ * Authenticated request with transparent refresh: on 401 for a bearer-token call we refresh the
+ * access token via the HttpOnly cookie once, then retry with the new token.
+ */
+async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  try {
+    return await rawRequest<T>(path, options);
+  } catch (err) {
+    const canRefresh =
+      err instanceof ApiError && err.status === 401 && Boolean(options.token) && !options.skipAuthRefresh;
+    if (!canRefresh) throw err;
+    let fresh: AuthResponse;
+    try {
+      fresh = await refreshAccessToken();
+    } catch {
+      throw err; // surface the original 401
+    }
+    if (options.body instanceof ReadableStream) throw err; // body already consumed
+    return rawRequest<T>(path, { ...options, token: fresh.access_token });
+  }
+}
+
 export const api = {
-  signup(payload: {
-    email: string;
-    password: string;
-    name: string;
-    clinic_name: string;
-    category: string;
-  }) {
-    return request<AuthSession>("/api/v1/auth/signup", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
+  /* ---------- auth ---------- */
+  signup(payload: { email: string; password: string; name: string; clinic_name: string; category: string }) {
+    return rawRequest<AuthResponse>("/api/v1/auth/signup", { method: "POST", body: JSON.stringify(payload) });
   },
   login(payload: { email: string; password: string }) {
-    return request<AuthSession>("/api/v1/auth/login", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
+    return rawRequest<AuthResponse>("/api/v1/auth/login", { method: "POST", body: JSON.stringify(payload) });
   },
   demoLogin() {
-    return request<AuthSession>("/api/v1/auth/demo", { method: "POST" });
+    return rawRequest<AuthResponse>("/api/v1/auth/demo", { method: "POST" });
   },
+  /** Exchanges the HttpOnly refresh cookie for a fresh access token (single-flight). */
+  refreshAuth() {
+    return refreshAccessToken();
+  },
+  /** Revokes the refresh cookie server-side. Never throws. */
+  async logoutAuth(): Promise<void> {
+    try {
+      await rawRequest<void>("/api/v1/auth/logout", { method: "POST", timeoutMs: 5000 });
+    } catch {
+      // Logging out locally must always succeed even if the server is unreachable.
+    }
+  },
+
+  /* ---------- clinic ---------- */
   getClinic(token: string) {
     return request<Clinic>("/api/v1/clinics/me", { token });
   },
-  updateClinic(
-    token: string,
-    payload: Partial<Pick<Clinic, "name" | "category" | "custom_notice" | "default_theme">>
-  ) {
-    return request<Clinic>("/api/v1/clinics/me", {
-      method: "PATCH",
-      token,
-      body: JSON.stringify(payload),
-    });
+  updateClinic(token: string, payload: Partial<Pick<Clinic, "name" | "category" | "custom_notice" | "default_theme">>) {
+    return request<Clinic>("/api/v1/clinics/me", { method: "PATCH", token, body: JSON.stringify(payload) });
   },
   uploadClinicLogo(token: string, file: File) {
     const form = new FormData();
     form.append("file", file);
-    return request<Clinic>("/api/v1/clinics/me/logo", {
-      method: "POST",
-      token,
-      body: form,
-    });
+    return request<Clinic>("/api/v1/clinics/me/logo", { method: "POST", token, body: form, timeoutMs: 30000 });
   },
+  deleteClinicLogo(token: string) {
+    return request<Clinic>("/api/v1/clinics/me/logo", { method: "DELETE", token });
+  },
+
+  /* ---------- zones ---------- */
   listZones(token: string) {
     return request<Zone[]>("/api/v1/zones", { token });
   },
   createZone(token: string, payload: { name: string; space_mode: SpaceMode }) {
-    return request<Zone>("/api/v1/zones", {
-      method: "POST",
-      token,
-      body: JSON.stringify(payload),
-    });
+    return request<Zone>("/api/v1/zones", { method: "POST", token, body: JSON.stringify(payload) });
   },
-  updateZone(
-    token: string,
-    zoneId: string,
-    payload: Partial<{
-      name: string;
-      space_mode: SpaceMode;
-      masking_level: number;
-      piano_density: number;
-      master_volume: number;
-      theme_override: ThemeOverride;
-      fft_enabled: boolean;
-      is_playing: boolean;
-    }>
-  ) {
-    return request<Zone>(`/api/v1/zones/${zoneId}`, {
-      method: "PATCH",
-      token,
-      body: JSON.stringify(payload),
-    });
+  updateZone(token: string, zoneId: string, payload: ZonePatch & { theme_override?: ThemeOverride }) {
+    return request<Zone>(`/api/v1/zones/${zoneId}`, { method: "PATCH", token, body: JSON.stringify(payload) });
   },
   deleteZone(token: string, zoneId: string) {
-    return request<void>(`/api/v1/zones/${zoneId}`, {
-      method: "DELETE",
+    return request<void>(`/api/v1/zones/${zoneId}`, { method: "DELETE", token });
+  },
+  bulkSetPlayback(token: string, isPlaying: boolean) {
+    return request<Zone[]>("/api/v1/zones/bulk/playback", {
+      method: "POST",
       token,
+      body: JSON.stringify({ is_playing: isPlaying }),
     });
   },
+
+  /* ---------- kiosks ---------- */
   registerKiosk(userAgent: string) {
-    return request<KioskRegisterPayload>("/api/v1/kiosks/register", {
+    return rawRequest<KioskRegisterResponse>("/api/v1/kiosks/register", {
       method: "POST",
       body: JSON.stringify({ user_agent: userAgent }),
     });
   },
   pairKiosk(token: string, payload: { pairing_code: string; zone_id: string }) {
-    return request<Zone>("/api/v1/kiosks/pair", {
-      method: "POST",
-      token,
-      body: JSON.stringify(payload),
-    });
+    return request<Zone>("/api/v1/kiosks/pair", { method: "POST", token, body: JSON.stringify(payload) });
   },
   unpairKiosk(token: string, zoneId: string) {
-    return request<Zone>(`/api/v1/kiosks/${zoneId}/unpair`, {
-      method: "POST",
-      token,
-    });
+    return request<Zone>(`/api/v1/kiosks/${zoneId}/unpair`, { method: "POST", token });
   },
   kioskBootstrap(deviceToken: string) {
-    return request<KioskBootstrapPayload>("/api/v1/kiosks/me/bootstrap", {
+    return rawRequest<KioskBootstrapPayload>("/api/v1/kiosks/me/bootstrap", { deviceToken });
+  },
+  refreshKioskCode(deviceToken: string) {
+    return rawRequest<KioskRegisterResponse>("/api/v1/kiosks/me/refresh-code", {
+      method: "POST",
       deviceToken,
     });
   },
-  createSchedule(
-    token: string,
-    zoneId: string,
-    payload: {
-      days_of_week: number[];
-      start_time: string;
-      space_mode: SpaceMode;
-      masking_level: number;
-      piano_density: number;
-      is_playing: boolean;
-    }
-  ) {
+
+  /* ---------- schedules ---------- */
+  createSchedule(token: string, zoneId: string, payload: SchedulePayload) {
     return request<Schedule>(`/api/v1/zones/${zoneId}/schedules`, {
       method: "POST",
       token,
       body: JSON.stringify(payload),
     });
   },
-  deleteSchedule(token: string, zoneId: string, scheduleId: string) {
-    return request<void>(`/api/v1/zones/${zoneId}/schedules/${scheduleId}`, {
-      method: "DELETE",
+  updateSchedule(token: string, zoneId: string, scheduleId: string, patch: SchedulePatch) {
+    return request<Schedule>(`/api/v1/zones/${zoneId}/schedules/${scheduleId}`, {
+      method: "PATCH",
       token,
+      body: JSON.stringify(patch),
     });
   },
+  deleteSchedule(token: string, zoneId: string, scheduleId: string) {
+    return request<void>(`/api/v1/zones/${zoneId}/schedules/${scheduleId}`, { method: "DELETE", token });
+  },
+
+  /* ---------- billing ---------- */
   getSubscription(token: string) {
     return request<Subscription>("/api/v1/billing/subscription", { token });
   },
   issueTossKey(
     token: string,
-    payload: {
-      auth_key: string;
-      customer_key: string;
-      plan_tier: "solo" | "clinic";
-      billing_cycle: BillingCycle;
-    }
+    payload: { auth_key: string; customer_key: string; plan_tier: "solo" | "clinic"; billing_cycle: BillingCycle }
   ) {
     return request<Subscription>("/api/v1/billing/toss/issue-key", {
       method: "POST",
@@ -225,17 +320,10 @@ export const api = {
     });
   },
   changePlan(token: string, payload: { plan_tier: "solo" | "clinic"; billing_cycle: BillingCycle }) {
-    return request<Subscription>("/api/v1/billing/plan", {
-      method: "PATCH",
-      token,
-      body: JSON.stringify(payload),
-    });
+    return request<Subscription>("/api/v1/billing/plan", { method: "PATCH", token, body: JSON.stringify(payload) });
   },
   cancelSubscription(token: string) {
-    return request<Subscription>("/api/v1/billing/cancel", {
-      method: "POST",
-      token,
-    });
+    return request<Subscription>("/api/v1/billing/cancel", { method: "POST", token });
   },
   billingHistory(token: string) {
     return request<PaymentLog[]>("/api/v1/billing/history", { token });

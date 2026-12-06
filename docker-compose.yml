@@ -1,35 +1,69 @@
 services:
   postgres:
     image: postgres:16-alpine
+    restart: unless-stopped
     environment:
-      POSTGRES_USER: cloudmask
-      POSTGRES_PASSWORD: cloudmask_dev_password
-      POSTGRES_DB: cloudmask
+      POSTGRES_USER: ${POSTGRES_USER:-cloudmask}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cloudmask_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-cloudmask}
     ports:
-      - "5432:5432"
+      - "${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
 
   backend:
     build: ./backend
+    restart: unless-stopped
     environment:
-      DATABASE_URL: postgresql+psycopg://cloudmask:cloudmask_dev_password@postgres:5432/cloudmask
-      JWT_SECRET: dev-change-in-production-secret-key
-      CORS_ORIGINS: http://localhost:3000
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://cloudmask:cloudmask_dev_password@postgres:5432/cloudmask}
+      # The container runs `python -m app.migrate` (Alembic upgrade head; legacy create_all
+      # databases are stamped first) before uvicorn starts, so startup create_all is disabled.
+      DB_AUTO_CREATE: "false"
+      JWT_SECRET: ${JWT_SECRET:-dev-change-in-production-secret-key}
+      BILLING_ENCRYPTION_KEY: ${BILLING_ENCRYPTION_KEY:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      ALLOW_DEMO_LOGIN: ${ALLOW_DEMO_LOGIN:-true}
+      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
+      TOSS_MODE: ${TOSS_MODE:-sandbox}
+      TOSS_SECRET_KEY: ${TOSS_SECRET_KEY:-test_sk_cloudmask_sandbox}
+      UPLOAD_DIR: /app/uploads
     ports:
       - "8000:8000"
+    volumes:
+      - uploads:/app/uploads
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4).status == 200 else 1)"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
 
   frontend:
     build: ./frontend
+    restart: unless-stopped
     environment:
       BACKEND_INTERNAL_URL: http://backend:8000
-      NEXT_PUBLIC_WS_URL: ws://localhost:8000
+      NEXT_PUBLIC_WS_URL: ${NEXT_PUBLIC_WS_URL:-ws://localhost:8000}
     ports:
       - "3000:3000"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
 
 volumes:
   pgdata:
+  uploads:

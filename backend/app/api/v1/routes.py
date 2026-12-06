@@ -1,27 +1,53 @@
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+import logging
 import secrets
+from datetime import timedelta
+from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Header, HTTPException, Request, Response, UploadFile, status
+from fastapi.responses import JSONResponse
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.api.deps import get_current_clinic, get_current_kiosk_device, get_current_user
+from app.api.deps import (
+    get_current_clinic,
+    get_current_kiosk_device,
+    get_current_user,
+    load_owned_clinic,
+    require_subscription,
+)
+from app.api.serializers import (  # re-exported for backwards compatibility
+    DEFAULT_NOTICE,
+    broadcast_clinic_zones,
+    broadcast_zone,
+    load_clinic_zones,
+    paired_device_id,
+    serialize_clinic,
+    serialize_schedule,
+    serialize_zone,
+    visible_schedules,
+    zone_sync_payload,
+)
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.ratelimit import enforce_rate_limit, rate_limit
 from app.core.security import (
     create_access_token,
+    create_refresh_token,
+    decode_refresh_token,
+    decrypt_secret,
     encrypt_secret,
     generate_device_token,
     generate_pairing_code,
     hash_device_token,
-    hash_password,
-    verify_password,
+    hash_password_async,
+    verify_password_async,
 )
 from app.models.entities import Clinic, KioskDevice, PaymentLog, Schedule, Subscription, User, Zone, utcnow
 from app.schemas.dto import (
     AuthResponse,
+    BulkPlaybackRequest,
     ClinicOut,
     ClinicUpdate,
     KioskBootstrapResponse,
@@ -33,6 +59,7 @@ from app.schemas.dto import (
     PlanChangeRequest,
     ScheduleCreate,
     ScheduleOut,
+    ScheduleUpdate,
     SignupRequest,
     SubscriptionOut,
     TossIssueKeyRequest,
@@ -40,70 +67,40 @@ from app.schemas.dto import (
     ZoneOut,
     ZoneUpdate,
 )
-from app.services.plans import calculate_charge_krw, get_feature_flags, get_plan_config
+from app.services import toss
+from app.services.billing import (
+    charge_and_start_period,
+    count_zones,
+    customer_key_for,
+    enforce_entitlements,
+    subscription_out,
+)
+from app.services.plans import PAID_TIERS, as_utc, effective_tier, get_plan_config
 from app.ws.manager import ws_manager
+
+__all__ = [
+    "router",
+    "serialize_clinic",
+    "serialize_schedule",
+    "serialize_zone",
+    "zone_sync_payload",
+    "visible_schedules",
+]
+
+logger = logging.getLogger("cloudmask.api")
 
 router = APIRouter(prefix="/api/v1")
 
-
-def _as_utc(dt: datetime | None) -> datetime | None:
-    if dt is None:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt
+PAIRING_CODE_TTL = timedelta(minutes=10)
+TIER_RANK = {"solo": 1, "clinic": 2}
 
 
-def serialize_clinic(clinic: Clinic) -> ClinicOut:
-    return ClinicOut(
-        id=clinic.id,
-        name=clinic.name,
-        category=clinic.category,
-        logo_url=clinic.logo_url,
-        custom_notice=clinic.custom_notice,
-        default_theme=clinic.default_theme,
-        timezone=clinic.timezone,
-    )
+# Backwards-compatible alias (previously defined here)
+_as_utc = as_utc
 
 
-def serialize_schedule(schedule: Schedule) -> ScheduleOut:
-    return ScheduleOut(
-        id=schedule.id,
-        zone_id=schedule.zone_id,
-        days_of_week=list(schedule.days_of_week or []),
-        start_time=schedule.start_time,
-        space_mode=schedule.space_mode,
-        masking_level=schedule.masking_level,
-        piano_density=schedule.piano_density,
-        is_playing=schedule.is_playing,
-        is_active=schedule.is_active,
-    )
-
-
-def serialize_zone(zone: Zone) -> ZoneOut:
-    device = zone.kiosk_device
-    paired = bool(device and device.status == "paired")
-    recently_seen = False
-    if paired and device and device.last_seen_at:
-        last_seen = _as_utc(device.last_seen_at)
-        if last_seen and (utcnow() - last_seen) <= timedelta(seconds=12):
-            recently_seen = True
-    online = bool(paired and device and (ws_manager.is_kiosk_online(device.id) or recently_seen))
-    return ZoneOut(
-        id=zone.id,
-        clinic_id=zone.clinic_id,
-        name=zone.name,
-        space_mode=zone.space_mode,
-        masking_level=zone.masking_level,
-        piano_density=zone.piano_density,
-        master_volume=zone.master_volume,
-        theme_override=zone.theme_override,
-        fft_enabled=zone.fft_enabled,
-        is_playing=zone.is_playing,
-        paired=paired,
-        device_online=online,
-        schedules=[serialize_schedule(s) for s in (zone.schedules or [])],
-    )
+def _tier(clinic: Clinic) -> str:
+    return effective_tier(clinic.subscription)
 
 
 async def _load_zone_full(db: AsyncSession, zone_id: str, clinic_id: str | None = None) -> Zone | None:
@@ -119,18 +116,26 @@ async def _load_zone_full(db: AsyncSession, zone_id: str, clinic_id: str | None 
     return result.scalar_one_or_none()
 
 
+async def _require_zone(db: AsyncSession, zone_id: str, clinic_id: str, detail: str = "존을 찾을 수 없습니다.") -> Zone:
+    zone = await _load_zone_full(db, zone_id, clinic_id)
+    if zone is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
+    return zone
+
+
 async def _create_clinic_account(
     db: AsyncSession,
     email: str,
-    password: str,
+    password_hash: str,
     name: str,
     clinic_name: str,
     category: str = "counseling",
     locale: str = "ko",
-) -> tuple[User, Clinic, Subscription]:
+) -> tuple[User, Clinic, Subscription, Zone]:
+    """Stage a new owner + clinic + trial subscription + default zone. Caller commits."""
     user = User(
         email=email.lower().strip(),
-        password_hash=hash_password(password),
+        password_hash=password_hash,
         name=name.strip(),
         locale=locale,
     )
@@ -141,7 +146,7 @@ async def _create_clinic_account(
         owner_id=user.id,
         name=clinic_name.strip(),
         category=category,
-        custom_notice="대화 프라이버시 음향 보호 중 · 음성 녹음 기능 없음",
+        custom_notice=DEFAULT_NOTICE,
         default_theme="auto",
     )
     db.add(clinic)
@@ -155,6 +160,7 @@ async def _create_clinic_account(
         status="trialing",
         max_zones=trial_cfg.max_zones,
         trial_ends_at=utcnow() + timedelta(days=settings.trial_days),
+        cancel_at_period_end=False,
         toss_customer_key=f"cust_{clinic.id[:12]}",
     )
     db.add(sub)
@@ -173,121 +179,194 @@ async def _create_clinic_account(
     db.add(default_zone)
     await db.flush()
 
-    default_schedule = Schedule(
-        zone_id=default_zone.id,
-        days_of_week=[1, 2, 3, 4, 5],
-        start_time="09:00",
-        space_mode="cloud",
-        masking_level=65,
-        piano_density=55,
-        is_playing=True,
-        is_active=True,
+    db.add(
+        Schedule(
+            zone_id=default_zone.id,
+            days_of_week=[1, 2, 3, 4, 5],
+            start_time="09:00",
+            space_mode="cloud",
+            masking_level=65,
+            piano_density=55,
+            is_playing=True,
+            is_active=True,
+        )
     )
-    db.add(default_schedule)
-    await db.commit()
-    return user, clinic, sub
+    await db.flush()
+    return user, clinic, sub, default_zone
 
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
 
 
+def _set_refresh_cookie(response: Response, user_id: str, clinic_id: str) -> None:
+    response.set_cookie(
+        key=settings.refresh_cookie_name,
+        value=create_refresh_token(user_id, clinic_id),
+        max_age=settings.refresh_token_expire_days * 24 * 3600,
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite=settings.cookie_samesite,
+        path=settings.refresh_cookie_path,
+    )
+
+
+def _clear_refresh_cookie(response: Response) -> None:
+    response.delete_cookie(
+        key=settings.refresh_cookie_name,
+        path=settings.refresh_cookie_path,
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite=settings.cookie_samesite,
+    )
+
+
+def _issue_session(response: Response, user: User, clinic: Clinic) -> AuthResponse:
+    _set_refresh_cookie(response, user.id, clinic.id)
+    sub = clinic.subscription
+    return AuthResponse(
+        access_token=create_access_token(user.id, clinic.id),
+        user_id=user.id,
+        email=user.email,
+        name=user.name,
+        clinic_id=clinic.id,
+        clinic_name=clinic.name,
+        plan_tier=sub.plan_tier if sub else "expired",
+    )
+
+
 @router.post("/auth/signup", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
-async def signup(payload: SignupRequest, db: AsyncSession = Depends(get_db)) -> AuthResponse:
-    existing = await db.execute(select(User).where(User.email == payload.email.lower().strip()))
+async def signup(payload: SignupRequest, response: Response, db: AsyncSession = Depends(get_db)) -> AuthResponse:
+    email = payload.email.lower().strip()
+    existing = await db.execute(select(User.id).where(User.email == email))
     if existing.scalar_one_or_none():
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="이미 가입된 이메일입니다.")
 
-    user, clinic, sub = await _create_clinic_account(
-        db=db,
-        email=payload.email,
-        password=payload.password,
-        name=payload.name,
-        clinic_name=payload.clinic_name,
-        category=payload.category,
-        locale=payload.locale,
-    )
-    token = create_access_token(user.id, clinic.id)
-    return AuthResponse(
-        access_token=token,
-        user_id=user.id,
-        email=user.email,
-        name=user.name,
-        clinic_id=clinic.id,
-        clinic_name=clinic.name,
-        plan_tier=sub.plan_tier,
-    )
+    password_hash = await hash_password_async(payload.password)
+    try:
+        user, clinic, _sub, _zone = await _create_clinic_account(
+            db=db,
+            email=email,
+            password_hash=password_hash,
+            name=payload.name,
+            clinic_name=payload.clinic_name,
+            category=payload.category,
+            locale=payload.locale,
+        )
+        await db.commit()
+    except IntegrityError:
+        # Lost a race against a concurrent signup with the same email.
+        await db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="이미 가입된 이메일입니다.")
+
+    clinic = await load_owned_clinic(db, user.id)
+    if clinic is None:  # pragma: no cover - just created
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="계정 생성에 실패했습니다.")
+    return _issue_session(response, user, clinic)
 
 
-@router.post("/auth/login", response_model=AuthResponse)
-async def login(payload: LoginRequest, db: AsyncSession = Depends(get_db)) -> AuthResponse:
-    result = await db.execute(select(User).where(User.email == payload.email.lower().strip()))
+@router.post(
+    "/auth/login",
+    response_model=AuthResponse,
+    dependencies=[Depends(rate_limit("login", "rate_limit_login"))],
+)
+async def login(payload: LoginRequest, response: Response, db: AsyncSession = Depends(get_db)) -> AuthResponse:
+    email = payload.email.lower().strip()
+    # The per-IP bucket (dependency above) misses brute force through a shared proxy IP or from
+    # rotating IPs, so every attempt also counts against a per-account bucket.
+    enforce_rate_limit(f"login_email:{email}", "rate_limit_login_email")
+    result = await db.execute(select(User).where(User.email == email))
     user = result.scalar_one_or_none()
-    if not user or not verify_password(payload.password, user.password_hash):
+    valid = await verify_password_async(payload.password, user.password_hash if user else None)
+    if not user or not valid:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="이메일 또는 비밀번호가 올바르지 않습니다.")
 
-    clinic_res = await db.execute(
-        select(Clinic).options(selectinload(Clinic.subscription)).where(Clinic.owner_id == user.id)
-    )
-    clinic = clinic_res.scalar_one()
-    plan_tier = clinic.subscription.plan_tier if clinic.subscription else "solo"
-    token = create_access_token(user.id, clinic.id)
-    return AuthResponse(
-        access_token=token,
-        user_id=user.id,
-        email=user.email,
-        name=user.name,
-        clinic_id=clinic.id,
-        clinic_name=clinic.name,
-        plan_tier=plan_tier,
-    )
+    clinic = await load_owned_clinic(db, user.id)
+    if clinic is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="등록된 공간 정보가 없습니다.")
+    return _issue_session(response, user, clinic)
+
+
+DEMO_EMAIL = "demo@maumgyeol.kr"
 
 
 @router.post("/auth/demo", response_model=AuthResponse)
-async def demo_login(db: AsyncSession = Depends(get_db)) -> AuthResponse:
+async def demo_login(response: Response, db: AsyncSession = Depends(get_db)) -> AuthResponse:
     """One-click demo account for rapid evaluation of remote control and kiosk pairing."""
-    demo_email = "demo@maumgyeol.kr"
-    result = await db.execute(select(User).where(User.email == demo_email))
+    if not settings.allow_demo_login:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="데모 로그인이 비활성화되어 있습니다.")
+
+    result = await db.execute(select(User).where(User.email == DEMO_EMAIL))
     user = result.scalar_one_or_none()
     if not user:
-        user, clinic, sub = await _create_clinic_account(
-            db=db,
-            email=demo_email,
-            password="demo-password-2026",
-            name="김서연 원장",
-            clinic_name="마음결 심리상담센터",
-            category="counseling",
-        )
-        zone2 = Zone(
-            clinic_id=clinic.id,
-            name="1번 상담실 문 앞",
-            space_mode="canyon",
-            masking_level=78,
-            piano_density=45,
-            master_volume=70,
-            theme_override="auto",
-            fft_enabled=False,
-            is_playing=True,
-        )
-        db.add(zone2)
-        await db.commit()
-        plan_tier = sub.plan_tier
-    else:
-        clinic_res = await db.execute(
-            select(Clinic).options(selectinload(Clinic.subscription)).where(Clinic.owner_id == user.id)
-        )
-        clinic = clinic_res.scalar_one()
-        plan_tier = clinic.subscription.plan_tier if clinic.subscription else "trial"
+        # Random, never-disclosed password: the demo account is reachable only via this endpoint.
+        password_hash = await hash_password_async(secrets.token_urlsafe(24))
+        try:
+            user, clinic, _sub, _zone = await _create_clinic_account(
+                db=db,
+                email=DEMO_EMAIL,
+                password_hash=password_hash,
+                name="김서연 원장",
+                clinic_name="마음결 심리상담센터",
+                category="counseling",
+            )
+            db.add(
+                Zone(
+                    clinic_id=clinic.id,
+                    name="1번 상담실 문 앞",
+                    space_mode="canyon",
+                    masking_level=78,
+                    piano_density=45,
+                    master_volume=70,
+                    theme_override="auto",
+                    fft_enabled=False,
+                    is_playing=True,
+                )
+            )
+            await db.commit()
+        except IntegrityError:
+            # Another request created the demo account concurrently.
+            await db.rollback()
+            result = await db.execute(select(User).where(User.email == DEMO_EMAIL))
+            user = result.scalar_one_or_none()
+            if not user:
+                raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="잠시 후 다시 시도해 주세요.")
 
-    token = create_access_token(user.id, clinic.id)
-    return AuthResponse(
-        access_token=token,
-        user_id=user.id,
-        email=user.email,
-        name=user.name,
-        clinic_id=clinic.id,
-        clinic_name=clinic.name,
-        plan_tier=plan_tier,
-    )
+    clinic = await load_owned_clinic(db, user.id)
+    if clinic is None:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="데모 공간을 준비하지 못했습니다.")
+    return _issue_session(response, user, clinic)
+
+
+def _refresh_rejected(detail: str) -> JSONResponse:
+    res = JSONResponse(status_code=status.HTTP_401_UNAUTHORIZED, content={"detail": detail})
+    _clear_refresh_cookie(res)
+    return res
+
+
+@router.post("/auth/refresh", response_model=AuthResponse)
+async def refresh_session(request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    token = request.cookies.get(settings.refresh_cookie_name)
+    if not token:
+        return _refresh_rejected("세션이 만료되었습니다. 다시 로그인해 주세요.")
+    payload = decode_refresh_token(token)
+    if not payload or not payload.get("sub"):
+        return _refresh_rejected("유효하지 않은 세션입니다. 다시 로그인해 주세요.")
+
+    result = await db.execute(select(User).where(User.id == payload["sub"]))
+    user = result.scalar_one_or_none()
+    if not user:
+        return _refresh_rejected("사용자를 찾을 수 없습니다.")
+    clinic = await load_owned_clinic(db, user.id)
+    if clinic is None:
+        return _refresh_rejected("등록된 공간 정보가 없습니다.")
+    return _issue_session(response, user, clinic)
+
+
+@router.post("/auth/logout", status_code=status.HTTP_204_NO_CONTENT)
+async def logout() -> Response:
+    res = Response(status_code=status.HTTP_204_NO_CONTENT)
+    _clear_refresh_cookie(res)
+    return res
 
 
 @router.get("/auth/me")
@@ -298,7 +377,8 @@ async def auth_me(
     return {
         "user": {"id": user.id, "email": user.email, "name": user.name, "locale": user.locale},
         "clinic": serialize_clinic(clinic).model_dump(),
-        "plan_tier": clinic.subscription.plan_tier if clinic.subscription else "solo",
+        "plan_tier": clinic.subscription.plan_tier if clinic.subscription else "expired",
+        "effective_tier": _tier(clinic),
     }
 
 
@@ -316,44 +396,85 @@ async def update_clinic(
     clinic: Clinic = Depends(get_current_clinic),
     db: AsyncSession = Depends(get_db),
 ) -> ClinicOut:
-    plan_tier = clinic.subscription.plan_tier if clinic.subscription else "solo"
-    plan_cfg = get_plan_config(plan_tier)
+    tier = _tier(clinic)
 
+    # custom_notice: omitted/null → untouched; "" (or whitespace) → cleared back to the default.
+    notice_given = payload.custom_notice is not None
+    new_notice = ((payload.custom_notice or "").strip() or None) if notice_given else clinic.custom_notice
+    notice_changes_to_custom = (
+        notice_given and new_notice is not None and new_notice not in (clinic.custom_notice, DEFAULT_NOTICE)
+    )
+    # Only *setting a new custom text* is a premium feature; saving the name/theme with the
+    # notice omitted or unchanged, or clearing it, works on every tier.
+    if notice_changes_to_custom and not get_plan_config(tier).custom_branding:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="안심 디스플레이 문구 커스텀은 Clinic 플랜에서 지원됩니다.",
+        )
     if payload.name is not None:
         clinic.name = payload.name.strip()
     if payload.category is not None:
         clinic.category = payload.category
     if payload.default_theme is not None:
         clinic.default_theme = payload.default_theme
-    if payload.custom_notice is not None:
-        if not plan_cfg.custom_branding:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="안심 디스플레이 문구 커스텀은 Clinic 플랜에서 지원됩니다.",
-            )
-        clinic.custom_notice = payload.custom_notice.strip()
+    if notice_given:
+        clinic.custom_notice = new_notice
 
     await db.commit()
-    await db.refresh(clinic)
-
-    # Push updated branding to all paired kiosks
-    zones_res = await db.execute(
-        select(Zone)
-        .options(selectinload(Zone.kiosk_device), selectinload(Zone.schedules))
-        .where(Zone.clinic_id == clinic.id)
-    )
-    clinic_out = serialize_clinic(clinic).model_dump()
-    for z in zones_res.scalars().all():
-        device_id = z.kiosk_device.id if (z.kiosk_device and z.kiosk_device.status == "paired") else None
-        await ws_manager.broadcast_zone_state(
-            clinic.id,
-            device_id,
-            serialize_zone(z).model_dump(),
-            clinic_out,
-            [serialize_schedule(s).model_dump() for s in z.schedules],
-        )
-
+    await broadcast_clinic_zones(db, clinic, tier)
     return serialize_clinic(clinic)
+
+
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+JPEG_MAGIC = b"\xff\xd8\xff"
+
+
+def _detect_image_ext(data: bytes) -> str | None:
+    if data.startswith(PNG_MAGIC):
+        return ".png"
+    if data.startswith(JPEG_MAGIC):
+        return ".jpg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    return None
+
+
+def _uploads_root() -> Path:
+    return Path(settings.upload_dir).resolve()
+
+
+def _delete_logo_file(logo_url: str | None) -> None:
+    """Remove a previously uploaded logo, refusing anything outside the uploads directory."""
+    if not logo_url or not logo_url.startswith("/uploads/"):
+        return
+    name = logo_url[len("/uploads/"):]
+    if not name or "/" in name or "\\" in name or name.startswith("."):
+        return
+    root = _uploads_root()
+    path = (root / name).resolve()
+    if path.parent != root:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("Failed to delete old logo %s", path)
+
+
+async def _read_upload_capped(file: UploadFile, limit: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(64 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail="로고 파일은 2MB 이하만 지원합니다.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @router.post("/clinics/me/logo", response_model=ClinicOut)
@@ -362,30 +483,58 @@ async def upload_clinic_logo(
     clinic: Clinic = Depends(get_current_clinic),
     db: AsyncSession = Depends(get_db),
 ) -> ClinicOut:
-    plan_tier = clinic.subscription.plan_tier if clinic.subscription else "solo"
-    if not get_plan_config(plan_tier).custom_branding:
+    tier = _tier(clinic)
+    if not get_plan_config(tier).custom_branding:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="병원 로고 커스텀은 Clinic 플랜에서 지원됩니다.",
         )
 
-    allowed_exts = {".png", ".jpg", ".jpeg", ".webp", ".svg"}
-    ext = Path(file.filename or "logo.png").suffix.lower()
-    if ext not in allowed_exts:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="PNG, JPG, WEBP, SVG 이미지만 업로드 가능합니다.")
+    filename = (file.filename or "").lower()
+    content_type = (file.content_type or "").lower()
+    if filename.endswith((".svg", ".svgz")) or "svg" in content_type:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="보안상 SVG 로고는 지원하지 않습니다. PNG, JPG, WEBP 이미지를 업로드해 주세요.",
+        )
 
-    content = await file.read()
-    if len(content) > 2 * 1024 * 1024:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="로고 파일은 2MB 이하만 지원합니다.")
+    content = await _read_upload_capped(file, settings.max_logo_bytes)
+    ext = _detect_image_ext(content)
+    if ext is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="PNG, JPG, WEBP 이미지만 업로드 가능합니다.",
+        )
 
-    upload_dir = Path(settings.upload_dir)
+    upload_dir = _uploads_root()
     upload_dir.mkdir(parents=True, exist_ok=True)
-    filename = f"clinic_{clinic.id}_{secrets.token_hex(4)}{ext}"
-    (upload_dir / filename).write_bytes(content)
+    new_name = f"clinic_{clinic.id}_{secrets.token_hex(8)}{ext}"
+    (upload_dir / new_name).write_bytes(content)
 
-    clinic.logo_url = f"/uploads/{filename}"
+    previous = clinic.logo_url
+    clinic.logo_url = f"/uploads/{new_name}"
+    try:
+        await db.commit()
+    except Exception:
+        (upload_dir / new_name).unlink(missing_ok=True)
+        raise
+    if previous != clinic.logo_url:
+        _delete_logo_file(previous)
+
+    await broadcast_clinic_zones(db, clinic, tier)
+    return serialize_clinic(clinic)
+
+
+@router.delete("/clinics/me/logo", response_model=ClinicOut)
+async def delete_clinic_logo(
+    clinic: Clinic = Depends(get_current_clinic),
+    db: AsyncSession = Depends(get_db),
+) -> ClinicOut:
+    previous = clinic.logo_url
+    clinic.logo_url = None
     await db.commit()
-    await db.refresh(clinic)
+    _delete_logo_file(previous)
+    await broadcast_clinic_zones(db, clinic, _tier(clinic))
     return serialize_clinic(clinic)
 
 
@@ -397,13 +546,8 @@ async def list_zones(
     clinic: Clinic = Depends(get_current_clinic),
     db: AsyncSession = Depends(get_db),
 ) -> list[ZoneOut]:
-    res = await db.execute(
-        select(Zone)
-        .options(selectinload(Zone.kiosk_device), selectinload(Zone.schedules))
-        .where(Zone.clinic_id == clinic.id)
-        .order_by(Zone.name.asc())
-    )
-    return [serialize_zone(z) for z in res.scalars().all()]
+    tier = _tier(clinic)
+    return [serialize_zone(z, tier) for z in await load_clinic_zones(db, clinic.id)]
 
 
 @router.post("/zones", response_model=ZoneOut, status_code=status.HTTP_201_CREATED)
@@ -412,15 +556,16 @@ async def create_zone(
     clinic: Clinic = Depends(get_current_clinic),
     db: AsyncSession = Depends(get_db),
 ) -> ZoneOut:
-    sub = clinic.subscription
-    max_zones = sub.max_zones if sub else 1
-    existing_res = await db.execute(select(Zone).where(Zone.clinic_id == clinic.id))
-    current_count = len(existing_res.scalars().all())
+    tier = _tier(clinic)
+    max_zones = get_plan_config(tier).max_zones
+    current_count = await count_zones(db, clinic.id)
     if current_count >= max_zones:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"현재 플랜은 최대 {max_zones}개 공간까지 지원합니다. Clinic 플랜으로 업그레이드해 주세요.",
+        detail = (
+            "구독이 만료되어 공간을 추가할 수 없습니다. 플랜을 갱신해 주세요."
+            if tier == "expired"
+            else f"현재 플랜은 최대 {max_zones}개 공간까지 지원합니다. Clinic 플랜으로 업그레이드해 주세요."
         )
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
 
     zone = Zone(
         clinic_id=clinic.id,
@@ -436,9 +581,26 @@ async def create_zone(
     db.add(zone)
     await db.commit()
 
-    full_zone = await _load_zone_full(db, zone.id, clinic.id)
-    assert full_zone is not None
-    return serialize_zone(full_zone)
+    full_zone = await _require_zone(db, zone.id, clinic.id)
+    return serialize_zone(full_zone, tier)
+
+
+@router.post("/zones/bulk/playback", response_model=list[ZoneOut])
+async def bulk_playback(
+    payload: BulkPlaybackRequest,
+    clinic: Clinic = Depends(get_current_clinic),
+    db: AsyncSession = Depends(get_db),
+) -> list[ZoneOut]:
+    tier = _tier(clinic)
+    zones = await load_clinic_zones(db, clinic.id)
+    for zone in zones:
+        zone.is_playing = payload.is_playing
+    await db.commit()
+
+    zones = await load_clinic_zones(db, clinic.id)
+    for zone in zones:
+        await broadcast_zone(clinic, zone, tier)
+    return [serialize_zone(z, tier) for z in zones]
 
 
 @router.patch("/zones/{zone_id}", response_model=ZoneOut)
@@ -448,35 +610,22 @@ async def update_zone(
     clinic: Clinic = Depends(get_current_clinic),
     db: AsyncSession = Depends(get_db),
 ) -> ZoneOut:
-    zone = await _load_zone_full(db, zone_id, clinic.id)
-    if not zone:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="존을 찾을 수 없습니다.")
+    zone = await _require_zone(db, zone_id, clinic.id)
 
-    plan_tier = clinic.subscription.plan_tier if clinic.subscription else "solo"
-    if payload.fft_enabled is True and not get_plan_config(plan_tier).local_fft:
+    tier = _tier(clinic)
+    if payload.fft_enabled is True and not get_plan_config(tier).local_fft:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="선택적 로컬 FFT 감응 모드는 Clinic 플랜에서 지원됩니다.",
         )
 
-    updates = payload.model_dump(exclude_unset=True)
-    for field, value in updates.items():
+    for field, value in payload.changes().items():
         setattr(zone, field, value)
     await db.commit()
 
-    zone = await _load_zone_full(db, zone_id, clinic.id)
-    assert zone is not None
-    zone_out = serialize_zone(zone)
-    device_id = zone.kiosk_device.id if (zone.kiosk_device and zone.kiosk_device.status == "paired") else None
-
-    await ws_manager.broadcast_zone_state(
-        clinic.id,
-        device_id,
-        zone_out.model_dump(),
-        serialize_clinic(clinic).model_dump(),
-        [serialize_schedule(s).model_dump() for s in zone.schedules],
-    )
-    return zone_out
+    zone = await _require_zone(db, zone_id, clinic.id)
+    await broadcast_zone(clinic, zone, tier)
+    return serialize_zone(zone, tier)
 
 
 @router.delete("/zones/{zone_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -485,70 +634,142 @@ async def delete_zone(
     clinic: Clinic = Depends(get_current_clinic),
     db: AsyncSession = Depends(get_db),
 ) -> None:
-    zone = await _load_zone_full(db, zone_id, clinic.id)
-    if not zone:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="존을 찾을 수 없습니다.")
+    zone = await _require_zone(db, zone_id, clinic.id)
 
+    revoked_device_id: str | None = None
     if zone.kiosk_device:
-        device_id = zone.kiosk_device.id
+        revoked_device_id = zone.kiosk_device.id
         zone.kiosk_device.status = "revoked"
         zone.kiosk_device.zone_id = None
-        await ws_manager.notify_unpaired(device_id, clinic.id, zone.id)
+        zone.kiosk_device.pairing_code = None
+        zone.kiosk_device.pairing_expires_at = None
 
     await db.delete(zone)
     await db.commit()
+    if revoked_device_id:
+        await ws_manager.notify_unpaired(revoked_device_id, clinic.id, zone_id)
 
 
 # ── Kiosk Zero-Login Pairing ──────────────────────────────────────────────────
 
 
-@router.post("/kiosks/register", response_model=KioskRegisterResponse, status_code=status.HTTP_201_CREATED)
+async def _allocate_pairing_code(db: AsyncSession, device: KioskDevice | None = None) -> str:
+    """Pick an unused 6-digit code. Stale codes (expired / non-unpaired holders) are reclaimed."""
+    now = utcnow()
+    for _ in range(25):
+        code = generate_pairing_code()
+        res = await db.execute(select(KioskDevice).where(KioskDevice.pairing_code == code))
+        holder = res.scalar_one_or_none()
+        if holder is None:
+            return code
+        if device is not None and holder.id == device.id:
+            continue  # force a different code on refresh
+        holder_exp = as_utc(holder.pairing_expires_at)
+        if holder.status != "unpaired" or holder_exp is None or holder_exp < now:
+            holder.pairing_code = None
+            holder.pairing_expires_at = None
+            await db.flush()
+            return code
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="페어링 코드를 생성하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+    )
+
+
+@router.post(
+    "/kiosks/register",
+    response_model=KioskRegisterResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit("kiosk_register", "rate_limit_register"))],
+)
 async def register_kiosk(
     payload: KioskRegisterRequest,
     db: AsyncSession = Depends(get_db),
 ) -> KioskRegisterResponse:
-    raw_token = generate_device_token()
-    code = generate_pairing_code()
-    for _ in range(5):
-        exists = await db.execute(select(KioskDevice).where(KioskDevice.pairing_code == code))
-        if not exists.scalar_one_or_none():
-            break
-        code = generate_pairing_code()
-
-    expires_at = utcnow() + timedelta(minutes=10)
-    device = KioskDevice(
-        device_token_hash=hash_device_token(raw_token),
-        pairing_code=code,
-        pairing_expires_at=expires_at,
-        status="unpaired",
-        user_agent=payload.user_agent,
-        last_seen_at=utcnow(),
+    for _attempt in range(3):
+        raw_token = generate_device_token()
+        code = await _allocate_pairing_code(db)
+        expires_at = utcnow() + PAIRING_CODE_TTL
+        device = KioskDevice(
+            device_token_hash=hash_device_token(raw_token),
+            pairing_code=code,
+            pairing_expires_at=expires_at,
+            status="unpaired",
+            user_agent=payload.user_agent,
+            last_seen_at=utcnow(),
+        )
+        db.add(device)
+        try:
+            await db.commit()
+        except IntegrityError:
+            await db.rollback()  # concurrent request grabbed the same code
+            continue
+        return KioskRegisterResponse(
+            device_id=device.id,
+            device_token=raw_token,
+            pairing_code=code,
+            pairing_expires_at=expires_at,
+        )
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="페어링 코드를 생성하지 못했습니다. 잠시 후 다시 시도해 주세요.",
     )
-    db.add(device)
-    await db.commit()
-    await db.refresh(device)
 
-    return KioskRegisterResponse(
-        device_id=device.id,
-        device_token=raw_token,
-        pairing_code=code,
-        pairing_expires_at=expires_at,
+
+@router.post(
+    "/kiosks/me/refresh-code",
+    response_model=KioskRegisterResponse,
+    dependencies=[Depends(rate_limit("kiosk_register", "rate_limit_register"))],
+)
+async def refresh_pairing_code(
+    device: KioskDevice = Depends(get_current_kiosk_device),
+    x_device_token: str | None = Header(default=None, alias="X-Device-Token"),
+    db: AsyncSession = Depends(get_db),
+) -> KioskRegisterResponse:
+    raw_token = x_device_token or ""  # already validated by get_current_kiosk_device
+    if device.status != "unpaired":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="이미 연결된 기기입니다.")
+    device_id = device.id
+    for _attempt in range(3):
+        code = await _allocate_pairing_code(db, device)
+        expires_at = utcnow() + PAIRING_CODE_TTL
+        device.pairing_code = code
+        device.pairing_expires_at = expires_at
+        device.last_seen_at = utcnow()
+        try:
+            await db.commit()
+        except IntegrityError:
+            await db.rollback()
+            res = await db.execute(select(KioskDevice).where(KioskDevice.id == device_id))
+            device = res.scalar_one()
+            continue
+        return KioskRegisterResponse(
+            device_id=device.id,
+            device_token=raw_token,
+            pairing_code=code,
+            pairing_expires_at=expires_at,
+        )
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="페어링 코드를 생성하지 못했습니다. 잠시 후 다시 시도해 주세요.",
     )
 
 
-@router.post("/kiosks/pair", response_model=ZoneOut)
+@router.post(
+    "/kiosks/pair",
+    response_model=ZoneOut,
+    dependencies=[Depends(rate_limit("kiosk_pair", "rate_limit_pair"))],
+)
 async def pair_kiosk(
     payload: KioskPairRequest,
     clinic: Clinic = Depends(get_current_clinic),
     db: AsyncSession = Depends(get_db),
 ) -> ZoneOut:
-    zone = await _load_zone_full(db, payload.zone_id, clinic.id)
-    if not zone:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="연결할 존을 찾을 수 없습니다.")
+    zone = await _require_zone(db, payload.zone_id, clinic.id, "연결할 존을 찾을 수 없습니다.")
 
     dev_res = await db.execute(
         select(KioskDevice).where(
-            KioskDevice.pairing_code == payload.pairing_code.strip(),
+            KioskDevice.pairing_code == payload.pairing_code,
             KioskDevice.status == "unpaired",
         )
     )
@@ -556,37 +777,43 @@ async def pair_kiosk(
     if not device:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="유효하지 않은 6자리 페어링 코드입니다.")
 
-    expires_at = _as_utc(device.pairing_expires_at)
-    if expires_at and expires_at < utcnow():
+    expires_at = as_utc(device.pairing_expires_at)
+    if expires_at is None or expires_at < utcnow():
         raise HTTPException(status_code=status.HTTP_410_GONE, detail="페어링 코드가 만료되었습니다. 태블릿을 새로고침해 주세요.")
 
-    # Revoke previous device paired to this zone if present
+    # Revoke the device previously paired to this zone, if any.
+    old_device_id: str | None = None
     if zone.kiosk_device and zone.kiosk_device.id != device.id:
-        old_id = zone.kiosk_device.id
+        old_device_id = zone.kiosk_device.id
         zone.kiosk_device.status = "revoked"
         zone.kiosk_device.zone_id = None
         await db.flush()
-        await ws_manager.notify_unpaired(old_id, clinic.id, zone.id)
 
     device.zone_id = zone.id
     device.status = "paired"
     device.pairing_code = None
     device.pairing_expires_at = None
     device.last_seen_at = utcnow()
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="다른 요청이 먼저 처리되었습니다. 다시 시도해 주세요.")
 
-    zone = await _load_zone_full(db, zone.id, clinic.id)
-    assert zone is not None
-    zone_out = serialize_zone(zone)
+    if old_device_id:
+        await ws_manager.notify_unpaired(old_device_id, clinic.id, zone.id)
 
+    tier = _tier(clinic)
+    zone = await _require_zone(db, zone.id, clinic.id)
+    payload_out = zone_sync_payload(clinic, zone, tier)
     await ws_manager.notify_pairing_completed(
         device_id=device.id,
         clinic_id=clinic.id,
-        zone_payload=zone_out.model_dump(),
-        clinic_payload=serialize_clinic(clinic).model_dump(),
-        schedules_payload=[serialize_schedule(s).model_dump() for s in zone.schedules],
+        zone_payload=payload_out["zone"],
+        clinic_payload=payload_out["clinic"],
+        schedules_payload=payload_out["schedules"],
     )
-    return zone_out
+    return serialize_zone(zone, tier)
 
 
 @router.post("/kiosks/{zone_id}/unpair", response_model=ZoneOut)
@@ -595,9 +822,7 @@ async def unpair_kiosk(
     clinic: Clinic = Depends(get_current_clinic),
     db: AsyncSession = Depends(get_db),
 ) -> ZoneOut:
-    zone = await _load_zone_full(db, zone_id, clinic.id)
-    if not zone:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="존을 찾을 수 없습니다.")
+    zone = await _require_zone(db, zone_id, clinic.id)
 
     if zone.kiosk_device:
         old_id = zone.kiosk_device.id
@@ -606,9 +831,8 @@ async def unpair_kiosk(
         await db.commit()
         await ws_manager.notify_unpaired(old_id, clinic.id, zone.id)
 
-    zone = await _load_zone_full(db, zone_id, clinic.id)
-    assert zone is not None
-    return serialize_zone(zone)
+    zone = await _require_zone(db, zone_id, clinic.id)
+    return serialize_zone(zone, _tier(clinic))
 
 
 @router.get("/kiosks/me/bootstrap", response_model=KioskBootstrapResponse)
@@ -631,18 +855,40 @@ async def kiosk_bootstrap(
     if not zone:
         return KioskBootstrapResponse(paired=False, device_id=device.id)
 
-    clinic_res = await db.execute(select(Clinic).where(Clinic.id == zone.clinic_id))
+    clinic_res = await db.execute(
+        select(Clinic).options(selectinload(Clinic.subscription)).where(Clinic.id == zone.clinic_id)
+    )
     clinic = clinic_res.scalar_one()
+    tier = _tier(clinic)
+    zone_out = serialize_zone(zone, tier)
     return KioskBootstrapResponse(
         paired=True,
         device_id=device.id,
-        zone=serialize_zone(zone),
-        clinic=serialize_clinic(clinic),
-        schedules=[serialize_schedule(s) for s in zone.schedules],
+        zone=zone_out,
+        clinic=serialize_clinic(clinic, tier),
+        schedules=zone_out.schedules,
     )
 
 
 # ── Schedules ─────────────────────────────────────────────────────────────────
+
+
+def _require_schedule_feature(clinic: Clinic) -> str:
+    tier = _tier(clinic)
+    if not get_plan_config(tier).schedules:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="영업시간 자동 스케줄러는 Clinic 플랜에서 지원됩니다.",
+        )
+    return tier
+
+
+async def _require_schedule(db: AsyncSession, zone: Zone, schedule_id: str) -> Schedule:
+    res = await db.execute(select(Schedule).where(Schedule.id == schedule_id, Schedule.zone_id == zone.id))
+    schedule = res.scalar_one_or_none()
+    if not schedule:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="스케줄을 찾을 수 없습니다.")
+    return schedule
 
 
 @router.get("/zones/{zone_id}/schedules", response_model=list[ScheduleOut])
@@ -651,9 +897,7 @@ async def list_schedules(
     clinic: Clinic = Depends(get_current_clinic),
     db: AsyncSession = Depends(get_db),
 ) -> list[ScheduleOut]:
-    zone = await _load_zone_full(db, zone_id, clinic.id)
-    if not zone:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="존을 찾을 수 없습니다.")
+    zone = await _require_zone(db, zone_id, clinic.id)
     return [serialize_schedule(s) for s in zone.schedules]
 
 
@@ -664,41 +908,40 @@ async def create_schedule(
     clinic: Clinic = Depends(get_current_clinic),
     db: AsyncSession = Depends(get_db),
 ) -> ScheduleOut:
-    plan_tier = clinic.subscription.plan_tier if clinic.subscription else "solo"
-    if not get_plan_config(plan_tier).schedules:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="영업시간 자동 스케줄러는 Clinic 플랜에서 지원됩니다.",
-        )
+    tier = _require_schedule_feature(clinic)
+    zone = await _require_zone(db, zone_id, clinic.id)
 
-    zone = await _load_zone_full(db, zone_id, clinic.id)
-    if not zone:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="존을 찾을 수 없습니다.")
-
-    schedule = Schedule(
-        zone_id=zone.id,
-        days_of_week=payload.days_of_week,
-        start_time=payload.start_time,
-        space_mode=payload.space_mode,
-        masking_level=payload.masking_level,
-        piano_density=payload.piano_density,
-        is_playing=payload.is_playing,
-        is_active=payload.is_active,
-    )
+    schedule = Schedule(zone_id=zone.id, **payload.model_dump())
     db.add(schedule)
     await db.commit()
     await db.refresh(schedule)
 
-    zone = await _load_zone_full(db, zone_id, clinic.id)
-    assert zone is not None
-    device_id = zone.kiosk_device.id if (zone.kiosk_device and zone.kiosk_device.status == "paired") else None
-    await ws_manager.broadcast_zone_state(
-        clinic.id,
-        device_id,
-        serialize_zone(zone).model_dump(),
-        serialize_clinic(clinic).model_dump(),
-        [serialize_schedule(s).model_dump() for s in zone.schedules],
-    )
+    zone = await _require_zone(db, zone_id, clinic.id)
+    await broadcast_zone(clinic, zone, tier)
+    return serialize_schedule(schedule)
+
+
+@router.patch("/zones/{zone_id}/schedules/{schedule_id}", response_model=ScheduleOut)
+async def update_schedule(
+    zone_id: str,
+    schedule_id: str,
+    payload: ScheduleUpdate,
+    clinic: Clinic = Depends(get_current_clinic),
+    db: AsyncSession = Depends(get_db),
+) -> ScheduleOut:
+    tier = _require_schedule_feature(clinic)
+    zone = await _require_zone(db, zone_id, clinic.id)
+    schedule = await _require_schedule(db, zone, schedule_id)
+
+    for field, value in payload.model_dump(exclude_unset=True).items():
+        if value is None:
+            continue
+        setattr(schedule, field, list(value) if field == "days_of_week" else value)
+    await db.commit()
+    await db.refresh(schedule)
+
+    zone = await _require_zone(db, zone_id, clinic.id)
+    await broadcast_zone(clinic, zone, tier)
     return serialize_schedule(schedule)
 
 
@@ -709,36 +952,54 @@ async def delete_schedule(
     clinic: Clinic = Depends(get_current_clinic),
     db: AsyncSession = Depends(get_db),
 ) -> None:
-    zone = await _load_zone_full(db, zone_id, clinic.id)
-    if not zone:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="존을 찾을 수 없습니다.")
-
-    res = await db.execute(select(Schedule).where(Schedule.id == schedule_id, Schedule.zone_id == zone.id))
-    schedule = res.scalar_one_or_none()
-    if not schedule:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="스케줄을 찾을 수 없습니다.")
+    zone = await _require_zone(db, zone_id, clinic.id)
+    schedule = await _require_schedule(db, zone, schedule_id)
 
     await db.delete(schedule)
     await db.commit()
 
+    zone = await _require_zone(db, zone_id, clinic.id)
+    await broadcast_zone(clinic, zone, _tier(clinic))
 
-# ── Billing (TossPayments Sandbox-Ready) ──────────────────────────────────────
+
+# ── Billing (TossPayments) ────────────────────────────────────────────────────
+
+
+async def _guard_zone_count(db: AsyncSession, clinic_id: str, target_tier: str) -> None:
+    """Refuse a plan whose zone limit is below the clinic's current zone count."""
+    cfg = get_plan_config(target_tier)
+    zone_count = await count_zones(db, clinic_id)
+    if zone_count > cfg.max_zones:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"{target_tier.capitalize()} 플랜 전환 전에 존을 {cfg.max_zones}개 이하로 정리해 주세요 "
+                f"(현재 {zone_count}개)."
+            ),
+        )
+
+
+def _payment_failed(exc: toss.TossError) -> HTTPException:
+    if isinstance(exc, toss.TossClientError):
+        logger.error("Toss client misconfigured: %s", exc.message)
+        return HTTPException(
+            status_code=exc.status_code or status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="결제 시스템이 아직 설정되지 않았습니다. 잠시 후 다시 시도해 주세요.",
+        )
+    return HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail=f"결제에 실패했습니다: {exc.message}")
+
+
+async def _finalize_billing_change(db: AsyncSession, clinic: Clinic, sub: Subscription) -> SubscriptionOut:
+    tier = effective_tier(sub)
+    await enforce_entitlements(db, clinic.id, tier)
+    await db.commit()
+    await broadcast_clinic_zones(db, clinic, tier)
+    return subscription_out(sub)
 
 
 @router.get("/billing/subscription", response_model=SubscriptionOut)
 async def get_subscription(clinic: Clinic = Depends(get_current_clinic)) -> SubscriptionOut:
-    sub = clinic.subscription
-    assert sub is not None
-    return SubscriptionOut(
-        plan_tier=sub.plan_tier,
-        billing_cycle=sub.billing_cycle,
-        status=sub.status,
-        max_zones=sub.max_zones,
-        trial_ends_at=sub.trial_ends_at,
-        current_period_end=sub.current_period_end,
-        has_billing_key=bool(sub.toss_billing_key_enc),
-        features=get_feature_flags(sub.plan_tier),
-    )
+    return subscription_out(require_subscription(clinic))
 
 
 @router.post("/billing/toss/issue-key", response_model=SubscriptionOut)
@@ -747,47 +1008,21 @@ async def issue_toss_billing_key(
     clinic: Clinic = Depends(get_current_clinic),
     db: AsyncSession = Depends(get_db),
 ) -> SubscriptionOut:
-    sub = clinic.subscription
-    assert sub is not None
+    sub = require_subscription(clinic)
+    await _guard_zone_count(db, clinic.id, payload.plan_tier)
 
-    cfg = get_plan_config(payload.plan_tier)
-    amount = calculate_charge_krw(payload.plan_tier, payload.billing_cycle)
-    period_days = 365 if payload.billing_cycle == "yearly" else 30
+    customer_key = customer_key_for(sub, clinic.id)
+    try:
+        issued = await toss.issue_billing_key(payload.auth_key, customer_key)
+        await charge_and_start_period(
+            db, sub, clinic.id, payload.plan_tier, payload.billing_cycle, issued.billing_key
+        )
+    except toss.TossError as exc:
+        await db.rollback()
+        raise _payment_failed(exc)
 
-    # Sandbox billing key exchange (swap with live TossPayments POST /v1/billing/authorizations/issue in prod)
-    simulated_billing_key = f"bk_toss_{secrets.token_hex(12)}"
-    sub.toss_customer_key = payload.customer_key
-    sub.toss_billing_key_enc = encrypt_secret(simulated_billing_key)
-    sub.plan_tier = payload.plan_tier
-    sub.billing_cycle = payload.billing_cycle
-    sub.status = "active"
-    sub.max_zones = cfg.max_zones
-    sub.current_period_end = utcnow() + timedelta(days=period_days)
-
-    log = PaymentLog(
-        subscription_id=sub.id,
-        order_id=f"cm_ord_{secrets.token_hex(6)}",
-        payment_key=f"tgen_{secrets.token_hex(8)}",
-        plan_tier=payload.plan_tier,
-        billing_cycle=payload.billing_cycle,
-        amount_krw=amount,
-        status="DONE",
-        receipt_url="https://dashboard.tosspayments.com/receipt/sandbox",
-    )
-    db.add(log)
-    await db.commit()
-    await db.refresh(sub)
-
-    return SubscriptionOut(
-        plan_tier=sub.plan_tier,
-        billing_cycle=sub.billing_cycle,
-        status=sub.status,
-        max_zones=sub.max_zones,
-        trial_ends_at=sub.trial_ends_at,
-        current_period_end=sub.current_period_end,
-        has_billing_key=True,
-        features=get_feature_flags(sub.plan_tier),
-    )
+    sub.toss_billing_key_enc = encrypt_secret(issued.billing_key)
+    return await _finalize_billing_change(db, clinic, sub)
 
 
 @router.patch("/billing/plan", response_model=SubscriptionOut)
@@ -796,36 +1031,41 @@ async def change_plan(
     clinic: Clinic = Depends(get_current_clinic),
     db: AsyncSession = Depends(get_db),
 ) -> SubscriptionOut:
-    sub = clinic.subscription
-    assert sub is not None
-    cfg = get_plan_config(payload.plan_tier)
-
-    zones_res = await db.execute(select(Zone).where(Zone.clinic_id == clinic.id))
-    zones = zones_res.scalars().all()
-    if len(zones) > cfg.max_zones:
+    sub = require_subscription(clinic)
+    if not sub.toss_billing_key_enc:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Solo 플랜 전환 전에 존을 {cfg.max_zones}개 이하로 정리해 주세요 (현재 {len(zones)}개).",
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail="유료 플랜으로 전환하려면 먼저 결제 수단(카드)을 등록해 주세요.",
         )
+    await _guard_zone_count(db, clinic.id, payload.plan_tier)
 
-    sub.plan_tier = payload.plan_tier
-    sub.billing_cycle = payload.billing_cycle
-    sub.max_zones = cfg.max_zones
-    if sub.status == "canceled":
+    current = effective_tier(sub)
+    in_paid_period = current in PAID_TIERS and sub.status in ("active", "canceled")
+    is_upgrade = TIER_RANK.get(payload.plan_tier, 0) > TIER_RANK.get(sub.plan_tier, 0)
+
+    if not in_paid_period or is_upgrade:
+        # New period (trial/expired/past_due) or tier upgrade: charge the new plan now.
+        try:
+            billing_key = decrypt_secret(sub.toss_billing_key_enc)
+            await charge_and_start_period(db, sub, clinic.id, payload.plan_tier, payload.billing_cycle, billing_key)
+        except toss.TossError as exc:
+            await db.rollback()
+            raise _payment_failed(exc)
+        except Exception:
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                detail="저장된 결제 수단을 사용할 수 없습니다. 카드를 다시 등록해 주세요.",
+            )
+    else:
+        # Downgrade / cycle change within a paid period: switch now, next renewal bills the new price.
+        sub.plan_tier = payload.plan_tier
+        sub.billing_cycle = payload.billing_cycle
+        sub.max_zones = get_plan_config(payload.plan_tier).max_zones
         sub.status = "active"
-    await db.commit()
-    await db.refresh(sub)
+        sub.cancel_at_period_end = False
 
-    return SubscriptionOut(
-        plan_tier=sub.plan_tier,
-        billing_cycle=sub.billing_cycle,
-        status=sub.status,
-        max_zones=sub.max_zones,
-        trial_ends_at=sub.trial_ends_at,
-        current_period_end=sub.current_period_end,
-        has_billing_key=bool(sub.toss_billing_key_enc),
-        features=get_feature_flags(sub.plan_tier),
-    )
+    return await _finalize_billing_change(db, clinic, sub)
 
 
 @router.post("/billing/cancel", response_model=SubscriptionOut)
@@ -833,21 +1073,29 @@ async def cancel_subscription(
     clinic: Clinic = Depends(get_current_clinic),
     db: AsyncSession = Depends(get_db),
 ) -> SubscriptionOut:
-    sub = clinic.subscription
-    assert sub is not None
-    sub.status = "canceled"
-    await db.commit()
-    await db.refresh(sub)
-    return SubscriptionOut(
-        plan_tier=sub.plan_tier,
-        billing_cycle=sub.billing_cycle,
-        status=sub.status,
-        max_zones=sub.max_zones,
-        trial_ends_at=sub.trial_ends_at,
-        current_period_end=sub.current_period_end,
-        has_billing_key=bool(sub.toss_billing_key_enc),
-        features=get_feature_flags(sub.plan_tier),
+    sub = require_subscription(clinic)
+    if sub.status == "trialing" and sub.current_period_end is None:
+        # Nothing is billed during the free trial; "cancel" would only end the trial early.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="무료 체험 중에는 해지할 구독이 없습니다. 체험 기간이 끝나면 자동으로 결제되지 않습니다.",
+        )
+    tier = effective_tier(sub)
+    period_end = as_utc(sub.current_period_end)
+    keeps_access = (
+        sub.status in ("active", "canceled")
+        and tier in PAID_TIERS
+        and period_end is not None
+        and period_end >= utcnow()
     )
+    if keeps_access:
+        # Stop auto-renewal; access continues until current_period_end.
+        sub.status = "active"
+        sub.cancel_at_period_end = True
+    else:
+        sub.status = "canceled"
+        sub.cancel_at_period_end = False
+    return await _finalize_billing_change(db, clinic, sub)
 
 
 @router.get("/billing/history", response_model=list[PaymentLogOut])
@@ -855,8 +1103,7 @@ async def billing_history(
     clinic: Clinic = Depends(get_current_clinic),
     db: AsyncSession = Depends(get_db),
 ) -> list[PaymentLogOut]:
-    sub = clinic.subscription
-    assert sub is not None
+    sub = require_subscription(clinic)
     res = await db.execute(
         select(PaymentLog)
         .where(PaymentLog.subscription_id == sub.id)

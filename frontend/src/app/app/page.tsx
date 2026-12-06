@@ -1,1348 +1,950 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import {
-  CalendarClock,
-  Check,
-  CreditCard,
-  Link2,
-  LogOut,
-  Mic,
-  MicOff,
-  Palette,
-  Pause,
-  Play,
-  Plus,
-  Radio,
-  ShieldCheck,
-  Trash2,
-  Unlink,
-  Upload,
-  Wifi,
-} from "lucide-react";
-import { api, ApiError, getApiBaseUrl, getWsBaseUrl } from "@/lib/api";
-import {
-  SPACE_ORDER,
-  SPACE_SPECS,
-  type AuthSession,
-  type BillingCycle,
-  type Clinic,
-  type PaymentLog,
-  type SpaceMode,
-  type Subscription,
-  type ThemeOverride,
-  type Zone,
+import { CalendarClock, CreditCard, LogOut, Palette, Radio, Wifi, WifiOff, X } from "lucide-react";
+import { LocaleSwitcher } from "@/components/LocaleSwitcher";
+import { api, ApiError, onAuthTokenChange } from "@/lib/api";
+import { format, useMessages } from "@/lib/i18n";
+import { saveSession, updateSessionToken, useAdminSession, useHydrated } from "@/lib/session";
+import type {
+  AuthSession,
+  Clinic,
+  DeviceStatusMessage,
+  PaymentLog,
+  SpaceMode,
+  Subscription,
+  Zone,
+  ZonePatch,
 } from "@/lib/types";
+import { RemoteCommandError, RemoteTransportError, useRemoteSocket } from "@/lib/useRemoteSocket";
+import { AuthScreen } from "./_components/AuthScreen";
+import { BillingTab } from "./_components/BillingTab";
+import { BrandingTab } from "./_components/BrandingTab";
+import { RemoteTab, type PatchMode } from "./_components/RemoteTab";
+import { SchedulesTab } from "./_components/SchedulesTab";
+import { errorMessage, type ShowToast, type ToastTone } from "./_components/shared";
 
-const SESSION_KEY = "cloudmask_admin_session";
+/* ------------------------------------------------------------------ */
+/* Constants                                                           */
+/* ------------------------------------------------------------------ */
 
 type DashboardTab = "remote" | "schedules" | "branding" | "billing";
+type ZoneField = keyof ZonePatch;
 
-const DAY_LABELS: Array<{ num: number; label: string }> = [
-  { num: 1, label: "월" },
-  { num: 2, label: "화" },
-  { num: 3, label: "수" },
-  { num: 4, label: "목" },
-  { num: 5, label: "금" },
-  { num: 6, label: "토" },
-  { num: 7, label: "일" },
-];
+const TABS = [
+  { id: "remote", icon: Radio },
+  { id: "schedules", icon: CalendarClock },
+  { id: "branding", icon: Palette },
+  { id: "billing", icon: CreditCard },
+] as const satisfies ReadonlyArray<{ id: DashboardTab; icon: unknown }>;
 
-function AdminDashboardInner() {
-  const searchParams = useSearchParams();
-  const wsRef = useRef<WebSocket | null>(null);
+const SLIDER_FIELDS: readonly ZoneField[] = ["masking_level", "piano_density", "master_volume"];
+/** Max one slider command per zone per this window (leading + trailing edge). */
+const SLIDER_THROTTLE_MS = 120;
+/** Safety net: a drag with no input for this long is considered finished even if pointerup was missed. */
+const DRAG_IDLE_MS = 1500;
+const POLL_INTERVAL_MS = 3000;
+const LOAD_RETRY_MS = 5000;
+const TOAST_MS: Record<ToastTone, number> = { info: 3200, error: 6000 };
+const DAY_MS = 24 * 60 * 60 * 1000;
 
-  const [session, setSession] = useState<AuthSession | null>(null);
-  const [authMode, setAuthMode] = useState<"signup" | "login">("signup");
-  const [authError, setAuthError] = useState<string>("");
-  const [authLoading, setAuthLoading] = useState(false);
+/* ------------------------------------------------------------------ */
+/* Pure clock (no Date.now() during render)                            */
+/* ------------------------------------------------------------------ */
 
-  // Auth form fields
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [name, setName] = useState("");
-  const [clinicName, setClinicName] = useState("");
-  const [category, setCategory] = useState("counseling");
+const CLOCK_TICK_MS = 60_000;
 
-  // App state
+function subscribeClock(onChange: () => void): () => void {
+  const id = window.setInterval(onChange, CLOCK_TICK_MS);
+  return () => window.clearInterval(id);
+}
+
+/** Minute-rounded so consecutive snapshot reads are stable within a tick. */
+function readClock(): number | null {
+  return Math.floor(Date.now() / CLOCK_TICK_MS) * CLOCK_TICK_MS;
+}
+
+function readServerClock(): number | null {
+  return null;
+}
+
+/** Wall-clock time from an external store: `null` during SSR/hydration, then ticks every minute. */
+function useMinuteClock(): number | null {
+  return useSyncExternalStore(subscribeClock, readClock, readServerClock);
+}
+
+function trialDaysLeft(sub: Subscription | null, now: number | null): number | null {
+  if (!sub?.trial_ends_at || now === null) return null;
+  const ends = new Date(sub.trial_ends_at).getTime();
+  if (Number.isNaN(ends)) return null;
+  return Math.max(0, Math.ceil((ends - now) / DAY_MS));
+}
+
+/* ------------------------------------------------------------------ */
+/* Zone sync guards                                                    */
+/* ------------------------------------------------------------------ */
+
+function pickFields(zone: Zone, fields: Iterable<ZoneField>): ZonePatch {
+  const out: Record<string, unknown> = {};
+  for (const f of fields) out[f] = zone[f];
+  return out as ZonePatch;
+}
+
+interface SliderQueue {
+  patch: ZonePatch;
+  timer: number | null;
+  lastSentAt: number;
+}
+
+interface DragState {
+  idleTimer: number;
+  detach: () => void;
+}
+
+/**
+ * Bookkeeping that decides which locally-edited fields must survive server snapshots
+ * (poll / STATE_SYNC / ACK of another command) and what to roll back to on COMMAND_ERROR.
+ */
+class ZoneSyncGuards {
+  /** Last server-confirmed zone snapshot: the rollback target. */
+  readonly confirmed = new Map<string, Zone>();
+  /** Per zone+field counter bumped on every local edit, so stale rollbacks never clobber newer edits. */
+  private readonly versions = new Map<string, number>();
+  /** Per zone+field count of commands awaiting ACK. */
+  private readonly inflight = new Map<string, number>();
+  /** Time of the latest local edit / pushed server state per zone (drops older poll snapshots). */
+  readonly touchedAt = new Map<string, number>();
+  /** Throttled slider patches waiting to be sent. */
+  readonly sliders = new Map<string, SliderQueue>();
+  /** Zones whose sliders are being dragged right now. */
+  readonly drags = new Map<string, DragState>();
+
+  private key(zoneId: string, field: ZoneField): string {
+    return `${zoneId}:${field}`;
+  }
+
+  touch(zoneId: string): void {
+    this.touchedAt.set(zoneId, performance.now());
+  }
+
+  bump(zoneId: string, fields: ZoneField[]): void {
+    for (const f of fields) {
+      const k = this.key(zoneId, f);
+      this.versions.set(k, (this.versions.get(k) ?? 0) + 1);
+    }
+    this.touch(zoneId);
+  }
+
+  versionsOf(zoneId: string, fields: ZoneField[]): number[] {
+    return fields.map((f) => this.versions.get(this.key(zoneId, f)) ?? 0);
+  }
+
+  /** Fields not edited again since `versions` was captured (safe to roll back). */
+  unchanged(zoneId: string, fields: ZoneField[], versions: number[]): ZoneField[] {
+    return fields.filter((f, i) => (this.versions.get(this.key(zoneId, f)) ?? 0) === versions[i]);
+  }
+
+  /** Marks fields in flight; returns an idempotent release function. */
+  hold(zoneId: string, fields: ZoneField[]): () => void {
+    for (const f of fields) {
+      const k = this.key(zoneId, f);
+      this.inflight.set(k, (this.inflight.get(k) ?? 0) + 1);
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      for (const f of fields) {
+        const k = this.key(zoneId, f);
+        const n = (this.inflight.get(k) ?? 1) - 1;
+        if (n <= 0) this.inflight.delete(k);
+        else this.inflight.set(k, n);
+      }
+    };
+  }
+
+  /** Fields whose local value must win over an incoming server snapshot. */
+  protectedFields(zoneId: string): ZoneField[] {
+    const out = new Set<ZoneField>();
+    if (this.drags.has(zoneId)) for (const f of SLIDER_FIELDS) out.add(f);
+    const prefix = `${zoneId}:`;
+    for (const [k, n] of this.inflight) {
+      if (n > 0 && k.startsWith(prefix)) out.add(k.slice(prefix.length) as ZoneField);
+    }
+    const queued = this.sliders.get(zoneId);
+    if (queued) for (const f of Object.keys(queued.patch)) out.add(f as ZoneField);
+    return [...out];
+  }
+
+  forget(zoneId: string): void {
+    this.confirmed.delete(zoneId);
+    this.touchedAt.delete(zoneId);
+    const q = this.sliders.get(zoneId);
+    if (q?.timer != null) window.clearTimeout(q.timer);
+    this.sliders.delete(zoneId);
+    this.drags.get(zoneId)?.detach();
+    this.drags.delete(zoneId);
+  }
+
+  dispose(): void {
+    for (const q of this.sliders.values()) if (q.timer !== null) window.clearTimeout(q.timer);
+    for (const d of this.drags.values()) d.detach();
+    this.sliders.clear();
+    this.drags.clear();
+  }
+}
+
+interface MergeOptions {
+  /** Server list is authoritative: zones missing from it are removed. */
+  replaceAll?: boolean;
+  /** performance.now() when the snapshot was requested; zones edited after that keep local state. */
+  requestedAt?: number;
+}
+
+interface ToastState {
+  key: number;
+  message: string;
+  tone: ToastTone;
+}
+
+/* ------------------------------------------------------------------ */
+/* Dashboard                                                           */
+/* ------------------------------------------------------------------ */
+
+function Dashboard({
+  session,
+  onLogout,
+  initialPairCode,
+}: {
+  session: AuthSession;
+  onLogout: (notice?: string) => void;
+  initialPairCode: string;
+}) {
+  const t = useMessages();
+  const token = session.access_token;
+  const now = useMinuteClock();
+
   const [tab, setTab] = useState<DashboardTab>("remote");
   const [clinic, setClinic] = useState<Clinic | null>(null);
   const [zones, setZones] = useState<Zone[]>([]);
   const [subscription, setSubscription] = useState<Subscription | null>(null);
   const [payments, setPayments] = useState<PaymentLog[]>([]);
-  const [wsConnected, setWsConnected] = useState(false);
-  const [toast, setToast] = useState<string>("");
+  const [loaded, setLoaded] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [toast, setToast] = useState<ToastState | null>(null);
 
-  // Zone creation & pairing modals
-  const [newZoneName, setNewZoneName] = useState("");
-  const [newZoneMode, setNewZoneMode] = useState<SpaceMode>("canyon");
-  const [pairTargetZoneId, setPairTargetZoneId] = useState<string>("");
-  const [pairCodeInput, setPairCodeInput] = useState<string>("");
+  // Latest token/messages for long-lived callbacks (timers, socket handlers).
+  const tokenRef = useRef(token);
+  const tRef = useRef(t);
+  useEffect(() => {
+    tokenRef.current = token;
+    tRef.current = t;
+  }, [token, t]);
 
-  // Schedule form
-  const [schedZoneId, setSchedZoneId] = useState<string>("");
-  const [schedDays, setSchedDays] = useState<number[]>([1, 2, 3, 4, 5]);
-  const [schedTime, setSchedTime] = useState("09:00");
-  const [schedMode, setSchedMode] = useState<SpaceMode>("cloud");
-  const [schedMasking, setSchedMasking] = useState(65);
-  const [schedPiano, setSchedPiano] = useState(55);
-
-  // Branding form
-  const [brandName, setBrandName] = useState("");
-  const [brandNotice, setBrandNotice] = useState("");
-  const [brandTheme, setBrandTheme] = useState<ThemeOverride>("auto");
-
-  // Billing UI
-  const [billingCycle, setBillingCycle] = useState<BillingCycle>("monthly");
-
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    window.setTimeout(() => setToast(""), 3200);
+  const guardsRef = useRef(new ZoneSyncGuards());
+  useEffect(() => {
+    const guards = guardsRef.current;
+    return () => guards.dispose();
   }, []);
 
-  // Load saved session
-  useEffect(() => {
-    try {
-      const saved = localStorage.getItem(SESSION_KEY);
-      if (saved) setSession(JSON.parse(saved));
-    } catch {
-      // Ignore
-    }
+  /* ---------------- toast (aria-live, timer cleanup) ---------------- */
+
+  const toastTimerRef = useRef<{ id: number | null }>({ id: null });
+  const toastSeqRef = useRef(0);
+
+  const showToast = useCallback<ShowToast>((message, tone = "info") => {
+    const timer = toastTimerRef.current;
+    if (timer.id !== null) window.clearTimeout(timer.id);
+    toastSeqRef.current += 1;
+    setToast({ key: toastSeqRef.current, message, tone });
+    timer.id = window.setTimeout(() => {
+      timer.id = null;
+      setToast(null);
+    }, TOAST_MS[tone]);
   }, []);
 
-  // Pre-fill pairing code if scanned from kiosk QR
-  useEffect(() => {
-    const code = searchParams.get("pair");
-    if (code && /^\d{6}$/.test(code)) {
-      setPairCodeInput(code);
-    }
-  }, [searchParams]);
-
-  const loadWorkspace = useCallback(async (token: string) => {
-    try {
-      const [c, z, sub, hist] = await Promise.all([
-        api.getClinic(token),
-        api.listZones(token),
-        api.getSubscription(token),
-        api.billingHistory(token),
-      ]);
-      setClinic(c);
-      setBrandName(c.name);
-      setBrandNotice(c.custom_notice || "");
-      setBrandTheme(c.default_theme);
-      setZones(z);
-      if (z.length > 0) {
-        setSchedZoneId((prev) => prev || z[0].id);
-        setPairTargetZoneId((prev) => prev || z[0].id);
-      }
-      setSubscription(sub);
-      setPayments(hist);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        localStorage.removeItem(SESSION_KEY);
-        setSession(null);
-      }
-    }
+  const dismissToast = useCallback(() => {
+    const timer = toastTimerRef.current;
+    if (timer.id !== null) window.clearTimeout(timer.id);
+    timer.id = null;
+    setToast(null);
   }, []);
 
   useEffect(() => {
-    if (!session) return;
-    void loadWorkspace(session.access_token);
-
-    const ws = new WebSocket(
-      `${getWsBaseUrl()}/ws/remote?token=${encodeURIComponent(session.access_token)}`
-    );
-    wsRef.current = ws;
-
-    ws.onopen = () => setWsConnected(true);
-    ws.onclose = () => setWsConnected(false);
-    ws.onmessage = (event) => {
-      try {
-        const msg = JSON.parse(event.data);
-        if (msg.type === "STATE_SYNC" && msg.zone) {
-          setZones((prev) =>
-            prev.map((z) => (z.id === msg.zone.id ? { ...z, ...msg.zone } : z))
-          );
-        } else if (msg.type === "DEVICE_STATUS") {
-          setZones((prev) =>
-            prev.map((z) =>
-              z.id === msg.zone_id
-                ? {
-                    ...z,
-                    paired: Boolean(msg.paired),
-                    device_online: Boolean(msg.online),
-                  }
-                : z
-            )
-          );
-        }
-      } catch {
-        // Ignore
-      }
-    };
-
+    const timer = toastTimerRef.current;
     return () => {
-      ws.close();
-      wsRef.current = null;
+      if (timer.id !== null) window.clearTimeout(timer.id);
     };
-  }, [session, loadWorkspace]);
+  }, []);
 
-  // Same-origin HTTP live status refresh fallback when direct cross-port WebSocket is unavailable
-  useEffect(() => {
-    if (!session || wsConnected) return;
-    const id = window.setInterval(() => {
-      api
-        .listZones(session.access_token)
-        .then((freshZones) => setZones(freshZones))
-        .catch(() => {});
-    }, 3000);
-    return () => window.clearInterval(id);
-  }, [session, wsConnected]);
+  /* ---------------- auth recovery ---------------- */
 
-  const handleAuthSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAuthError("");
-    setAuthLoading(true);
+  /** Refresh the access token (session updates via onAuthTokenChange); log out if the refresh cookie is gone. */
+  const recoverAuth = useCallback(async (): Promise<boolean> => {
     try {
-      const res =
-        authMode === "signup"
-          ? await api.signup({
-              email,
-              password,
-              name,
-              clinic_name: clinicName,
-              category,
-            })
-          : await api.login({ email, password });
-      localStorage.setItem(SESSION_KEY, JSON.stringify(res));
-      setSession(res);
+      await api.refreshAuth();
+      return true;
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : "로그인에 실패했습니다.");
-    } finally {
-      setAuthLoading(false);
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        onLogout(tRef.current.admin.auth.sessionExpired);
+      }
+      return false;
     }
-  };
+  }, [onLogout]);
 
-  const handleDemoLogin = async () => {
-    setAuthError("");
-    setAuthLoading(true);
-    try {
-      const res = await api.demoLogin();
-      localStorage.setItem(SESSION_KEY, JSON.stringify(res));
-      setSession(res);
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : "데모 서버에 연결하지 못했습니다.");
-    } finally {
-      setAuthLoading(false);
+  /* ---------------- server → local merge ---------------- */
+
+  const mergeServerZones = useCallback((incoming: Zone[], { replaceAll = false, requestedAt }: MergeOptions = {}) => {
+    const g = guardsRef.current;
+    const plans = new Map<string, { skip: boolean; keep: ZoneField[] }>();
+    for (const z of incoming) {
+      const skip = requestedAt !== undefined && (g.touchedAt.get(z.id) ?? -Infinity) > requestedAt;
+      if (!skip) {
+        g.confirmed.set(z.id, z);
+        // Pushed state (ACK / STATE_SYNC) is newer than any poll still in flight.
+        if (requestedAt === undefined) g.touch(z.id);
+      }
+      plans.set(z.id, { skip, keep: g.protectedFields(z.id) });
     }
-  };
-
-  const handleLogout = () => {
-    localStorage.removeItem(SESSION_KEY);
-    setSession(null);
-    wsRef.current?.close();
-  };
-
-  const sendZonePatch = async (
-    zoneId: string,
-    patch: Partial<{
-      space_mode: SpaceMode;
-      masking_level: number;
-      piano_density: number;
-      master_volume: number;
-      theme_override: ThemeOverride;
-      fft_enabled: boolean;
-      is_playing: boolean;
-    }>
-  ) => {
-    if (!session) return;
-    // Optimistic UI update
-    setZones((prev) => prev.map((z) => (z.id === zoneId ? { ...z, ...patch } : z)));
-
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN && patch.fft_enabled === undefined) {
-      wsRef.current.send(
-        JSON.stringify({ type: "COMMAND_UPDATE_ZONE", zone_id: zoneId, patch })
-      );
-      return;
+    if (replaceAll) {
+      const ids = new Set(incoming.map((z) => z.id));
+      for (const id of [...g.confirmed.keys()]) if (!ids.has(id)) g.forget(id);
     }
 
-    try {
-      const updated = await api.updateZone(session.access_token, zoneId, patch);
-      setZones((prev) => prev.map((z) => (z.id === zoneId ? updated : z)));
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "업데이트에 실패했습니다.");
-      void loadWorkspace(session.access_token);
-    }
-  };
-
-  const handleCreateZone = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!session || !newZoneName.trim()) return;
-    try {
-      const created = await api.createZone(session.access_token, {
-        name: newZoneName.trim(),
-        space_mode: newZoneMode,
+    setZones((prev) => {
+      const prevById = new Map(prev.map((z) => [z.id, z]));
+      const merge = (server: Zone): Zone => {
+        const local = prevById.get(server.id);
+        if (!local) return server;
+        const plan = plans.get(server.id);
+        if (plan?.skip) return local;
+        return plan && plan.keep.length > 0 ? { ...server, ...pickFields(local, plan.keep) } : server;
+      };
+      if (replaceAll) return incoming.map(merge);
+      const byId = new Map(incoming.map((z) => [z.id, z]));
+      const next = prev.map((z) => {
+        const server = byId.get(z.id);
+        return server ? merge(server) : z;
       });
-      setZones((prev) => [...prev, created]);
-      setNewZoneName("");
-      showToast(`'${created.name}' 존이 추가되었습니다.`);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "존을 추가하지 못했습니다.");
-    }
-  };
+      for (const z of incoming) if (!prevById.has(z.id)) next.push(z);
+      return next;
+    });
+  }, []);
 
-  const handleDeleteZone = async (zoneId: string) => {
-    if (!session) return;
+  const fetchZones = useCallback(async () => {
+    const requestedAt = performance.now();
     try {
-      await api.deleteZone(session.access_token, zoneId);
-      setZones((prev) => prev.filter((z) => z.id !== zoneId));
-      showToast("존이 삭제되었습니다.");
+      const fresh = await api.listZones(tokenRef.current);
+      mergeServerZones(fresh, { replaceAll: true, requestedAt });
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "삭제하지 못했습니다.");
+      if (err instanceof ApiError && err.status === 401) await recoverAuth();
+      // Network errors: next tick retries.
     }
-  };
+  }, [mergeServerZones, recoverAuth]);
 
-  const handlePairKiosk = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!session || !pairTargetZoneId || pairCodeInput.replace(/\s/g, "").length !== 6) return;
-    try {
-      const updated = await api.pairKiosk(session.access_token, {
-        pairing_code: pairCodeInput.replace(/\s/g, ""),
-        zone_id: pairTargetZoneId,
-      });
-      setZones((prev) => prev.map((z) => (z.id === updated.id ? updated : z)));
-      setPairCodeInput("");
-      showToast("대기실 태블릿이 실시간으로 페어링되었습니다.");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "페어링에 실패했습니다.");
-    }
-  };
-
-  const handleUnpairKiosk = async (zoneId: string) => {
-    if (!session) return;
-    try {
-      const updated = await api.unpairKiosk(session.access_token, zoneId);
-      setZones((prev) => prev.map((z) => (z.id === zoneId ? updated : z)));
-      showToast("태블릿 연결이 안전하게 해제되었습니다.");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "연결 해제에 실패했습니다.");
-    }
-  };
-
-  const handleAddSchedule = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!session || !schedZoneId) return;
-    try {
-      await api.createSchedule(session.access_token, schedZoneId, {
-        days_of_week: schedDays,
-        start_time: schedTime,
-        space_mode: schedMode,
-        masking_level: schedMasking,
-        piano_density: schedPiano,
-        is_playing: true,
-      });
-      await loadWorkspace(session.access_token);
-      showToast("영업시간 자동 스케줄이 등록되었습니다.");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "스케줄 등록에 실패했습니다.");
-    }
-  };
-
-  const handleDeleteSchedule = async (zoneId: string, scheduleId: string) => {
-    if (!session) return;
-    try {
-      await api.deleteSchedule(session.access_token, zoneId, scheduleId);
-      await loadWorkspace(session.access_token);
-      showToast("스케줄이 삭제되었습니다.");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "삭제하지 못했습니다.");
-    }
-  };
-
-  const handleSaveBranding = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!session) return;
-    try {
-      const updated = await api.updateClinic(session.access_token, {
-        name: brandName,
-        custom_notice: brandNotice,
-        default_theme: brandTheme,
-      });
-      setClinic(updated);
-      showToast("병원 브랜딩과 안심 문구가 대기실에 즉시 반영되었습니다.");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "저장에 실패했습니다.");
-    }
-  };
-
-  const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file || !session) return;
-    try {
-      const updated = await api.uploadClinicLogo(session.access_token, file);
-      setClinic(updated);
-      showToast("병원 로고가 업로드되었습니다.");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "로고 업로드에 실패했습니다.");
-    }
-  };
-
-  const handleSubscribeToss = async (tier: "solo" | "clinic") => {
-    if (!session || !clinic) return;
-    try {
-      const sub = await api.issueTossKey(session.access_token, {
-        auth_key: `toss_sandbox_auth_${Date.now()}`,
-        customer_key: `cust_${clinic.id.slice(0, 12)}`,
-        plan_tier: tier,
-        billing_cycle: billingCycle,
-      });
-      setSubscription(sub);
-      const hist = await api.billingHistory(session.access_token);
-      setPayments(hist);
-      showToast(
-        `${tier === "clinic" ? "Clinic" : "Solo"} 정기구독이 활성화되었습니다 (토스페이먼츠 테스트 모드).`
-      );
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "결제 처리에 실패했습니다.");
-    }
-  };
-
-  // Unauthenticated View: 14-Day Trial Signup / Login + Instant Demo
-  if (!session) {
-    return (
-      <div className="surface-grain flex min-h-screen flex-col justify-between bg-[var(--bg-alabaster)] px-6 py-8">
-        <header className="mx-auto flex w-full max-w-4xl items-center justify-between">
-          <Link href="/" className="flex items-center gap-2.5">
-            <span className="h-2.5 w-2.5 rounded-full bg-[#264653]" />
-            <span className="font-editorial text-lg font-semibold">CloudMask</span>
-          </Link>
-          <Link href="/kiosk" className="text-xs text-[var(--ink-secondary)] underline underline-offset-4">
-            대기실 키오스크 열기
-          </Link>
-        </header>
-
-        <main className="mx-auto my-10 w-full max-w-md rounded-2xl border border-[var(--border-hairline)] bg-[#FBF9F5] p-8 shadow-[0_20px_50px_rgba(26,30,33,0.06)]">
-          <div className="flex rounded-full border border-[var(--border-hairline)] bg-[#F1EEE7] p-1 text-xs font-medium">
-            <button
-              id="auth-tab-signup"
-              type="button"
-              onClick={() => setAuthMode("signup")}
-              className={`flex-1 cursor-pointer rounded-full py-2 transition ${
-                authMode === "signup" ? "bg-[#1A1E21] text-[#F6F4EF]" : "text-[var(--ink-secondary)]"
-              }`}
-            >
-              14일 무료체험 시작
-            </button>
-            <button
-              id="auth-tab-login"
-              type="button"
-              onClick={() => setAuthMode("login")}
-              className={`flex-1 cursor-pointer rounded-full py-2 transition ${
-                authMode === "login" ? "bg-[#1A1E21] text-[#F6F4EF]" : "text-[var(--ink-secondary)]"
-              }`}
-            >
-              기존 계정 로그인
-            </button>
-          </div>
-
-          <h1 className="font-editorial mt-6 text-2xl font-medium">
-            {authMode === "signup" ? "카드 등록 없이 바로 시작하세요" : "원장님 리모컨 로그인"}
-          </h1>
-          <p className="mt-1.5 text-xs text-[var(--ink-secondary)]">
-            {authMode === "signup"
-              ? "가입 즉시 Clinic 전 기능 14일 무료체험과 1층 대기실 존이 생성됩니다."
-              : "연동된 대기실·상담실 키오스크를 스마트폰에서 원격 제어합니다."}
-          </p>
-
-          <form onSubmit={handleAuthSubmit} className="mt-6 space-y-3.5">
-            {authMode === "signup" && (
-              <>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
-                    병원 / 상담센터 이름
-                  </label>
-                  <input
-                    id="input-clinic-name"
-                    type="text"
-                    required
-                    placeholder="예: 마음결 심리상담센터"
-                    value={clinicName}
-                    onChange={(e) => setClinicName(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--border-hairline)] bg-white px-3.5 py-2.5 text-sm outline-none focus:border-[#264653]"
-                  />
-                </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
-                      담당자 이름
-                    </label>
-                    <input
-                      id="input-user-name"
-                      type="text"
-                      required
-                      placeholder="김서연 원장"
-                      value={name}
-                      onChange={(e) => setName(e.target.value)}
-                      className="w-full rounded-xl border border-[var(--border-hairline)] bg-white px-3.5 py-2.5 text-sm outline-none focus:border-[#264653]"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
-                      공간 유형
-                    </label>
-                    <select
-                      value={category}
-                      onChange={(e) => setCategory(e.target.value)}
-                      className="w-full rounded-xl border border-[var(--border-hairline)] bg-white px-3 py-2.5 text-sm outline-none focus:border-[#264653]"
-                    >
-                      <option value="counseling">심리상담센터</option>
-                      <option value="psychiatry">정신건강의학과</option>
-                      <option value="dermatology">피부과·성형외과</option>
-                      <option value="dental">치과·일반 의원</option>
-                    </select>
-                  </div>
-                </div>
-              </>
-            )}
-
-            <div>
-              <label className="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">이메일</label>
-              <input
-                id="input-email"
-                type="email"
-                required
-                placeholder="director@clinic.kr"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="w-full rounded-xl border border-[var(--border-hairline)] bg-white px-3.5 py-2.5 text-sm outline-none focus:border-[#264653]"
-              />
-            </div>
-
-            <div>
-              <label className="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">비밀번호</label>
-              <input
-                id="input-password"
-                type="password"
-                required
-                minLength={6}
-                placeholder="6자 이상 입력"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="w-full rounded-xl border border-[var(--border-hairline)] bg-white px-3.5 py-2.5 text-sm outline-none focus:border-[#264653]"
-              />
-            </div>
-
-            {authError && (
-              <p className="rounded-lg bg-[#C76F5B]/12 px-3 py-2 text-xs text-[#9C422E]">{authError}</p>
-            )}
-
-            <button
-              id="auth-submit-btn"
-              type="submit"
-              disabled={authLoading}
-              className="w-full cursor-pointer rounded-full bg-[#1A1E21] py-3 text-sm font-medium text-[#F6F4EF] transition hover:bg-[#2F363B] disabled:opacity-60"
-            >
-              {authLoading
-                ? "처리 중..."
-                : authMode === "signup"
-                  ? "14일 무료체험 시작"
-                  : "로그인"}
-            </button>
-          </form>
-
-          <div className="mt-5 border-t border-[var(--border-hairline)] pt-5">
-            <button
-              id="auth-demo-btn"
-              type="button"
-              disabled={authLoading}
-              onClick={() => void handleDemoLogin()}
-              className="w-full cursor-pointer rounded-full border border-[#264653] bg-[#264653]/8 py-2.5 text-xs font-semibold text-[#264653] transition hover:bg-[#264653] hover:text-white"
-            >
-              가입 없이 ‘마음결 심리상담센터’ 데모 원격 리모컨 체험
-            </button>
-          </div>
-        </main>
-
-        <footer className="mx-auto text-center text-xs text-[var(--ink-muted)]">
-          음성 녹음 권한 0% · 기존 스피커로 즉시 시작
-        </footer>
-      </div>
-    );
-  }
-
-  const trialDaysLeft = subscription?.trial_ends_at
-    ? Math.max(
-        0,
-        Math.ceil((new Date(subscription.trial_ends_at).getTime() - Date.now()) / (1000 * 60 * 60 * 24))
+  const handleDeviceStatus = useCallback((msg: DeviceStatusMessage) => {
+    setZones((prev) =>
+      prev.map((z) =>
+        z.id === msg.zone_id
+          ? {
+              ...z,
+              paired: msg.paired,
+              device_online: msg.online,
+              kiosk_audio_state: msg.audio_state ?? (msg.online ? z.kiosk_audio_state : "unknown"),
+              kiosk_fft_active: msg.fft_active ?? (msg.online ? z.kiosk_fft_active : false),
+            }
+          : z
       )
-    : 14;
+    );
+  }, []);
+
+  /* ---------------- realtime socket ---------------- */
+
+  const { connected, sendZoneCommand } = useRemoteSocket({
+    token,
+    onZoneSync: (zone) => mergeServerZones([zone]),
+    onDeviceStatus: handleDeviceStatus,
+    onCommandError: (err) => {
+      showToast(format(tRef.current.admin.remote.rolledBack, { detail: err.message }), "error");
+      void fetchZones();
+    },
+    onUnauthorized: () => {
+      void recoverAuth();
+    },
+  });
+
+  /* ---------------- initial workspace load ---------------- */
+
+  useEffect(() => {
+    let cancelled = false;
+    let retryTimer: number | null = null;
+    const tok = tokenRef.current;
+    const requestedAt = performance.now();
+    Promise.all([
+      api.getClinic(tok),
+      api.listZones(tok),
+      api.getSubscription(tok),
+      api.billingHistory(tok).catch(() => [] as PaymentLog[]),
+    ])
+      .then(([c, z, sub, hist]) => {
+        if (cancelled) return;
+        setClinic(c);
+        mergeServerZones(z, { replaceAll: true, requestedAt });
+        setSubscription(sub);
+        setPayments(hist);
+        setLoaded(true);
+      })
+      .catch(async (err) => {
+        if (cancelled) return;
+        if (err instanceof ApiError && err.status === 401) {
+          if ((await recoverAuth()) && !cancelled) setLoadAttempt((n) => n + 1);
+          return;
+        }
+        showToast(errorMessage(err, tRef.current.admin.loading), "error");
+        retryTimer = window.setTimeout(() => setLoadAttempt((n) => n + 1), LOAD_RETRY_MS);
+      });
+    return () => {
+      cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+    };
+  }, [loadAttempt, mergeServerZones, recoverAuth, showToast]);
+
+  /* ---------------- HTTP fallback poll (only while the socket is down) ---------------- */
+
+  useEffect(() => {
+    if (connected) return;
+    let busy = false;
+    const id = window.setInterval(() => {
+      if (busy || document.visibilityState === "hidden") return;
+      busy = true;
+      void fetchZones().finally(() => {
+        busy = false;
+      });
+    }, POLL_INTERVAL_MS);
+    return () => window.clearInterval(id);
+  }, [connected, fetchZones]);
+
+  // Catch up on anything missed while the socket was down.
+  useEffect(() => {
+    if (connected) void fetchZones();
+  }, [connected, fetchZones]);
+
+  /* ---------------- zone commands: optimistic + ACK/ERROR rollback ---------------- */
+
+  const applyLocalPatch = useCallback((zoneId: string, patch: ZonePatch) => {
+    guardsRef.current.bump(zoneId, Object.keys(patch) as ZoneField[]);
+    setZones((prev) => prev.map((z) => (z.id === zoneId ? { ...z, ...patch } : z)));
+  }, []);
+
+  const rollback = useCallback((zoneId: string, fields: ZoneField[]) => {
+    const confirmed = guardsRef.current.confirmed.get(zoneId);
+    if (!confirmed || fields.length === 0) return;
+    const revert = pickFields(confirmed, fields);
+    setZones((prev) => prev.map((z) => (z.id === zoneId ? { ...z, ...revert } : z)));
+  }, []);
+
+  const commitZonePatch = useCallback(
+    async (zoneId: string, patch: ZonePatch) => {
+      const g = guardsRef.current;
+      const fields = Object.keys(patch) as ZoneField[];
+      if (fields.length === 0) return;
+      const versions = g.versionsOf(zoneId, fields);
+      const release = g.hold(zoneId, fields);
+      try {
+        let zone: Zone;
+        try {
+          zone = await sendZoneCommand(zoneId, patch);
+        } catch (err) {
+          // Socket down / timed out: same patch over REST (idempotent). COMMAND_ERROR is final.
+          if (!(err instanceof RemoteTransportError)) throw err;
+          zone = await api.updateZone(tokenRef.current, zoneId, patch);
+        }
+        release();
+        mergeServerZones([zone]);
+      } catch (err) {
+        release();
+        rollback(zoneId, g.unchanged(zoneId, fields, versions));
+        if (err instanceof ApiError && err.status === 401) return; // logout flow already running
+        const r = tRef.current.admin.remote;
+        const detail = errorMessage(err, r.updateFail);
+        showToast(
+          err instanceof RemoteCommandError || err instanceof ApiError ? format(r.rolledBack, { detail }) : detail,
+          "error"
+        );
+      }
+    },
+    [mergeServerZones, rollback, sendZoneCommand, showToast]
+  );
+
+  const flushSlider = useCallback(
+    (zoneId: string) => {
+      const q = guardsRef.current.sliders.get(zoneId);
+      if (!q) return;
+      if (q.timer !== null) {
+        window.clearTimeout(q.timer);
+        q.timer = null;
+      }
+      const patch = q.patch;
+      q.patch = {};
+      if (Object.keys(patch).length === 0) return;
+      q.lastSentAt = performance.now();
+      void commitZonePatch(zoneId, patch);
+    },
+    [commitZonePatch]
+  );
+
+  const endDrag = useCallback(
+    (zoneId: string) => {
+      const g = guardsRef.current;
+      const drag = g.drags.get(zoneId);
+      if (!drag) return;
+      drag.detach();
+      // Flush first: the in-flight hold then protects the final value until its ACK.
+      flushSlider(zoneId);
+      g.drags.delete(zoneId);
+    },
+    [flushSlider]
+  );
+
+  /** Marks a zone as actively dragged until pointer/key release (or DRAG_IDLE_MS of silence). */
+  const touchDrag = useCallback(
+    (zoneId: string) => {
+      const g = guardsRef.current;
+      const existing = g.drags.get(zoneId);
+      if (existing) {
+        window.clearTimeout(existing.idleTimer);
+        existing.idleTimer = window.setTimeout(() => endDrag(zoneId), DRAG_IDLE_MS);
+        return;
+      }
+      const finish = () => endDrag(zoneId);
+      const events = ["pointerup", "pointercancel", "keyup", "blur"] as const;
+      for (const ev of events) window.addEventListener(ev, finish);
+      const state: DragState = {
+        idleTimer: window.setTimeout(finish, DRAG_IDLE_MS),
+        detach: () => {
+          window.clearTimeout(state.idleTimer);
+          for (const ev of events) window.removeEventListener(ev, finish);
+        },
+      };
+      g.drags.set(zoneId, state);
+    },
+    [endDrag]
+  );
+
+  const handlePatch = useCallback(
+    (zoneId: string, patch: ZonePatch, mode: PatchMode) => {
+      applyLocalPatch(zoneId, patch);
+      if (mode === "immediate") {
+        void commitZonePatch(zoneId, patch);
+        return;
+      }
+      const g = guardsRef.current;
+      touchDrag(zoneId);
+      let q = g.sliders.get(zoneId);
+      if (!q) {
+        q = { patch: {}, timer: null, lastSentAt: -Infinity };
+        g.sliders.set(zoneId, q);
+      }
+      q.patch = { ...q.patch, ...patch };
+      const elapsed = performance.now() - q.lastSentAt;
+      if (elapsed >= SLIDER_THROTTLE_MS) {
+        flushSlider(zoneId);
+      } else if (q.timer === null) {
+        q.timer = window.setTimeout(() => flushSlider(zoneId), SLIDER_THROTTLE_MS - elapsed);
+      }
+    },
+    [applyLocalPatch, commitZonePatch, flushSlider, touchDrag]
+  );
+
+  const handleBulk = useCallback(
+    async (isPlaying: boolean) => {
+      const g = guardsRef.current;
+      const r = tRef.current.admin.remote;
+      const ids = zones.map((z) => z.id);
+      if (ids.length === 0) return;
+      setBulkBusy(true);
+      const fields: ZoneField[] = ["is_playing"];
+      for (const id of ids) g.bump(id, fields);
+      const versions = new Map(ids.map((id) => [id, g.versionsOf(id, fields)]));
+      const releases = ids.map((id) => g.hold(id, fields));
+      setZones((prev) => prev.map((z) => (ids.includes(z.id) ? { ...z, is_playing: isPlaying } : z)));
+      try {
+        const updated = await api.bulkSetPlayback(tokenRef.current, isPlaying);
+        releases.forEach((release) => release());
+        mergeServerZones(updated);
+        showToast(isPlaying ? r.bulkPlayed : r.bulkPaused);
+      } catch (err) {
+        releases.forEach((release) => release());
+        for (const id of ids) rollback(id, g.unchanged(id, fields, versions.get(id) ?? []));
+        if (!(err instanceof ApiError && err.status === 401)) {
+          showToast(format(r.rolledBack, { detail: errorMessage(err, r.bulkFail) }), "error");
+        }
+      } finally {
+        setBulkBusy(false);
+      }
+    },
+    [zones, mergeServerZones, rollback, showToast]
+  );
+
+  /* ---------------- pairing & zone CRUD ---------------- */
+
+  const handlePair = useCallback(
+    async (zoneId: string, code: string): Promise<boolean> => {
+      const r = tRef.current.admin.remote;
+      try {
+        const updated = await api.pairKiosk(tokenRef.current, { pairing_code: code, zone_id: zoneId });
+        mergeServerZones([updated]);
+        showToast(r.pairSuccess);
+        return true;
+      } catch (err) {
+        showToast(errorMessage(err, r.pairFail), "error");
+        return false;
+      }
+    },
+    [mergeServerZones, showToast]
+  );
+
+  const handleUnpair = useCallback(
+    async (zone: Zone) => {
+      const r = tRef.current.admin.remote;
+      if (!window.confirm(format(r.unpairConfirm, { zone: zone.name }))) return;
+      try {
+        const updated = await api.unpairKiosk(tokenRef.current, zone.id);
+        mergeServerZones([updated]);
+        showToast(r.unpaired);
+      } catch (err) {
+        showToast(errorMessage(err, r.unpairFail), "error");
+      }
+    },
+    [mergeServerZones, showToast]
+  );
+
+  const handleDelete = useCallback(
+    async (zone: Zone) => {
+      const r = tRef.current.admin.remote;
+      if (!window.confirm(format(r.deleteConfirm, { zone: zone.name }))) return;
+      try {
+        await api.deleteZone(tokenRef.current, zone.id);
+        guardsRef.current.forget(zone.id);
+        setZones((prev) => prev.filter((z) => z.id !== zone.id));
+        showToast(r.zoneDeleted);
+      } catch (err) {
+        showToast(errorMessage(err, r.deleteFail), "error");
+      }
+    },
+    [showToast]
+  );
+
+  const handleCreate = useCallback(
+    async (name: string, mode: SpaceMode): Promise<boolean> => {
+      const r = tRef.current.admin.remote;
+      try {
+        const created = await api.createZone(tokenRef.current, { name, space_mode: mode });
+        mergeServerZones([created]);
+        showToast(format(r.zoneAdded, { name: created.name }));
+        return true;
+      } catch (err) {
+        showToast(errorMessage(err, r.addFail), "error");
+        return false;
+      }
+    },
+    [mergeServerZones, showToast]
+  );
+
+  /* ---------------- render ---------------- */
+
+  const h = t.admin.header;
+  const banner = t.admin.banner;
+  const effectiveTier = subscription?.effective_tier ?? subscription?.plan_tier;
+  const daysLeft = trialDaysLeft(subscription, now);
+
+  const onTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+    let next = -1;
+    if (e.key === "ArrowRight") next = (index + 1) % TABS.length;
+    else if (e.key === "ArrowLeft") next = (index - 1 + TABS.length) % TABS.length;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = TABS.length - 1;
+    if (next < 0) return;
+    e.preventDefault();
+    const id = TABS[next].id;
+    setTab(id);
+    document.getElementById(`tab-${id}`)?.focus();
+  };
 
   return (
-    <div className="min-h-screen bg-[var(--bg-alabaster)] pb-16 text-[var(--ink-primary)]">
-      {/* Top Bar */}
+    <div className="min-h-dvh bg-[var(--bg-alabaster)] pb-16 text-[var(--ink-primary)]">
       <header className="sticky top-0 z-30 border-b border-[var(--border-hairline)] bg-[#F6F4EF]/92 backdrop-blur-md">
-        <div className="mx-auto flex max-w-5xl items-center justify-between px-5 py-3.5">
-          <div className="flex items-center gap-3">
+        <div className="mx-auto flex max-w-5xl items-center justify-between gap-2 px-5 py-2.5">
+          <div className="flex min-w-0 items-center gap-3">
             <Link href="/" className="font-editorial text-lg font-semibold">
               CloudMask
             </Link>
-            <span className="hidden text-xs text-[var(--ink-muted)] sm:inline">
+            <span className="hidden truncate text-xs text-[var(--ink-muted)] sm:inline">
               / {clinic?.name || session.clinic_name}
             </span>
           </div>
 
-          <div className="flex items-center gap-2.5">
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[#FBF9F5] px-3 py-1 text-[11px] text-[var(--ink-secondary)]">
-              <Wifi className="h-3 w-3 text-[#264653]" />
-              {wsConnected ? "실시간 WS 연결" : "실시간 동기화"}
+          <div className="flex items-center gap-2">
+            <span
+              role="status"
+              className="inline-flex min-h-8 items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[#FBF9F5] px-3 text-[11px] text-[var(--ink-secondary)]"
+            >
+              {connected ? (
+                <Wifi className="h-3 w-3 text-[#2E7D5B]" aria-hidden="true" />
+              ) : (
+                <WifiOff className="h-3 w-3 text-[#C28D49]" aria-hidden="true" />
+              )}
+              {connected ? h.wsLive : h.httpSync}
             </span>
+            <LocaleSwitcher />
             <Link
               href="/kiosk"
               target="_blank"
-              className="hidden rounded-full border border-[var(--border-hairline)] px-3 py-1.5 text-xs font-medium hover:bg-[#ECE8DF] sm:inline-flex"
+              rel="noopener"
+              className="hidden min-h-9 items-center rounded-full border border-[var(--border-hairline)] px-3 text-xs font-medium hover:bg-[#ECE8DF] sm:inline-flex"
             >
-              키오스크 새 창 ↗
+              {h.openKiosk}
             </Link>
             <button
+              id="logout-btn"
               type="button"
-              onClick={handleLogout}
-              aria-label="로그아웃"
-              className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-[var(--border-hairline)] text-[var(--ink-secondary)] hover:bg-[#ECE8DF]"
+              onClick={() => onLogout()}
+              aria-label={h.logout}
+              title={h.logout}
+              className="inline-flex h-11 w-11 cursor-pointer items-center justify-center rounded-full border border-[var(--border-hairline)] text-[var(--ink-secondary)] hover:bg-[#ECE8DF] sm:h-9 sm:w-9"
             >
-              <LogOut className="h-3.5 w-3.5" />
+              <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           </div>
         </div>
 
-        {/* Mobile-friendly Tabs */}
-        <div className="mx-auto flex max-w-5xl gap-1 overflow-x-auto px-5 pb-2.5">
-          {(
-            [
-              { id: "remote", label: "원격 리모컨", icon: Radio },
-              { id: "schedules", label: "자동 스케줄", icon: CalendarClock },
-              { id: "branding", label: "안심 디스플레이", icon: Palette },
-              { id: "billing", label: "구독 · 결제", icon: CreditCard },
-            ] as const
-          ).map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              id={`tab-${id}`}
-              type="button"
-              onClick={() => setTab(id)}
-              className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-medium transition ${
-                tab === id
-                  ? "bg-[#1A1E21] text-[#F6F4EF]"
-                  : "text-[var(--ink-secondary)] hover:bg-[#EAE6DD]"
-              }`}
-            >
-              <Icon className="h-3.5 w-3.5" />
-              {label}
-            </button>
-          ))}
+        <div
+          role="tablist"
+          aria-label={h.tablist}
+          className="mx-auto flex max-w-5xl gap-1 overflow-x-auto px-5 pb-2.5"
+        >
+          {TABS.map(({ id, icon: Icon }, index) => {
+            const selected = tab === id;
+            return (
+              <button
+                key={id}
+                id={`tab-${id}`}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                aria-controls={`panel-${id}`}
+                tabIndex={selected ? 0 : -1}
+                onClick={() => setTab(id)}
+                onKeyDown={(e) => onTabKeyDown(e, index)}
+                className={`inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-4 text-xs font-medium transition sm:min-h-9 ${
+                  selected ? "bg-[#1A1E21] text-[#F6F4EF]" : "text-[var(--ink-secondary)] hover:bg-[#EAE6DD]"
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                {t.admin.tabs[id]}
+              </button>
+            );
+          })}
         </div>
       </header>
 
-      {/* Toast Notification */}
-      {toast && (
-        <div className="fixed bottom-5 left-1/2 z-50 -translate-x-1/2 rounded-full bg-[#1A1E21] px-5 py-2.5 text-xs font-medium text-[#F6F4EF] shadow-lg">
-          {toast}
-        </div>
-      )}
+      {/* Toast: live region stays mounted so screen readers announce each message. */}
+      <div
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        className="pointer-events-none fixed inset-x-0 bottom-5 z-50 flex justify-center px-4"
+      >
+        {toast && (
+          <div
+            key={toast.key}
+            className={`pointer-events-auto flex max-w-md items-center gap-2 rounded-2xl py-1.5 pr-1.5 pl-5 text-xs font-medium shadow-lg ${
+              toast.tone === "error" ? "bg-[#8A3A28] text-white" : "bg-[#1A1E21] text-[#F6F4EF]"
+            }`}
+          >
+            <span>{toast.message}</span>
+            <button
+              type="button"
+              onClick={dismissToast}
+              aria-label={t.admin.toast.close}
+              className="inline-flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-full hover:bg-white/10 sm:h-8 sm:w-8"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+      </div>
 
       <main className="mx-auto max-w-5xl px-5 pt-7">
-        {/* Trial Banner */}
-        {subscription?.plan_tier === "trial" && (
+        {effectiveTier === "expired" ? (
+          <div
+            role="alert"
+            className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#C76F5B]/30 bg-[#C76F5B]/10 px-4 py-3 text-xs text-[#8A3A28]"
+          >
+            <span>{banner.expired}</span>
+            <button
+              type="button"
+              onClick={() => setTab("billing")}
+              className="min-h-11 cursor-pointer font-semibold underline underline-offset-4 sm:min-h-0"
+            >
+              {banner.viewPlans}
+            </button>
+          </div>
+        ) : subscription?.plan_tier === "trial" ? (
           <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#264653]/20 bg-[#EBF1F3] px-4 py-3 text-xs text-[#1E3944]">
             <span>
-              <strong>Clinic 14일 무료체험 중</strong> ({trialDaysLeft}일 남음) · 최대 5개 존, 원격 제어,
-              자동 스케줄, 병원 로고 커스텀 모두 사용 가능
+              <strong>{banner.trial}</strong>
+              {daysLeft !== null && ` ${format(banner.trialDays, { days: daysLeft })}`} · {banner.trialBody}
             </span>
             <button
               type="button"
               onClick={() => setTab("billing")}
-              className="cursor-pointer font-semibold underline underline-offset-4"
+              className="min-h-11 cursor-pointer font-semibold underline underline-offset-4 sm:min-h-0"
             >
-              요금제 보기 →
+              {banner.viewPlans}
             </button>
           </div>
-        )}
+        ) : null}
 
-        {/* TAB 1: REMOTE CONTROL */}
-        {tab === "remote" && (
-          <div className="space-y-6">
-            {/* Quick 6-Digit Kiosk Pairing Bar */}
-            <form
-              onSubmit={handlePairKiosk}
-              className="rounded-2xl border border-[var(--border-hairline)] bg-[#FBF9F5] p-5"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-sm font-semibold">대기실 태블릿 6자리 코드 페어링</h2>
-                  <p className="mt-0.5 text-xs text-[var(--ink-secondary)]">
-                    대기실 태블릿에서 <code className="font-mono">/kiosk</code>를 열고 화면에 뜬 6자리 코드를
-                    입력하세요.
-                  </p>
-                </div>
-                <Link
-                  href="/kiosk"
-                  target="_blank"
-                  className="text-xs font-medium text-[#264653] underline underline-offset-4"
-                >
-                  키오스크 화면 열기 ↗
-                </Link>
-              </div>
-
-              <div className="mt-4 grid gap-2.5 sm:grid-cols-[1fr_1fr_auto]">
-                <select
-                  id="pair-zone-select"
-                  value={pairTargetZoneId}
-                  onChange={(e) => setPairTargetZoneId(e.target.value)}
-                  className="rounded-xl border border-[var(--border-hairline)] bg-white px-3 py-2.5 text-sm outline-none focus:border-[#264653]"
-                >
-                  {zones.map((z) => (
-                    <option key={z.id} value={z.id}>
-                      {z.name} {z.paired ? "(연동됨)" : "(미연동)"}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  id="pair-code-input"
-                  type="text"
-                  maxLength={7}
-                  placeholder="6자리 코드 (예: 482910)"
-                  value={pairCodeInput}
-                  onChange={(e) => setPairCodeInput(e.target.value.replace(/[^\d]/g, "").slice(0, 6))}
-                  className="rounded-xl border border-[var(--border-hairline)] bg-white px-3.5 py-2.5 font-mono text-sm tracking-widest outline-none focus:border-[#264653]"
-                />
-                <button
-                  id="pair-submit-btn"
-                  type="submit"
-                  className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-[#264653] px-5 py-2.5 text-sm font-medium text-[#F6F4EF] transition hover:bg-[#1D3640]"
-                >
-                  <Link2 className="h-4 w-4" />
-                  즉시 연결
-                </button>
-              </div>
-            </form>
-
-            {/* Zone Remote Control Cards */}
-            <div className="grid gap-5 md:grid-cols-2">
-              {zones.map((z) => (
-                <section
-                  key={z.id}
-                  className="rounded-2xl border border-[var(--border-hairline)] bg-[#FBF9F5] p-6"
-                >
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <h3 className="font-editorial text-xl font-medium">{z.name}</h3>
-                      <div className="mt-1 flex items-center gap-2 text-xs text-[var(--ink-muted)]">
-                        <span
-                          className={`inline-block h-2 w-2 rounded-full ${
-                            z.device_online
-                              ? "bg-[#2E7D5B]"
-                              : z.paired
-                                ? "bg-[#C28D49]"
-                                : "bg-[#B5BDC2]"
-                          }`}
-                        />
-                        <span>
-                          {z.device_online
-                            ? "태블릿 온라인 · 실시간 제어 중"
-                            : z.paired
-                              ? "페어링됨 (태블릿 대기 중)"
-                              : "미연동 존"}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => void sendZonePatch(z.id, { is_playing: !z.is_playing })}
-                        className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
-                          z.is_playing
-                            ? "bg-[#1A1E21] text-[#F6F4EF]"
-                            : "border border-[var(--border-hairline)] bg-white text-[var(--ink-primary)]"
-                        }`}
-                      >
-                        {z.is_playing ? (
-                          <>
-                            <Pause className="h-3 w-3" /> 보호 중
-                          </>
-                        ) : (
-                          <>
-                            <Play className="h-3 w-3 fill-current" /> 일시정지
-                          </>
-                        )}
-                      </button>
-                      {z.paired && (
-                        <button
-                          type="button"
-                          onClick={() => void handleUnpairKiosk(z.id)}
-                          title="태블릿 연결 해제"
-                          className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-[var(--border-hairline)] text-[var(--ink-muted)] hover:text-[#9C422E]"
-                        >
-                          <Unlink className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                      {zones.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteZone(z.id)}
-                          title="존 삭제"
-                          className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-[var(--border-hairline)] text-[var(--ink-muted)] hover:text-[#9C422E]"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* 4-Space 1-Tap Switcher */}
-                  <div className="mt-5 grid grid-cols-2 gap-2 sm:grid-cols-4">
-                    {SPACE_ORDER.map((mode) => {
-                      const active = z.space_mode === mode;
-                      return (
-                        <button
-                          key={mode}
-                          type="button"
-                          onClick={() => void sendZonePatch(z.id, { space_mode: mode })}
-                          className={`cursor-pointer rounded-xl border px-2.5 py-2.5 text-left transition ${
-                            active
-                              ? "border-[#264653] bg-[#264653] text-[#F6F4EF]"
-                              : "border-[var(--border-hairline)] bg-[#F4F1EA] text-[var(--ink-primary)] hover:bg-[#EAE5DC]"
-                          }`}
-                        >
-                          <div className="text-xs font-semibold">{SPACE_SPECS[mode].labelKo}</div>
-                          <div className={`text-[10px] ${active ? "text-white/70" : "text-[var(--ink-muted)]"}`}>
-                            {SPACE_SPECS[mode].labelEn}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {/* Acoustic Sliders */}
-                  <div className="mt-5 space-y-3.5">
-                    <div>
-                      <div className="mb-1 flex justify-between text-xs text-[var(--ink-secondary)]">
-                        <span>말소리 마스킹 강도</span>
-                        <span className="font-mono">{z.masking_level}%</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={100}
-                        value={z.masking_level}
-                        onChange={(e) =>
-                          void sendZonePatch(z.id, { masking_level: Number(e.target.value) })
-                        }
-                        className="cm-slider"
-                      />
-                    </div>
-
-                    <div>
-                      <div className="mb-1 flex justify-between text-xs text-[var(--ink-secondary)]">
-                        <span>생성형 피아노 밀도</span>
-                        <span className="font-mono">{z.piano_density}%</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={100}
-                        value={z.piano_density}
-                        onChange={(e) =>
-                          void sendZonePatch(z.id, { piano_density: Number(e.target.value) })
-                        }
-                        className="cm-slider"
-                      />
-                    </div>
-
-                    <div>
-                      <div className="mb-1 flex justify-between text-xs text-[var(--ink-secondary)]">
-                        <span>마스터 볼륨</span>
-                        <span className="font-mono">{z.master_volume}%</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={100}
-                        value={z.master_volume}
-                        onChange={(e) =>
-                          void sendZonePatch(z.id, { master_volume: Number(e.target.value) })
-                        }
-                        className="cm-slider"
-                      />
-                    </div>
-                  </div>
-
-                  {/* Theme Override & Optional Local FFT */}
-                  <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-4">
-                    <div className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[#F2EFE8] p-0.5 text-[11px]">
-                      {(
-                        [
-                          { id: "auto", label: "자동" },
-                          { id: "light", label: "라이트" },
-                          { id: "dark", label: "다크" },
-                        ] as Array<{ id: ThemeOverride; label: string }>
-                      ).map((tOpt) => (
-                        <button
-                          key={tOpt.id}
-                          type="button"
-                          onClick={() => void sendZonePatch(z.id, { theme_override: tOpt.id })}
-                          className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition ${
-                            z.theme_override === tOpt.id
-                              ? "bg-[#1A1E21] text-[#F6F4EF]"
-                              : "text-[var(--ink-secondary)]"
-                          }`}
-                        >
-                          {tOpt.label}
-                        </button>
-                      ))}
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => void sendZonePatch(z.id, { fft_enabled: !z.fft_enabled })}
-                      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-medium transition ${
-                        z.fft_enabled
-                          ? "border-[#264653] bg-[#264653] text-white"
-                          : "border-[var(--border-hairline)] bg-white text-[var(--ink-secondary)]"
-                      }`}
-                    >
-                      {z.fft_enabled ? <Mic className="h-3 w-3" /> : <MicOff className="h-3 w-3" />}
-                      로컬 FFT {z.fft_enabled ? "ON" : "OFF (기본)"}
-                    </button>
-                  </div>
-                </section>
-              ))}
-            </div>
-
-            {/* Add Zone Form */}
-            <form
-              onSubmit={handleCreateZone}
-              className="flex flex-wrap items-center gap-3 rounded-2xl border border-dashed border-[#1A1E21]/20 bg-[#FBF9F5]/70 p-4"
-            >
-              <input
-                id="new-zone-name"
-                type="text"
-                placeholder="새 공간 이름 (예: 2번 상담실 복도)"
-                value={newZoneName}
-                onChange={(e) => setNewZoneName(e.target.value)}
-                className="min-w-[200px] flex-1 rounded-xl border border-[var(--border-hairline)] bg-white px-3.5 py-2 text-sm outline-none focus:border-[#264653]"
+        {!loaded ? (
+          <p role="status" className="py-10 text-center text-sm text-[var(--ink-muted)]">
+            {t.admin.loading}
+          </p>
+        ) : (
+          <>
+            <div role="tabpanel" id="panel-remote" aria-labelledby="tab-remote" hidden={tab !== "remote"}>
+              <RemoteTab
+                t={t}
+                zones={zones}
+                subscription={subscription}
+                initialPairCode={initialPairCode}
+                bulkBusy={bulkBusy}
+                onPatch={handlePatch}
+                onBulk={(isPlaying) => void handleBulk(isPlaying)}
+                onPair={handlePair}
+                onUnpair={handleUnpair}
+                onDelete={handleDelete}
+                onCreate={handleCreate}
               />
-              <select
-                value={newZoneMode}
-                onChange={(e) => setNewZoneMode(e.target.value as SpaceMode)}
-                className="rounded-xl border border-[var(--border-hairline)] bg-white px-3 py-2 text-sm outline-none"
-              >
-                {SPACE_ORDER.map((m) => (
-                  <option key={m} value={m}>
-                    {SPACE_SPECS[m].labelKo} ({SPACE_SPECS[m].useCaseKo})
-                  </option>
-                ))}
-              </select>
-              <button
-                id="add-zone-btn"
-                type="submit"
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[#1A1E21] px-4 py-2 text-sm font-medium text-[#F6F4EF] hover:bg-[#2F363B]"
-              >
-                <Plus className="h-4 w-4" />존 추가 ({zones.length}/{subscription?.max_zones ?? 1})
-              </button>
-            </form>
-          </div>
-        )}
-
-        {/* TAB 2: SCHEDULES */}
-        {tab === "schedules" && (
-          <div className="space-y-6">
-            <form
-              onSubmit={handleAddSchedule}
-              className="rounded-2xl border border-[var(--border-hairline)] bg-[#FBF9F5] p-6"
-            >
-              <h2 className="font-editorial text-xl font-medium">영업시간 자동 모드 스케줄러</h2>
-              <p className="mt-1 text-xs text-[var(--ink-secondary)]">
-                개원 시간엔 파란하늘, 진료 피크 시간엔 구름·협곡으로 자동 전환되며 오프라인 상태에서도 태블릿이
-                자체 실행합니다.
-              </p>
-
-              <div className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                <div>
-                  <label className="mb-1 block text-xs text-[var(--ink-muted)]">대상 존</label>
-                  <select
-                    value={schedZoneId}
-                    onChange={(e) => setSchedZoneId(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--border-hairline)] bg-white px-3 py-2 text-sm"
-                  >
-                    {zones.map((z) => (
-                      <option key={z.id} value={z.id}>
-                        {z.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="mb-1 block text-xs text-[var(--ink-muted)]">전환 시각</label>
-                  <input
-                    type="time"
-                    value={schedTime}
-                    onChange={(e) => setSchedTime(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--border-hairline)] bg-white px-3 py-2 text-sm"
-                  />
-                </div>
-
-                <div>
-                  <label className="mb-1 block text-xs text-[var(--ink-muted)]">공간 모드</label>
-                  <select
-                    value={schedMode}
-                    onChange={(e) => setSchedMode(e.target.value as SpaceMode)}
-                    className="w-full rounded-xl border border-[var(--border-hairline)] bg-white px-3 py-2 text-sm"
-                  >
-                    {SPACE_ORDER.map((m) => (
-                      <option key={m} value={m}>
-                        {SPACE_SPECS[m].labelKo}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="mb-1 block text-xs text-[var(--ink-muted)]">
-                    마스킹 {schedMasking}% · 피아노 {schedPiano}%
-                  </label>
-                  <div className="flex items-center gap-2 pt-2">
-                    <input
-                      type="range"
-                      min={0}
-                      max={100}
-                      value={schedMasking}
-                      onChange={(e) => setSchedMasking(Number(e.target.value))}
-                      className="cm-slider"
-                    />
-                    <input
-                      type="range"
-                      min={0}
-                      max={100}
-                      value={schedPiano}
-                      onChange={(e) => setSchedPiano(Number(e.target.value))}
-                      className="cm-slider"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div className="mt-4 flex flex-wrap items-center justify-between gap-4">
-                <div className="flex flex-wrap gap-1.5">
-                  {DAY_LABELS.map((d) => {
-                    const checked = schedDays.includes(d.num);
-                    return (
-                      <button
-                        key={d.num}
-                        type="button"
-                        onClick={() =>
-                          setSchedDays((prev) =>
-                            checked ? prev.filter((x) => x !== d.num) : [...prev, d.num].sort()
-                          )
-                        }
-                        className={`h-8 w-8 cursor-pointer rounded-full text-xs font-medium ${
-                          checked
-                            ? "bg-[#264653] text-white"
-                            : "border border-[var(--border-hairline)] bg-white text-[var(--ink-secondary)]"
-                        }`}
-                      >
-                        {d.label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <button
-                  type="submit"
-                  className="cursor-pointer rounded-full bg-[#1A1E21] px-5 py-2 text-xs font-medium text-[#F6F4EF] hover:bg-[#2F363B]"
-                >
-                  스케줄 추가
-                </button>
-              </div>
-            </form>
-
-            <div className="space-y-3">
-              {zones.map((z) => (
-                <div
-                  key={z.id}
-                  className="rounded-2xl border border-[var(--border-hairline)] bg-[#FBF9F5] p-5"
-                >
-                  <h3 className="text-sm font-semibold">{z.name}</h3>
-                  {z.schedules.length === 0 ? (
-                    <p className="mt-2 text-xs text-[var(--ink-muted)]">등록된 스케줄이 없습니다.</p>
-                  ) : (
-                    <ul className="mt-3 divide-y divide-[var(--border-hairline)]">
-                      {z.schedules.map((s) => (
-                        <li key={s.id} className="flex items-center justify-between py-2.5 text-sm">
-                          <div className="flex flex-wrap items-center gap-3">
-                            <span className="font-mono font-semibold">{s.start_time}</span>
-                            <span className="rounded-full bg-[#EFECE5] px-2.5 py-0.5 text-xs font-medium">
-                              {SPACE_SPECS[s.space_mode].labelKo}
-                            </span>
-                            <span className="text-xs text-[var(--ink-muted)]">
-                              {s.days_of_week
-                                .map((d) => DAY_LABELS.find((x) => x.num === d)?.label)
-                                .join("·")}
-                            </span>
-                            <span className="font-mono text-xs text-[var(--ink-muted)]">
-                              M {s.masking_level}% / P {s.piano_density}%
-                            </span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => void handleDeleteSchedule(z.id, s.id)}
-                            className="cursor-pointer text-[var(--ink-muted)] hover:text-[#9C422E]"
-                          >
-                            <Trash2 className="h-4 w-4" />
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              ))}
             </div>
-          </div>
-        )}
-
-        {/* TAB 3: CLINIC BRANDING & VISIBLE PRIVACY DISPLAY */}
-        {tab === "branding" && (
-          <form
-            onSubmit={handleSaveBranding}
-            className="max-w-2xl rounded-2xl border border-[var(--border-hairline)] bg-[#FBF9F5] p-6"
-          >
-            <h2 className="font-editorial text-xl font-medium">안심 디스플레이 브랜딩 설정</h2>
-            <p className="mt-1 text-xs text-[var(--ink-secondary)]">
-              대기실 태블릿 상단에 표시되는 병원 로고와 하단 프라이버시 안심 문구를 설정합니다.
-            </p>
-
-            <div className="mt-6 space-y-4">
-              <div>
-                <label className="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">
-                  병원 로고 이미지 (Clinic 플랜 · 2MB 이하 PNG/SVG/JPG)
-                </label>
-                <div className="flex items-center gap-4">
-                  {clinic?.logo_url ? (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img
-                      src={`${getApiBaseUrl()}${clinic.logo_url}`}
-                      alt="병원 로고"
-                      className="h-12 max-w-[140px] rounded border border-[var(--border-hairline)] bg-white p-1.5 object-contain"
-                    />
-                  ) : (
-                    <div className="flex h-12 w-28 items-center justify-center rounded border border-dashed border-[var(--border-hairline)] text-[11px] text-[var(--ink-muted)]">
-                      로고 없음
-                    </div>
-                  )}
-                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-white px-4 py-2 text-xs font-medium hover:bg-[#ECE8DF]">
-                    <Upload className="h-3.5 w-3.5" />
-                    로고 파일 선택
-                    <input
-                      type="file"
-                      accept="image/png,image/jpeg,image/webp,image/svg+xml"
-                      onChange={handleLogoUpload}
-                      className="hidden"
-                    />
-                  </label>
-                </div>
-              </div>
-
-              <div>
-                <label className="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
-                  대기실 표시 병원/센터명
-                </label>
-                <input
-                  type="text"
-                  value={brandName}
-                  onChange={(e) => setBrandName(e.target.value)}
-                  className="w-full rounded-xl border border-[var(--border-hairline)] bg-white px-3.5 py-2.5 text-sm outline-none focus:border-[#264653]"
-                />
-              </div>
-
-              <div>
-                <label className="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
-                  하단 프라이버시 안심 배지 문구
-                </label>
-                <input
-                  type="text"
-                  value={brandNotice}
-                  onChange={(e) => setBrandNotice(e.target.value)}
-                  className="w-full rounded-xl border border-[var(--border-hairline)] bg-white px-3.5 py-2.5 text-sm outline-none focus:border-[#264653]"
-                />
-              </div>
-
-              <div>
-                <label className="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">
-                  기본 인테리어 조명 테마
-                </label>
-                <div className="grid grid-cols-3 gap-2 text-xs">
-                  {(
-                    [
-                      { id: "auto", label: "4공간 자동 연동" },
-                      { id: "light", label: "라이트 고정 (밝은 병원)" },
-                      { id: "dark", label: "다크 고정 (은은한 상담실)" },
-                    ] as Array<{ id: ThemeOverride; label: string }>
-                  ).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => setBrandTheme(opt.id)}
-                      className={`cursor-pointer rounded-xl border px-3 py-2.5 font-medium transition ${
-                        brandTheme === opt.id
-                          ? "border-[#1A1E21] bg-[#1A1E21] text-[#F6F4EF]"
-                          : "border-[var(--border-hairline)] bg-white text-[var(--ink-secondary)]"
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
+            <div role="tabpanel" id="panel-schedules" aria-labelledby="tab-schedules" hidden={tab !== "schedules"}>
+              <SchedulesTab
+                t={t}
+                token={token}
+                zones={zones}
+                clinic={clinic}
+                subscription={subscription}
+                setZones={setZones}
+                showToast={showToast}
+              />
             </div>
-
-            <div className="mt-6 flex items-center justify-between border-t border-[var(--border-hairline)] pt-5">
-              <span className="inline-flex items-center gap-1.5 text-xs text-[var(--ink-muted)]">
-                <ShieldCheck className="h-4 w-4 text-[#264653]" />
-                저장 즉시 연결된 대기실 화면에 반영됩니다.
-              </span>
-              <button
-                type="submit"
-                className="cursor-pointer rounded-full bg-[#264653] px-5 py-2.5 text-xs font-medium text-[#F6F4EF] hover:bg-[#1D3640]"
-              >
-                브랜딩 저장
-              </button>
+            <div role="tabpanel" id="panel-branding" aria-labelledby="tab-branding" hidden={tab !== "branding"}>
+              <BrandingTab
+                t={t}
+                token={token}
+                clinic={clinic}
+                subscription={subscription}
+                onClinic={setClinic}
+                showToast={showToast}
+              />
             </div>
-          </form>
-        )}
-
-        {/* TAB 4: BILLING & TOSSPAYMENTS */}
-        {tab === "billing" && (
-          <div className="space-y-6">
-            <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[var(--border-hairline)] bg-[#FBF9F5] p-6">
-              <div>
-                <div className="text-xs text-[var(--ink-muted)]">현재 구독 상태</div>
-                <div className="font-editorial mt-1 text-2xl font-medium uppercase">
-                  {subscription?.plan_tier === "trial"
-                    ? `14일 무료체험 (${trialDaysLeft}일 남음)`
-                    : `${subscription?.plan_tier} (${subscription?.billing_cycle === "yearly" ? "연간" : "월간"})`}
-                </div>
-                <p className="mt-1 text-xs text-[var(--ink-secondary)]">
-                  허용 플레이어 최대 {subscription?.max_zones ?? 1}대 · 상태: {subscription?.status}
-                </p>
-              </div>
-
-              <div className="inline-flex rounded-full border border-[var(--border-hairline)] bg-[#F1EEE7] p-1 text-xs font-medium">
-                <button
-                  type="button"
-                  onClick={() => setBillingCycle("monthly")}
-                  className={`cursor-pointer rounded-full px-3.5 py-1.5 ${
-                    billingCycle === "monthly" ? "bg-[#1A1E21] text-[#F6F4EF]" : "text-[var(--ink-secondary)]"
-                  }`}
-                >
-                  월간 결제
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setBillingCycle("yearly")}
-                  className={`cursor-pointer rounded-full px-3.5 py-1.5 ${
-                    billingCycle === "yearly" ? "bg-[#1A1E21] text-[#F6F4EF]" : "text-[var(--ink-secondary)]"
-                  }`}
-                >
-                  연간 20% 할인
-                </button>
-              </div>
+            <div role="tabpanel" id="panel-billing" aria-labelledby="tab-billing" hidden={tab !== "billing"}>
+              <BillingTab
+                t={t}
+                token={token}
+                clinic={clinic}
+                subscription={subscription}
+                payments={payments}
+                trialDaysLeft={daysLeft}
+                onSubscription={setSubscription}
+                onPayments={setPayments}
+                showToast={showToast}
+              />
             </div>
-
-            <div className="grid gap-5 md:grid-cols-2">
-              <div className="rounded-2xl border border-[var(--border-hairline)] bg-[#FBF9F5] p-6">
-                <div className="text-xs font-medium text-[var(--ink-muted)] uppercase">Solo</div>
-                <div className="font-editorial mt-2 text-3xl font-semibold">
-                  {billingCycle === "yearly" ? "23,200원" : "29,000원"}
-                  <span className="ml-1 text-sm font-normal text-[var(--ink-muted)]">/ 월</span>
-                </div>
-                <ul className="mt-4 space-y-2 text-xs text-[var(--ink-secondary)]">
-                  <li className="flex items-center gap-2">
-                    <Check className="h-3.5 w-3.5 text-[#264653]" /> 플레이어 1대 · 4공간 + 피아노 엔진
-                  </li>
-                  <li className="flex items-center gap-2">
-                    <Check className="h-3.5 w-3.5 text-[#264653]" /> 오프라인 PWA · QR 리모컨
-                  </li>
-                </ul>
-                <button
-                  type="button"
-                  onClick={() => void handleSubscribeToss("solo")}
-                  className="mt-6 w-full cursor-pointer rounded-full border border-[#1A1E21] py-2.5 text-xs font-medium hover:bg-[#1A1E21] hover:text-[#F6F4EF]"
-                >
-                  토스페이먼츠(테스트)로 Solo 구독 시작
-                </button>
-              </div>
-
-              <div className="rounded-2xl border border-[#1A1E21] bg-[#191E22] p-6 text-[#F2EFE8]">
-                <div className="text-xs font-medium text-[#9FB4BF] uppercase">Clinic</div>
-                <div className="font-editorial mt-2 text-3xl font-semibold">
-                  {billingCycle === "yearly" ? "63,200원" : "79,000원"}
-                  <span className="ml-1 text-sm font-normal text-[#9AA5AC]">/ 월</span>
-                </div>
-                <ul className="mt-4 space-y-2 text-xs text-[#CED6DB]">
-                  <li className="flex items-center gap-2">
-                    <Check className="h-3.5 w-3.5 text-[#88B4C4]" /> 최대 5대 멀티존 · 원격 리모컨
-                  </li>
-                  <li className="flex items-center gap-2">
-                    <Check className="h-3.5 w-3.5 text-[#88B4C4]" /> 병원 로고 커스텀 · 자동 스케줄 · 로컬 FFT
-                  </li>
-                </ul>
-                <button
-                  type="button"
-                  onClick={() => void handleSubscribeToss("clinic")}
-                  className="mt-6 w-full cursor-pointer rounded-full bg-[#F6F4EF] py-2.5 text-xs font-semibold text-[#191E22] hover:bg-[#E4E0D7]"
-                >
-                  토스페이먼츠(테스트)로 Clinic 구독 시작
-                </button>
-              </div>
-            </div>
-
-            {payments.length > 0 && (
-              <div className="rounded-2xl border border-[var(--border-hairline)] bg-[#FBF9F5] p-6">
-                <h3 className="text-sm font-semibold">결제 내역</h3>
-                <ul className="mt-3 divide-y divide-[var(--border-hairline)] text-xs">
-                  {payments.map((p) => (
-                    <li key={p.id} className="flex items-center justify-between py-2.5">
-                      <div>
-                        <span className="font-semibold uppercase">{p.plan_tier}</span>
-                        <span className="ml-2 text-[var(--ink-muted)]">({p.order_id})</span>
-                      </div>
-                      <div className="font-mono font-medium">
-                        {p.amount_krw.toLocaleString("ko-KR")}원 · {p.status}
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-          </div>
+          </>
         )}
       </main>
     </div>
   );
 }
 
+/* ------------------------------------------------------------------ */
+/* Session gate                                                        */
+/* ------------------------------------------------------------------ */
+
+function LoadingScreen() {
+  const t = useMessages();
+  return (
+    <div
+      role="status"
+      className="flex min-h-dvh items-center justify-center bg-[var(--bg-alabaster)] text-sm text-[var(--ink-muted)]"
+    >
+      {t.admin.loading}
+    </div>
+  );
+}
+
+function AdminRoot() {
+  const searchParams = useSearchParams();
+  const hydrated = useHydrated();
+  const session = useAdminSession();
+  const t = useMessages();
+  const [authNotice, setAuthNotice] = useState("");
+
+  const pairParam = searchParams.get("pair");
+  const initialPairCode = pairParam && /^\d{6}$/.test(pairParam) ? pairParam : "";
+  const expiredNotice = t.admin.auth.sessionExpired;
+
+  const hasSessionRef = useRef(false);
+  useEffect(() => {
+    hasSessionRef.current = session !== null;
+  }, [session]);
+
+  const logout = useCallback((notice?: string) => {
+    void api.logoutAuth();
+    saveSession(null);
+    setAuthNotice(notice ?? "");
+  }, []);
+
+  // Persist transparent token rotations; a null emission means the refresh cookie is gone.
+  useEffect(
+    () =>
+      onAuthTokenChange((next) => {
+        if (!hasSessionRef.current) return; // a late refresh must not resurrect a logged-out session
+        if (next) {
+          updateSessionToken(next);
+        } else {
+          saveSession(null);
+          setAuthNotice(expiredNotice);
+        }
+      }),
+    [expiredNotice]
+  );
+
+  if (!hydrated) return <LoadingScreen />;
+
+  if (!session) {
+    return (
+      <AuthScreen
+        notice={authNotice || undefined}
+        onSession={(s) => {
+          setAuthNotice("");
+          saveSession(s);
+        }}
+      />
+    );
+  }
+
+  return <Dashboard key={session.user_id} session={session} onLogout={logout} initialPairCode={initialPairCode} />;
+}
+
 export default function AdminAppPage() {
   return (
-    <Suspense
-      fallback={
-        <div className="flex min-h-screen items-center justify-center bg-[var(--bg-alabaster)] text-sm text-[var(--ink-muted)]">
-          리모컨 대시보드를 불러오는 중입니다...
-        </div>
-      }
-    >
-      <AdminDashboardInner />
+    <Suspense fallback={<LoadingScreen />}>
+      <AdminRoot />
     </Suspense>
   );
 }

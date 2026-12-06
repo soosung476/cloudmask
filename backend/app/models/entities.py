@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, JSON, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, JSON, String, Text, false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -57,10 +57,14 @@ class Subscription(Base):
     )
     plan_tier: Mapped[str] = mapped_column(String(24), default="trial", nullable=False)  # trial | solo | clinic
     billing_cycle: Mapped[str] = mapped_column(String(24), default="monthly", nullable=False)  # monthly | yearly
-    status: Mapped[str] = mapped_column(String(24), default="trialing", nullable=False)  # trialing | active | canceled
+    # trialing | active | past_due | canceled
+    status: Mapped[str] = mapped_column(String(24), default="trialing", nullable=False)
     max_zones: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
     trial_ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     current_period_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancel_at_period_end: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
     toss_customer_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     toss_billing_key_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

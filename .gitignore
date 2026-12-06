@@ -3,6 +3,8 @@ backend/.venv/
 backend/__pycache__/
 **/__pycache__/
 *.pyc
+*.egg-info/
+*.db
 backend/*.db
 backend/tests/*.db
 backend/uploads/*

@@ -1,54 +1,211 @@
-const CACHE_NAME = "cloudmask-pwa-v2";
-const PRECACHE_URLS = [
-  "/",
-  "/kiosk",
-  "/app",
+/* CloudMask PWA service worker
+ *
+ * Strategy overview
+ * - Pages (navigations, /, /app, /kiosk): network-first with a 3.5s timeout, falling back to the
+ *   cached shell (ignoreSearch so /app?pair=123456 or /kiosk?x still resolves offline).
+ * - /audio/* and /_next/static/* (immutable, content-hashed): cache-first.
+ * - /uploads/* (clinic logos) and /icons/*, /manifest.json: stale-while-revalidate so the kiosk
+ *   keeps its branding during Wi-Fi drops.
+ * - /api/* and /ws/* are never intercepted.
+ *
+ * Versioning: bump CACHE_VERSION when the shell/precache list changes. The static + audio caches
+ * have their own versions because their URLs are content-addressed; keeping them across deploys
+ * means a long-running kiosk tab can still lazy-load chunks from the build it booted with.
+ */
+const CACHE_VERSION = "v4";
+const PAGE_CACHE = `cloudmask-pages-${CACHE_VERSION}`;
+const ASSET_CACHE = `cloudmask-assets-${CACHE_VERSION}`;
+const STATIC_CACHE = "cloudmask-static-v1";
+const AUDIO_CACHE = "cloudmask-audio-v1";
+const KNOWN_CACHES = [PAGE_CACHE, ASSET_CACHE, STATIC_CACHE, AUDIO_CACHE];
+
+const NETWORK_TIMEOUT_MS = 3500;
+const STATIC_CACHE_MAX_ENTRIES = 300;
+
+const PAGE_URLS = ["/", "/kiosk", "/app"];
+const ASSET_URLS = [
   "/manifest.json",
-  "/audio/piano/36.mp3",
-  "/audio/piano/40.mp3",
-  "/audio/piano/44.mp3",
-  "/audio/piano/48.mp3",
-  "/audio/piano/52.mp3",
-  "/audio/piano/56.mp3",
-  "/audio/piano/60.mp3",
-  "/audio/piano/64.mp3",
-  "/audio/piano/68.mp3",
-  "/audio/piano/72.mp3",
-  "/audio/piano/76.mp3",
-  "/audio/piano/80.mp3",
-  "/audio/piano/84.mp3",
+  "/icons/icon.svg",
+  "/icons/icon-maskable.svg",
+  "/icons/icon-192.png",
+  "/icons/icon-512.png",
+  "/icons/apple-touch-icon.png",
 ];
+const AUDIO_URLS = [36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84].map(
+  (midi) => `/audio/piano/${midi}.mp3`
+);
+
+async function precacheEach(cacheName, urls) {
+  const cache = await caches.open(cacheName);
+  // Each URL is cached independently so one 404/timeout never aborts the whole install.
+  await Promise.allSettled(
+    urls.map(async (url) => {
+      const res = await fetch(url, { cache: "reload" });
+      if (res.ok) await cache.put(url, res);
+    })
+  );
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_URLS).catch(() => {}))
+    Promise.allSettled([
+      precacheEach(PAGE_CACHE, PAGE_URLS),
+      precacheEach(ASSET_CACHE, ASSET_URLS),
+      precacheEach(AUDIO_CACHE, AUDIO_URLS),
+    ])
   );
-  self.skipWaiting();
+  // No automatic skipWaiting(): the page decides when to activate (see PwaRegister).
 });
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    )
+    (async () => {
+      const keys = await caches.keys();
+      await Promise.all(
+        keys
+          .filter((k) => k.startsWith("cloudmask-") && !KNOWN_CACHES.includes(k))
+          .map((k) => caches.delete(k))
+      );
+      if (self.registration.navigationPreload) {
+        try {
+          await self.registration.navigationPreload.disable();
+        } catch {
+          // ignore
+        }
+      }
+      await self.clients.claim();
+    })()
   );
-  self.clients.claim();
 });
 
-self.addEventListener("fetch", (event) => {
-  if (event.request.method !== "GET") return;
-  const url = new URL(event.request.url);
-  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/ws/")) return;
+self.addEventListener("message", (event) => {
+  if (event.data && event.data.type === "SKIP_WAITING") {
+    self.skipWaiting();
+  }
+});
 
+async function trimCache(cacheName, maxEntries) {
+  const cache = await caches.open(cacheName);
+  const keys = await cache.keys();
+  if (keys.length <= maxEntries) return;
+  await Promise.all(keys.slice(0, keys.length - maxEntries).map((k) => cache.delete(k)));
+}
+
+async function fetchWithTimeout(request, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(request, { signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function shellPathFor(pathname) {
+  if (pathname === "/kiosk" || pathname.startsWith("/kiosk/")) return "/kiosk";
+  if (pathname === "/app" || pathname.startsWith("/app/")) return "/app";
+  return "/";
+}
+
+async function networkFirstPage(request) {
+  const url = new URL(request.url);
+  const cache = await caches.open(PAGE_CACHE);
+  try {
+    const res = await fetchWithTimeout(request, NETWORK_TIMEOUT_MS);
+    if (res.ok && res.type === "basic") {
+      // Store under the search-less shell path so query variants share one entry.
+      const shell = shellPathFor(url.pathname);
+      if (shell === url.pathname) {
+        await cache.put(shell, res.clone());
+      }
+    }
+    return res;
+  } catch (err) {
+    const cached =
+      (await cache.match(request, { ignoreSearch: true })) ||
+      (await cache.match(shellPathFor(url.pathname), { ignoreSearch: true })) ||
+      (await caches.match(request, { ignoreSearch: true }));
+    if (cached) return cached;
+    throw err;
+  }
+}
+
+async function cacheFirst(request, cacheName, maxEntries) {
+  const cache = await caches.open(cacheName);
+  const cached = await cache.match(request);
+  if (cached) return cached;
+  const res = await fetch(request);
+  if (res.ok && res.type === "basic") {
+    await cache.put(request, res.clone());
+    if (maxEntries) void trimCache(cacheName, maxEntries);
+  }
+  return res;
+}
+
+async function staleWhileRevalidate(request, cacheName) {
+  const cache = await caches.open(cacheName);
+  const cached = await cache.match(request, { ignoreSearch: true });
+  const network = fetchWithTimeout(request, NETWORK_TIMEOUT_MS)
+    .then(async (res) => {
+      if (res.ok && res.type === "basic") await cache.put(request, res.clone());
+      return res;
+    })
+    .catch(() => undefined);
+  if (cached) return cached;
+  const res = await network;
+  if (res) return res;
+  return new Response("", { status: 504, statusText: "Offline" });
+}
+
+self.addEventListener("fetch", (event) => {
+  const { request } = event;
+  if (request.method !== "GET") return;
+
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/ws/")) return;
+  // Range requests (media seeking) bypass the cache; Cache API can't satisfy partial content.
+  if (request.headers.has("range")) return;
+
+  if (url.pathname.startsWith("/_next/static/")) {
+    event.respondWith(cacheFirst(request, STATIC_CACHE, STATIC_CACHE_MAX_ENTRIES));
+    return;
+  }
+  if (url.pathname.startsWith("/audio/")) {
+    event.respondWith(cacheFirst(request, AUDIO_CACHE));
+    return;
+  }
+  if (
+    url.pathname.startsWith("/uploads/") ||
+    url.pathname.startsWith("/icons/") ||
+    url.pathname === "/manifest.json"
+  ) {
+    event.respondWith(staleWhileRevalidate(request, ASSET_CACHE));
+    return;
+  }
+
+  // React Server Component payloads share the page pathname (/kiosk?_rsc=...) but are NOT HTML;
+  // they must never be stored as, or answered with, the cached HTML shell.
+  const isRsc = request.headers.has("rsc") || url.searchParams.has("_rsc");
+  const acceptsHtml = (request.headers.get("accept") || "").includes("text/html");
+  const isPage =
+    !isRsc &&
+    (request.mode === "navigate" ||
+      (acceptsHtml &&
+        (PAGE_URLS.includes(url.pathname) ||
+          url.pathname.startsWith("/kiosk") ||
+          url.pathname.startsWith("/app"))));
+  if (isPage) {
+    event.respondWith(networkFirstPage(request));
+    return;
+  }
+
+  // Everything else same-origin (RSC payloads, favicon, etc.): network with exact-match fallback.
   event.respondWith(
-    fetch(event.request)
-      .then((response) => {
-        if (response.ok && url.origin === self.location.origin) {
-          const copy = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
-        }
-        return response;
-      })
-      .catch(() => caches.match(event.request))
+    fetchWithTimeout(request, NETWORK_TIMEOUT_MS).catch(async (err) => {
+      const cached = await caches.match(request, { ignoreSearch: !isRsc });
+      if (cached) return cached;
+      throw err;
+    })
   );
 });

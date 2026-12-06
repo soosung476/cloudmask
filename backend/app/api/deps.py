@@ -1,12 +1,20 @@
+import logging
+
 from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.api.serializers import broadcast_clinic_zones
 from app.core.database import get_db
 from app.core.security import decode_access_token, hash_device_token
 from app.models.entities import Clinic, KioskDevice, User
+from app.services.billing import enforce_entitlements, renew_if_due
+from app.services.plans import effective_tier
+
+logger = logging.getLogger("cloudmask.deps")
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -28,19 +36,55 @@ async def get_current_user(
     return user
 
 
+async def load_owned_clinic(db: AsyncSession, user_id: str) -> Clinic | None:
+    result = await db.execute(
+        select(Clinic)
+        .options(selectinload(Clinic.subscription))
+        .where(Clinic.owner_id == user_id)
+        .order_by(Clinic.created_at.asc())
+        .limit(1)
+        .execution_options(populate_existing=True)
+    )
+    return result.scalar_one_or_none()
+
+
+async def sync_subscription_state(db: AsyncSession, clinic: Clinic) -> str:
+    """Run lazy renewal + entitlement enforcement. Returns the effective tier."""
+    changed = False
+    if clinic.subscription is not None:
+        changed = await renew_if_due(db, clinic.subscription)
+    tier = effective_tier(clinic.subscription)
+    disabled = await enforce_entitlements(db, clinic.id, tier)
+    if changed or disabled:
+        await db.commit()
+    if disabled:
+        await broadcast_clinic_zones(db, clinic, tier)
+    return tier
+
+
 async def get_current_clinic(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Clinic:
-    result = await db.execute(
-        select(Clinic)
-        .options(selectinload(Clinic.subscription))
-        .where(Clinic.owner_id == user.id)
-    )
-    clinic = result.scalar_one_or_none()
+    clinic = await load_owned_clinic(db, user.id)
     if not clinic:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="등록된 공간 정보가 없습니다.")
+    try:
+        await sync_subscription_state(db, clinic)
+    except IntegrityError:
+        # A concurrent request already recorded this renewal; use its result.
+        await db.rollback()
+        clinic = await load_owned_clinic(db, user.id)
+        if not clinic:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="등록된 공간 정보가 없습니다.")
     return clinic
+
+
+def require_subscription(clinic: Clinic):
+    sub = clinic.subscription
+    if sub is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="구독 정보를 찾을 수 없습니다.")
+    return sub
 
 
 async def get_current_kiosk_device(

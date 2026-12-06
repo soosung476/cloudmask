@@ -1,6 +1,7 @@
 import type { SpaceMode } from "@/lib/types";
 import {
   buildStudioHallIR,
+  getLoadedPianoSampleBank,
   loadPianoSampleBank,
   PianoGenerator,
   triggerGrandPianoSampleVoice,
@@ -8,6 +9,18 @@ import {
 import { SpaceMasker } from "./SpaceMasker";
 
 export type CompareMode = "off" | "naive_bgm" | "cloudmask";
+
+export interface CompareSequenceStep {
+  mode: CompareMode;
+  /** Seconds from sequence start at which this mode begins crossfading in. */
+  atSec: number;
+}
+
+export interface SpectrumInfo {
+  sampleRate: number;
+  fftSize: number;
+  binCount: number;
+}
 
 interface BalladNote {
   midi: number;
@@ -80,6 +93,31 @@ const NAIVE_BALLAD_PHRASES: BalladPhrase[] = [
   },
 ];
 
+/** Overheard hallway speech level — IDENTICAL in OFF, BGM and CloudMask modes (fair comparison). */
+const SPEECH_LEVEL = 0.52;
+/** Nominal fader level shared by BGM and CloudMask; content trims level-match them underneath. */
+const PROGRAM_FADER_LEVEL = 0.9;
+/** Default crossfade between comparison modes. */
+const DEFAULT_CROSSFADE_SEC = 0.2;
+const SILENT = 0.0001;
+/** Level matcher integration time constant (s) and allowed trim range (dB). */
+const LEVEL_MATCH_TC_SEC = 3.0;
+const LEVEL_MATCH_MAX_DB = 12;
+const LEVEL_MATCH_TICK_MS = 200;
+
+interface MixTargets {
+  speech: number;
+  bgm: number;
+  cloudmask: number;
+}
+
+interface LevelMeter {
+  analyser: AnalyserNode;
+  buffer: Float32Array<ArrayBuffer>;
+  meanSquare: number;
+  samples: number;
+}
+
 /**
  * Powers the Landing Page 10-Second 3-Way Comparison Simulator:
  * 1) OFF: Muffled behind-the-door clinic conversation speech formants clearly audible.
@@ -87,6 +125,10 @@ const NAIVE_BALLAD_PHRASES: BalladPhrase[] = [
  *    yet natural 1.5–1.95s breathing rests between phrases clearly expose overheard speech.
  * 3) CloudMask: Real 500Hz–4kHz speech-band masker + real sampled Acoustic Grand Piano
  *    generative engine seamlessly dissolving speech intelligibility.
+ *
+ * Fairness guarantees: the speech level never changes between modes, and the BGM and CloudMask
+ * programmes are continuously loudness-matched (weighted long-term RMS) so CloudMask never "wins"
+ * simply by being louder.
  */
 export class DemoSimulator {
   private ctx: AudioContext | null = null;
@@ -94,19 +136,27 @@ export class DemoSimulator {
   private speechBus: GainNode | null = null;
   private bgmBus: GainNode | null = null;
   private bgmVoiceBus: GainNode | null = null;
+  private bgmTrim: GainNode | null = null;
   private cloudmaskBus: GainNode | null = null;
+  private cloudmaskContent: GainNode | null = null;
+  private cloudmaskTrim: GainNode | null = null;
   private manualPianoBus: GainNode | null = null;
   private manualVoiceBus: GainNode | null = null;
   private masker: SpaceMasker | null = null;
   private piano: PianoGenerator | null = null;
+  private bgmMeter: LevelMeter | null = null;
+  private cloudmaskMeter: LevelMeter | null = null;
 
   private sampleBuffers: Map<number, AudioBuffer> = new Map();
 
   private speechTimer: number | null = null;
   private bgmTimer: number | null = null;
+  private levelTimer: number | null = null;
+  private sequenceTimers: number[] = [];
   private bgmStep = 0;
   private speakerToggle = 0;
   private runId = 0;
+  private startToken = 0;
   private manualActiveUntil = 0;
 
   private running = false;
@@ -119,69 +169,108 @@ export class DemoSimulator {
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx();
+      const ctx = this.ctx;
+      this.sampleBuffers = getLoadedPianoSampleBank(ctx);
 
-      this.analyser = this.ctx.createAnalyser();
-      this.analyser.fftSize = 256;
+      this.analyser = ctx.createAnalyser();
+      this.analyser.fftSize = 1024;
       this.analyser.smoothingTimeConstant = 0.8;
-      this.analyser.connect(this.ctx.destination);
+      this.analyser.connect(ctx.destination);
 
-      this.speechBus = this.ctx.createGain();
-      this.speechBus.gain.value = 0.52;
+      this.speechBus = ctx.createGain();
+      this.speechBus.gain.value = SILENT;
       this.speechBus.connect(this.analyser);
 
-      // Naive BGM bus with intimate parlor room acoustics so real piano shines while rests stay clear
-      this.bgmBus = this.ctx.createGain();
-      this.bgmBus.gain.value = 0.0001;
-      this.bgmBus.connect(this.analyser);
-
-      this.bgmVoiceBus = this.ctx.createGain();
+      // Naive BGM: voices → parlor room → trim (level match) → fader
+      this.bgmVoiceBus = ctx.createGain();
       this.bgmVoiceBus.gain.value = 1.0;
+      const bgmContent = ctx.createGain();
+      bgmContent.gain.value = 1.0;
 
-      const bgmDry = this.ctx.createGain();
+      const bgmDry = ctx.createGain();
       bgmDry.gain.value = 0.84;
       this.bgmVoiceBus.connect(bgmDry);
-      bgmDry.connect(this.bgmBus);
+      bgmDry.connect(bgmContent);
 
-      const bgmReverb = this.ctx.createConvolver();
-      bgmReverb.buffer = buildStudioHallIR(this.ctx, 2.2, 2.95);
-      const bgmWet = this.ctx.createGain();
+      const bgmReverb = ctx.createConvolver();
+      bgmReverb.buffer = buildStudioHallIR(ctx, 2.2, 2.95);
+      const bgmWet = ctx.createGain();
       bgmWet.gain.value = 0.28;
       this.bgmVoiceBus.connect(bgmReverb);
       bgmReverb.connect(bgmWet);
-      bgmWet.connect(this.bgmBus);
+      bgmWet.connect(bgmContent);
 
-      // CloudMask bus (500Hz–4kHz SpaceMasker + generative real sampled Grand Piano)
-      this.cloudmaskBus = this.ctx.createGain();
-      this.cloudmaskBus.gain.value = 0.0001;
+      this.bgmTrim = ctx.createGain();
+      this.bgmTrim.gain.value = 1.0;
+      this.bgmBus = ctx.createGain();
+      this.bgmBus.gain.value = SILENT;
+      bgmContent.connect(this.bgmTrim);
+      this.bgmTrim.connect(this.bgmBus);
+      this.bgmBus.connect(this.analyser);
+      this.bgmMeter = this.createLevelMeter(ctx, bgmContent);
+
+      // CloudMask: SpaceMasker + generative real sampled Grand Piano → trim → fader
+      this.cloudmaskContent = ctx.createGain();
+      this.cloudmaskContent.gain.value = 1.0;
+      this.cloudmaskTrim = ctx.createGain();
+      this.cloudmaskTrim.gain.value = 1.0;
+      this.cloudmaskBus = ctx.createGain();
+      this.cloudmaskBus.gain.value = SILENT;
+      this.cloudmaskContent.connect(this.cloudmaskTrim);
+      this.cloudmaskTrim.connect(this.cloudmaskBus);
       this.cloudmaskBus.connect(this.analyser);
+      this.cloudmaskMeter = this.createLevelMeter(ctx, this.cloudmaskContent);
 
       // Dedicated manual keyboard bus — always live & resonant regardless of comparison mode or standby
-      this.manualPianoBus = this.ctx.createGain();
+      this.manualPianoBus = ctx.createGain();
       this.manualPianoBus.gain.value = 0.94;
       this.manualPianoBus.connect(this.analyser);
 
-      this.manualVoiceBus = this.ctx.createGain();
+      this.manualVoiceBus = ctx.createGain();
       this.manualVoiceBus.gain.value = 1.0;
 
-      const manualDry = this.ctx.createGain();
+      const manualDry = ctx.createGain();
       manualDry.gain.value = 0.78;
       this.manualVoiceBus.connect(manualDry);
       manualDry.connect(this.manualPianoBus);
 
-      const manualReverb = this.ctx.createConvolver();
-      manualReverb.buffer = buildStudioHallIR(this.ctx, 3.0, 2.6);
-      const manualWet = this.ctx.createGain();
+      const manualReverb = ctx.createConvolver();
+      manualReverb.buffer = buildStudioHallIR(ctx, 3.0, 2.6);
+      const manualWet = ctx.createGain();
       manualWet.gain.value = 0.38;
       this.manualVoiceBus.connect(manualReverb);
       manualReverb.connect(manualWet);
       manualWet.connect(this.manualPianoBus);
 
-      this.masker = new SpaceMasker(this.ctx, this.cloudmaskBus);
-      this.piano = new PianoGenerator(this.ctx, this.cloudmaskBus);
+      this.masker = new SpaceMasker(ctx, this.cloudmaskContent);
+      this.piano = new PianoGenerator(ctx, this.cloudmaskContent);
 
       void this.ensureSamplesLoaded();
     }
     return this.ctx;
+  }
+
+  /** Perceptual-ish weighting (≈ K-weighting: 150Hz HP + presence shelf) feeding an RMS meter. */
+  private createLevelMeter(ctx: AudioContext, source: AudioNode): LevelMeter {
+    const hp = ctx.createBiquadFilter();
+    hp.type = "highpass";
+    hp.frequency.value = 150;
+    hp.Q.value = 0.5;
+    const shelf = ctx.createBiquadFilter();
+    shelf.type = "highshelf";
+    shelf.frequency.value = 1500;
+    shelf.gain.value = 4;
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 2048;
+    source.connect(hp);
+    hp.connect(shelf);
+    shelf.connect(analyser);
+    return {
+      analyser,
+      buffer: new Float32Array(new ArrayBuffer(analyser.fftSize * 4)),
+      meanSquare: 0,
+      samples: 0,
+    };
   }
 
   /**
@@ -202,13 +291,21 @@ export class DemoSimulator {
   /**
    * Immediately plays a single expressive Concert Grand Piano key using the real sampled
    * FluidR3_GM piano buffers (for interactive UI keyboard bars / acoustic touch preview).
+   * Never blocks on decoding: if the nearby anchor isn't ready yet a warm synth voice sounds
+   * instantly while samples continue warming in the background.
    */
   async playManualNote(midi: number, velocity = 0.76): Promise<void> {
     const ctx = this.ensureContext();
-    if (ctx.state === "suspended") {
-      await ctx.resume();
+    if (ctx.state !== "running") {
+      try {
+        await ctx.resume();
+      } catch {
+        // Gesture-gated resume failure; nothing else to do
+      }
     }
-    await this.ensureSamplesLoaded();
+    if (this.sampleBuffers.size < 13) {
+      void this.ensureSamplesLoaded();
+    }
 
     if (!this.manualVoiceBus) return;
     const clampedMidi = Math.max(24, Math.min(96, Math.round(midi)));
@@ -228,6 +325,7 @@ export class DemoSimulator {
         decaySeconds: 3.35,
         cutoffHz: 4400 + clampedVel * 4200,
         gainScale: 0.96,
+        maxAnchorDistance: clampedMidi < 36 || clampedMidi > 84 ? 12 : 6,
       }
     );
 
@@ -239,37 +337,106 @@ export class DemoSimulator {
   async start(compareMode: CompareMode, spaceMode: SpaceMode): Promise<void> {
     this.compareMode = compareMode;
     this.spaceMode = spaceMode;
+    const token = ++this.startToken;
     const ctx = this.ensureContext();
-    if (ctx.state === "suspended") {
-      await ctx.resume();
+    if (ctx.state !== "running") {
+      try {
+        await ctx.resume();
+      } catch {
+        // Gesture-gated
+      }
     }
 
-    // Ensure all 13 real Grand Piano MP3 samples are ready before the first note plays
-    await this.ensureSamplesLoaded();
+    // Give real Grand Piano samples a short head start without blocking the demo on slow networks
+    if (this.sampleBuffers.size === 0) {
+      await Promise.race([
+        this.ensureSamplesLoaded(),
+        new Promise((resolve) => window.setTimeout(resolve, 1500)),
+      ]);
+    }
+    if (token !== this.startToken) return; // stop() or another start() superseded us
 
     if (!this.running) {
       this.running = true;
       const myRunId = ++this.runId;
 
-      this.masker?.setMode(spaceMode, 0.25);
+      this.masker?.setMode(this.spaceMode, 0.25);
       this.masker?.setLevel(78, 0.25);
       this.masker?.start();
-      this.piano?.setMode(spaceMode, 0.25);
+      this.piano?.setMode(this.spaceMode, 0.25);
       this.piano?.setDensity(58);
       this.piano?.start();
 
+      const now = ctx.currentTime;
+      this.speechBus?.gain.cancelScheduledValues(now);
+      this.speechBus?.gain.setTargetAtTime(SPEECH_LEVEL, now, 0.08);
+
       this.scheduleSpeechCadence(myRunId);
       this.scheduleNaiveBgm(myRunId);
+      this.startLevelMatcher();
     }
 
-    this.applyCompareMix();
+    this.applyCompareMix(DEFAULT_CROSSFADE_SEC);
   }
 
-  setCompareMode(mode: CompareMode): void {
+  isRunning(): boolean {
+    return this.running;
+  }
+
+  getCompareMode(): CompareMode {
+    return this.compareMode;
+  }
+
+  setCompareMode(mode: CompareMode, crossfadeSec = DEFAULT_CROSSFADE_SEC): void {
+    this.clearSequence();
     this.compareMode = mode;
     if (this.running) {
-      this.applyCompareMix();
+      this.applyCompareMix(crossfadeSec);
     }
+  }
+
+  /**
+   * Schedules a guided comparison (e.g., the 10-second auto tour) sample-accurately on the
+   * AudioContext clock. Any manual setCompareMode()/stop() cancels the remaining steps.
+   * Returns the sequence start time in ctx seconds, or null if not running.
+   */
+  scheduleCompareSequence(
+    steps: CompareSequenceStep[],
+    crossfadeSec = DEFAULT_CROSSFADE_SEC
+  ): number | null {
+    if (!this.ctx || !this.running || steps.length === 0) return null;
+    this.clearSequence();
+    const ctx = this.ctx;
+    const base = ctx.currentTime + 0.03;
+    const sorted = [...steps].sort((a, b) => a.atSec - b.atSec);
+
+    const faders = this.faderNodes();
+    if (!faders) return null;
+    for (const node of Object.values(faders)) {
+      node.gain.cancelScheduledValues(base);
+      node.gain.setValueAtTime(node.gain.value, base);
+    }
+    let prevTargets: MixTargets | null = null;
+    for (const step of sorted) {
+      const t = base + Math.max(0, step.atSec);
+      const targets = this.mixTargets(step.mode);
+      const from = prevTargets;
+      (Object.keys(faders) as Array<keyof typeof faders>).forEach((key) => {
+        const g = faders[key].gain;
+        // First step ramps from the live value; later steps hold the previous target until t
+        if (from) g.setValueAtTime(from[key], t);
+        g.linearRampToValueAtTime(targets[key], t + crossfadeSec);
+      });
+      prevTargets = targets;
+
+      const delayMs = Math.max(0, step.atSec * 1000);
+      this.sequenceTimers.push(
+        window.setTimeout(() => {
+          this.compareMode = step.mode;
+        }, delayMs)
+      );
+    }
+    return base;
   }
 
   setSpaceMode(mode: SpaceMode): void {
@@ -283,6 +450,8 @@ export class DemoSimulator {
   stop(): void {
     this.running = false;
     this.runId++;
+    this.startToken++;
+    this.clearSequence();
     if (this.speechTimer !== null) {
       window.clearTimeout(this.speechTimer);
       this.speechTimer = null;
@@ -291,13 +460,20 @@ export class DemoSimulator {
       window.clearTimeout(this.bgmTimer);
       this.bgmTimer = null;
     }
+    if (this.levelTimer !== null) {
+      window.clearInterval(this.levelTimer);
+      this.levelTimer = null;
+    }
     this.masker?.stop();
     this.piano?.stop();
     if (this.ctx) {
       const now = this.ctx.currentTime;
-      this.speechBus?.gain.setTargetAtTime(0.0001, now, 0.1);
-      this.bgmBus?.gain.setTargetAtTime(0.0001, now, 0.1);
-      this.cloudmaskBus?.gain.setTargetAtTime(0.0001, now, 0.1);
+      for (const bus of [this.speechBus, this.bgmBus, this.cloudmaskBus]) {
+        if (!bus) continue;
+        bus.gain.cancelScheduledValues(now);
+        bus.gain.setValueAtTime(bus.gain.value, now);
+        bus.gain.setTargetAtTime(SILENT, now, 0.1);
+      }
     }
   }
 
@@ -308,19 +484,83 @@ export class DemoSimulator {
     return true;
   }
 
-  private applyCompareMix(): void {
-    if (!this.ctx || !this.speechBus || !this.bgmBus || !this.cloudmaskBus) return;
-    const now = this.ctx.currentTime;
+  /** Analyser geometry so UIs can map bins to real Hz (bin k ↦ k · sampleRate / fftSize). */
+  getSpectrumInfo(): SpectrumInfo | null {
+    if (!this.analyser || !this.ctx) return null;
+    return {
+      sampleRate: this.ctx.sampleRate,
+      fftSize: this.analyser.fftSize,
+      binCount: this.analyser.frequencyBinCount,
+    };
+  }
 
-    // Speech always continues at realistic leaked level behind thin door!
-    // Under CloudMask, psychoacoustic masking covers the speech formants naturally.
-    this.speechBus.gain.setTargetAtTime(this.compareMode === "cloudmask" ? 0.34 : 0.56, now, 0.12);
-    this.bgmBus.gain.setTargetAtTime(this.compareMode === "naive_bgm" ? 0.78 : 0.0001, now, 0.12);
-    this.cloudmaskBus.gain.setTargetAtTime(
-      this.compareMode === "cloudmask" ? 0.94 : 0.0001,
-      now,
-      0.15
-    );
+  private clearSequence(): void {
+    this.sequenceTimers.forEach((id) => window.clearTimeout(id));
+    this.sequenceTimers = [];
+  }
+
+  private faderNodes(): { speech: GainNode; bgm: GainNode; cloudmask: GainNode } | null {
+    if (!this.speechBus || !this.bgmBus || !this.cloudmaskBus) return null;
+    return { speech: this.speechBus, bgm: this.bgmBus, cloudmask: this.cloudmaskBus };
+  }
+
+  private mixTargets(mode: CompareMode): MixTargets {
+    return {
+      // Speech ALWAYS continues at the identical leaked level behind the thin door.
+      // Any reduction in intelligibility under CloudMask comes purely from masking.
+      speech: SPEECH_LEVEL,
+      bgm: mode === "naive_bgm" ? PROGRAM_FADER_LEVEL : SILENT,
+      cloudmask: mode === "cloudmask" ? PROGRAM_FADER_LEVEL : SILENT,
+    };
+  }
+
+  private applyCompareMix(crossfadeSec: number): void {
+    const faders = this.faderNodes();
+    if (!this.ctx || !faders) return;
+    const now = this.ctx.currentTime;
+    const targets = this.mixTargets(this.compareMode);
+    (Object.keys(faders) as Array<keyof typeof faders>).forEach((key) => {
+      const g = faders[key].gain;
+      g.cancelScheduledValues(now);
+      g.setValueAtTime(g.value, now);
+      g.linearRampToValueAtTime(targets[key], now + Math.max(0.01, crossfadeSec));
+    });
+  }
+
+  /**
+   * Honest loudness matching: both programme paths run continuously (muted at their faders), and
+   * the BGM trim is steered so its weighted long-term RMS equals CloudMask's. CloudMask therefore
+   * never gains intelligibility masking merely by playing louder than the BGM it is compared to.
+   */
+  private startLevelMatcher(): void {
+    if (this.levelTimer !== null) window.clearInterval(this.levelTimer);
+    const bgm = this.bgmMeter;
+    const cm = this.cloudmaskMeter;
+    if (!bgm || !cm) return;
+    let last = performance.now();
+
+    this.levelTimer = window.setInterval(() => {
+      if (!this.ctx || !this.bgmTrim || !this.running) return;
+      const nowMs = performance.now();
+      const dt = Math.min(1, (nowMs - last) / 1000);
+      last = nowMs;
+      const alpha = 1 - Math.exp(-dt / LEVEL_MATCH_TC_SEC);
+
+      for (const meter of [bgm, cm]) {
+        meter.analyser.getFloatTimeDomainData(meter.buffer);
+        let sum = 0;
+        for (let i = 0; i < meter.buffer.length; i++) sum += meter.buffer[i] * meter.buffer[i];
+        const ms = sum / meter.buffer.length;
+        meter.meanSquare = meter.samples === 0 ? ms : meter.meanSquare + (ms - meter.meanSquare) * alpha;
+        meter.samples++;
+      }
+
+      // Wait for ~1.5s of programme before steering (avoids reacting to the fade-in)
+      if (bgm.samples < 8 || bgm.meanSquare <= 1e-10 || cm.meanSquare <= 1e-10) return;
+      const diffDb = 10 * Math.log10(cm.meanSquare / bgm.meanSquare);
+      const trimDb = Math.max(-LEVEL_MATCH_MAX_DB, Math.min(LEVEL_MATCH_MAX_DB, diffDb));
+      this.bgmTrim.gain.setTargetAtTime(Math.pow(10, trimDb / 20), this.ctx.currentTime, 0.8);
+    }, LEVEL_MATCH_TICK_MS);
   }
 
   /**
@@ -384,10 +624,14 @@ export class DemoSimulator {
     f2.frequency.value = f2Freq;
     f2.Q.value = 5.5;
 
+    // Click-free envelope: start silent (not the GainNode default of 1), 8ms linear onset ramp,
+    // smooth glide down to the sustain level (no mid-syllable step), then exponential release.
+    const SYLLABLE_ONSET_SEC = 0.008;
     const env = this.ctx.createGain();
-    env.gain.setValueAtTime(0.0001, start);
-    env.gain.linearRampToValueAtTime(0.32, start + 0.025);
-    env.gain.setValueAtTime(0.26, start + dur * 0.65);
+    env.gain.value = 0;
+    env.gain.setValueAtTime(0, start);
+    env.gain.linearRampToValueAtTime(0.32, start + SYLLABLE_ONSET_SEC);
+    env.gain.linearRampToValueAtTime(0.26, start + Math.max(SYLLABLE_ONSET_SEC + 0.01, dur * 0.65));
     env.gain.exponentialRampToValueAtTime(0.0001, start + dur);
 
     osc.connect(f1);
@@ -399,6 +643,13 @@ export class DemoSimulator {
 
     osc.start(start);
     osc.stop(start + dur + 0.04);
+    osc.onended = () => {
+      try {
+        env.disconnect();
+      } catch {
+        // Already disconnected
+      }
+    };
   }
 
   /**
@@ -491,7 +742,7 @@ export class DemoSimulator {
   dispose(): void {
     this.stop();
     if (this.ctx) {
-      void this.ctx.close();
+      void this.ctx.close().catch(() => undefined);
       this.ctx = null;
     }
   }

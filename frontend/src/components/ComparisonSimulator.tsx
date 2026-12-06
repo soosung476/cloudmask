@@ -1,39 +1,133 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Play, Square, Volume2, ShieldCheck, Music2 } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Play, Square, Volume2, ShieldCheck, Music2, Timer } from "lucide-react";
 import { DemoSimulator, type CompareMode } from "@/audio/DemoSimulator";
 import { SPACE_ORDER, SPACE_SPECS, type SpaceMode } from "@/lib/types";
 
-const COMPARE_OPTIONS: Array<{
+type Locale = "ko" | "en";
+
+interface CompareOption {
   id: CompareMode;
   step: string;
   label: string;
   verdict: string;
   detail: string;
-}> = [
-  {
-    id: "off",
-    step: "01",
-    label: "마스킹 꺼짐",
-    verdict: "대화 노출",
-    detail: "얇은 문 너머 상담 대화의 음절과 억양이 대기실까지 그대로 전달됩니다.",
+}
+
+const COMPARE_OPTIONS: Record<Locale, CompareOption[]> = {
+  ko: [
+    {
+      id: "off",
+      step: "01",
+      label: "마스킹 꺼짐",
+      verdict: "대화 노출",
+      detail: "얇은 문 너머 상담 대화의 음절과 억양이 대기실까지 그대로 전달됩니다.",
+    },
+    {
+      id: "naive_bgm",
+      step: "02",
+      label: "일반 피아노 BGM",
+      verdict: "빈틈 노출",
+      detail:
+        "실제 그랜드 피아노 선율 사이의 짧은 정적마다 안쪽 대화 소리가 오히려 또렷하게 뚫고 나옵니다.",
+    },
+    {
+      id: "cloudmask",
+      step: "03",
+      label: "CloudMask 엔진",
+      verdict: "명료도 차단",
+      detail:
+        "500Hz–4kHz 말소리 대역을 4공간 텍스처와 실제 그랜드 피아노 음원으로 부드럽게 덮어 내용을 못 알아듣게 합니다.",
+    },
+  ],
+  en: [
+    {
+      id: "off",
+      step: "01",
+      label: "Masking off",
+      verdict: "Speech exposed",
+      detail: "Syllables and intonation of the consultation behind a thin door carry straight into the waiting room.",
+    },
+    {
+      id: "naive_bgm",
+      step: "02",
+      label: "Ordinary piano BGM",
+      verdict: "Gaps leak",
+      detail: "In every short rest between real grand-piano phrases, the conversation inside pokes through even more clearly.",
+    },
+    {
+      id: "cloudmask",
+      step: "03",
+      label: "CloudMask engine",
+      verdict: "Intelligibility veiled",
+      detail:
+        "The 500Hz–4kHz speech band is gently covered by a 4-space texture plus real grand-piano samples, so words can no longer be understood.",
+    },
+  ],
+};
+
+const TEXT = {
+  ko: {
+    ariaSection: "10초 3단 비교 체험기",
+    eyebrow: "10-Second Acoustic Proof",
+    title: "문 너머 상담 대화, 3단계로 직접 비교해 보세요",
+    play: "소리 켜고 비교 시작",
+    stop: "체험 정지",
+    tour: "10초 자동 비교 체험",
+    tourRestart: "자동 비교 다시 듣기",
+    tourStep: (n: number) => `STEP ${n}/3`,
+    tourDone: "비교 완료 · CloudMask 엔진 유지 중",
+    fairness: "세 단계 모두 대화 음량 동일 · BGM과 CloudMask 음량 자동 일치",
+    spacePicker: "CloudMask 4공간 음향 텍스처 선택",
+    meterTitle: "실시간 말소리 대역 (500Hz – 4kHz)",
+    meterFoot: "브라우저 로컬 합성 · 음성 녹음 없음",
+    pianoTitle: "실제 피아노 건반 사운드 체크 (C4–C5)",
+    samplesReady: "실제 그랜드 피아노 음원 활성화",
+    samplesIdle: "FluidR3 실제 그랜드 피아노 음원",
+    pianoHint:
+      "건반을 눌러 합성 비프음이 아닌 실제 그랜드 피아노 샘플 음색을 직접 확인하세요. (키보드 A–K / 검은 건반 W·E·T·Y·U)",
+    noteIdle: "건반 클릭 · 키보드 A–K",
+    chordPreview: "화음 미리듣기 (EbMaj9)",
+    keyboardAria: "실제 그랜드 피아노 건반 C4에서 C5",
+    whiteKey: (n: string) => `${n} 피아노 건반`,
+    blackKey: (n: string) => `${n} 피아노 검은 건반`,
   },
-  {
-    id: "naive_bgm",
-    step: "02",
-    label: "일반 피아노 BGM",
-    verdict: "빈틈 노출",
-    detail: "실제 그랜드 피아노 선율 사이의 짧은 정적마다 안쪽 대화 소리가 오히려 또렷하게 뚫고 나옵니다.",
+  en: {
+    ariaSection: "10-second 3-way comparison simulator",
+    eyebrow: "10-Second Acoustic Proof",
+    title: "Hear the conversation behind the door — compare all 3 steps",
+    play: "Turn on sound & compare",
+    stop: "Stop demo",
+    tour: "10-second auto comparison",
+    tourRestart: "Replay auto comparison",
+    tourStep: (n: number) => `STEP ${n}/3`,
+    tourDone: "Comparison done · CloudMask engine stays on",
+    fairness: "Speech level identical in all 3 steps · BGM and CloudMask loudness auto-matched",
+    spacePicker: "Choose a CloudMask 4-space texture",
+    meterTitle: "Live speech band (500Hz – 4kHz)",
+    meterFoot: "Synthesized locally in your browser · nothing recorded",
+    pianoTitle: "Real piano key sound check (C4–C5)",
+    samplesReady: "Real grand piano samples active",
+    samplesIdle: "FluidR3 real grand piano samples",
+    pianoHint:
+      "Press a key to hear real grand-piano samples, not synthetic beeps. (Keyboard A–K / black keys W·E·T·Y·U)",
+    noteIdle: "Click a key · keyboard A–K",
+    chordPreview: "Preview chord (EbMaj9)",
+    keyboardAria: "Real grand piano keys C4 to C5",
+    whiteKey: (n: string) => `${n} piano key`,
+    blackKey: (n: string) => `${n} black piano key`,
   },
-  {
-    id: "cloudmask",
-    step: "03",
-    label: "CloudMask 엔진",
-    verdict: "명료도 차단",
-    detail: "500Hz–4kHz 말소리 대역을 4공간 텍스처와 실제 그랜드 피아노 음원으로 부드럽게 덮어 내용을 못 알아듣게 합니다.",
-  },
+} as const;
+
+/** Guided auto tour: 3s off → 3.5s BGM → 3.5s CloudMask (200ms crossfades on the audio clock). */
+const TOUR_STEPS: Array<{ mode: CompareMode; atSec: number; durSec: number }> = [
+  { mode: "off", atSec: 0, durSec: 3 },
+  { mode: "naive_bgm", atSec: 3, durSec: 3.5 },
+  { mode: "cloudmask", atSec: 6.5, durSec: 3.5 },
 ];
+const TOUR_TOTAL_SEC = 10;
+const TOUR_CROSSFADE_SEC = 0.2;
 
 interface PianoKeySpec {
   midi: number;
@@ -78,6 +172,9 @@ const KEY_TO_MIDI: Record<string, number> = {
   k: 72,
 };
 
+/** EbMaj9 = Eb G Bb D F → Eb3 Bb3 D4 F4 G4 Bb4 */
+const EB_MAJ9_PREVIEW = [51, 58, 62, 65, 67, 70];
+
 const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 
 function formatMidiLabel(midi: number): string {
@@ -86,28 +183,102 @@ function formatMidiLabel(midi: number): string {
   return `${name} · ${hz}Hz`;
 }
 
-export function ComparisonSimulator() {
+// ---- Spectrum geometry: 28 log-spaced bars over real Hz (160Hz–8kHz) ----
+const BAR_COUNT = 28;
+const SPECTRUM_MIN_HZ = 160;
+const SPECTRUM_MAX_HZ = 8000;
+const SPEECH_LOW_HZ = 500;
+const SPEECH_HIGH_HZ = 4000;
+const IDLE_BAR_HEIGHT = 8;
+
+const BAR_EDGES_HZ: number[] = Array.from({ length: BAR_COUNT + 1 }, (_, i) =>
+  SPECTRUM_MIN_HZ * Math.pow(SPECTRUM_MAX_HZ / SPECTRUM_MIN_HZ, i / BAR_COUNT)
+);
+/** A bar is highlighted iff its geometric centre frequency lies inside 500Hz–4kHz. */
+const BAR_IN_SPEECH_BAND: boolean[] = Array.from({ length: BAR_COUNT }, (_, i) => {
+  const center = Math.sqrt(BAR_EDGES_HZ[i] * BAR_EDGES_HZ[i + 1]);
+  return center >= SPEECH_LOW_HZ && center <= SPEECH_HIGH_HZ;
+});
+const IDLE_BARS: number[] = Array(BAR_COUNT).fill(IDLE_BAR_HEIGHT);
+
+const SPECTRUM_FRAME_MS = 50; // ~20fps React updates
+const SPECTRUM_FRAME_MS_REDUCED = 250;
+
+// ---- prefers-reduced-motion as an external store (no setState-in-effect) ----
+const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
+function subscribeReducedMotion(onChange: () => void): () => void {
+  if (typeof window === "undefined" || !window.matchMedia) return () => undefined;
+  const mq = window.matchMedia(REDUCED_MOTION_QUERY);
+  mq.addEventListener("change", onChange);
+  return () => mq.removeEventListener("change", onChange);
+}
+function getReducedMotionSnapshot(): boolean {
+  return typeof window !== "undefined" && !!window.matchMedia?.(REDUCED_MOTION_QUERY).matches;
+}
+function getReducedMotionServerSnapshot(): boolean {
+  return false;
+}
+
+/** Shortcuts must not hijack typing or focused controls (except the piano keys themselves). */
+function shouldIgnoreShortcut(e: KeyboardEvent): boolean {
+  if (e.repeat || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return true;
+  const target = e.target instanceof Element ? e.target : null;
+  if (!target) return false;
+  if (target.closest("#sim-piano-keyboard")) return false;
+  if (
+    target.closest(
+      "input, textarea, select, button, a[href], [contenteditable=''], [contenteditable='true'], [role='textbox'], [role='combobox'], [role='slider']"
+    )
+  ) {
+    return true;
+  }
+  return (target as HTMLElement).isContentEditable === true;
+}
+
+export interface ComparisonSimulatorProps {
+  locale?: Locale;
+}
+
+export function ComparisonSimulator({ locale = "ko" }: ComparisonSimulatorProps = {}) {
+  const t = TEXT[locale];
+  const options = COMPARE_OPTIONS[locale];
+
   const simRef = useRef<DemoSimulator | null>(null);
   const timersRef = useRef<number[]>([]);
   const manualRingTimerRef = useRef<number | null>(null);
+  const tourStartRef = useRef(0);
+  const tourStepRef = useRef(0);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [isManualRinging, setIsManualRinging] = useState(false);
   const [compareMode, setCompareMode] = useState<CompareMode>("cloudmask");
   const [spaceMode, setSpaceMode] = useState<SpaceMode>("cloud");
-  const [bars, setBars] = useState<number[]>(() => Array(28).fill(8));
+  const [bars, setBars] = useState<number[]>(IDLE_BARS);
   const [activeKeys, setActiveKeys] = useState<Set<number>>(() => new Set());
-  const [lastNoteText, setLastNoteText] = useState<string>("건반 클릭 · 키보드 A–K");
+  const [lastNote, setLastNote] = useState<number | null>(null);
   const [samplesReady, setSamplesReady] = useState<boolean>(false);
+  const [tourActive, setTourActive] = useState(false);
+  const [tourDone, setTourDone] = useState(false);
+  const [tourStep, setTourStep] = useState(0);
+  const [tourProgress, setTourProgress] = useState(0);
+
+  const reducedMotion = useSyncExternalStore(
+    subscribeReducedMotion,
+    getReducedMotionSnapshot,
+    getReducedMotionServerSnapshot
+  );
 
   useEffect(() => {
     const sim = new DemoSimulator();
     simRef.current = sim;
+    const timers = timersRef;
+    const ringTimer = manualRingTimerRef;
     return () => {
-      timersRef.current.forEach((id) => window.clearTimeout(id));
-      timersRef.current = [];
-      if (manualRingTimerRef.current !== null) {
-        window.clearTimeout(manualRingTimerRef.current);
+      timers.current.forEach((id) => window.clearTimeout(id));
+      timers.current = [];
+      if (ringTimer.current !== null) {
+        window.clearTimeout(ringTimer.current);
+        ringTimer.current = null;
       }
       sim.dispose();
       simRef.current = null;
@@ -116,34 +287,85 @@ export function ComparisonSimulator() {
 
   const spectrumLive = isPlaying || isManualRinging;
 
+  // Spectrum: real-Hz bin mapping, ~20fps state updates, slower under reduced motion
   useEffect(() => {
-    if (!spectrumLive) {
-      setBars(Array(28).fill(8));
-      return;
-    }
-    const buf = new Uint8Array(new ArrayBuffer(128));
+    if (!spectrumLive) return;
     let rafId = 0;
+    let lastPaint = 0;
+    let buf: Uint8Array<ArrayBuffer> | null = null;
+    let ranges: Array<[number, number]> | null = null;
+    const frameMs = reducedMotion ? SPECTRUM_FRAME_MS_REDUCED : SPECTRUM_FRAME_MS;
 
-    const tick = () => {
-      const ok = simRef.current?.getSpectrum(buf);
-      if (ok) {
-        const next: number[] = [];
-        for (let i = 0; i < 28; i++) {
-          // Focus bins roughly across 120Hz–4.8kHz
-          const bin = Math.min(buf.length - 1, 1 + Math.floor(i * 1.45));
-          const val = buf[bin] / 255;
-          next.push(Math.max(8, Math.round(val * 100)));
-        }
-        setBars(next);
-      }
+    const tick = (now: number) => {
       rafId = requestAnimationFrame(tick);
+      if (now - lastPaint < frameMs) return;
+      lastPaint = now;
+      const sim = simRef.current;
+      if (!sim) return;
+
+      if (!buf || !ranges) {
+        const info = sim.getSpectrumInfo();
+        if (!info) return;
+        buf = new Uint8Array(new ArrayBuffer(info.binCount));
+        const binHz = info.sampleRate / info.fftSize;
+        ranges = [];
+        for (let i = 0; i < BAR_COUNT; i++) {
+          const lo = Math.max(1, Math.floor(BAR_EDGES_HZ[i] / binHz));
+          const hi = Math.min(info.binCount - 1, Math.max(lo, Math.ceil(BAR_EDGES_HZ[i + 1] / binHz) - 1));
+          ranges.push([lo, hi]);
+        }
+      }
+
+      if (!sim.getSpectrum(buf)) return;
+      const next: number[] = new Array(BAR_COUNT);
+      for (let i = 0; i < BAR_COUNT; i++) {
+        const [lo, hi] = ranges[i];
+        let peak = 0;
+        for (let b = lo; b <= hi; b++) {
+          if (buf[b] > peak) peak = buf[b];
+        }
+        next[i] = Math.max(IDLE_BAR_HEIGHT, Math.round((peak / 255) * 100));
+      }
+      setBars(next);
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [spectrumLive]);
+  }, [spectrumLive, reducedMotion]);
+
+  // Guided tour progress (audio switching itself is scheduled sample-accurately in DemoSimulator)
+  useEffect(() => {
+    if (!tourActive) return;
+    let rafId = 0;
+    let lastPaint = 0;
+    const loop = (now: number) => {
+      const elapsed = Math.max(0, (now - tourStartRef.current) / 1000);
+      let stepIdx = 0;
+      for (let i = 0; i < TOUR_STEPS.length; i++) {
+        if (elapsed >= TOUR_STEPS[i].atSec) stepIdx = i;
+      }
+      if (stepIdx !== tourStepRef.current) {
+        tourStepRef.current = stepIdx;
+        setTourStep(stepIdx);
+        setCompareMode(TOUR_STEPS[stepIdx].mode);
+      }
+      if (elapsed >= TOUR_TOTAL_SEC) {
+        setTourProgress(1);
+        setTourActive(false);
+        setTourDone(true);
+        return;
+      }
+      if (now - lastPaint >= SPECTRUM_FRAME_MS) {
+        lastPaint = now;
+        setTourProgress(elapsed / TOUR_TOTAL_SEC);
+      }
+      rafId = requestAnimationFrame(loop);
+    };
+    rafId = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(rafId);
+  }, [tourActive]);
 
   const triggerManualKey = useCallback(async (midi: number) => {
-    setLastNoteText(formatMidiLabel(midi));
+    setLastNote(midi);
     if (midi >= 60 && midi <= 72) {
       setActiveKeys((prev) => {
         const next = new Set(prev);
@@ -168,6 +390,7 @@ export function ComparisonSimulator() {
       setIsManualRinging(false);
     }, 3200);
 
+    // Plays instantly (synth if the nearby sample isn't decoded yet); samples warm in background
     await simRef.current?.playManualNote(midi);
     if (simRef.current?.isUsingRealPianoSamples()) {
       setSamplesReady(true);
@@ -176,14 +399,10 @@ export function ComparisonSimulator() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
-      const target = e.target as HTMLElement | null;
-      const tag = target?.tagName?.toLowerCase();
-      if (tag === "input" || tag === "textarea" || tag === "select" || target?.isContentEditable) {
-        return;
-      }
+      if (shouldIgnoreShortcut(e)) return;
       const midi = KEY_TO_MIDI[e.key.toLowerCase()];
       if (midi !== undefined) {
+        e.preventDefault();
         void triggerManualKey(midi);
       }
     };
@@ -191,9 +410,14 @@ export function ComparisonSimulator() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [triggerManualKey]);
 
+  const cancelTour = () => {
+    setTourActive(false);
+    setTourDone(false);
+    setTourProgress(0);
+  };
+
   const handlePlayChordPreview = () => {
-    const chord = [51, 58, 63, 67, 70, 72];
-    chord.forEach((midi, idx) => {
+    EB_MAJ9_PREVIEW.forEach((midi, idx) => {
       const id = window.setTimeout(() => {
         void triggerManualKey(midi);
       }, idx * 140);
@@ -201,32 +425,58 @@ export function ComparisonSimulator() {
     });
   };
 
+  const markSamples = (sim: DemoSimulator) => {
+    if (sim.isUsingRealPianoSamples()) setSamplesReady(true);
+  };
+
   const handleTogglePlay = async () => {
-    if (!simRef.current) return;
+    const sim = simRef.current;
+    if (!sim) return;
     if (isPlaying) {
-      simRef.current.stop();
+      cancelTour();
+      sim.stop();
       setIsPlaying(false);
     } else {
-      await simRef.current.start(compareMode, spaceMode);
+      await sim.start(compareMode, spaceMode);
       setIsPlaying(true);
-      if (simRef.current.isUsingRealPianoSamples()) {
-        setSamplesReady(true);
-      }
+      markSamples(sim);
     }
   };
 
   const handleSelectCompare = async (next: CompareMode) => {
+    const sim = simRef.current;
+    if (tourActive) cancelTour();
     setCompareMode(next);
-    if (!simRef.current) return;
+    if (!sim) return;
     if (!isPlaying) {
-      await simRef.current.start(next, spaceMode);
+      await sim.start(next, spaceMode);
       setIsPlaying(true);
-      if (simRef.current.isUsingRealPianoSamples()) {
-        setSamplesReady(true);
-      }
+      markSamples(sim);
     } else {
-      simRef.current.setCompareMode(next);
+      sim.setCompareMode(next);
     }
+  };
+
+  const handleStartTour = async () => {
+    const sim = simRef.current;
+    if (!sim) return;
+    setTourDone(false);
+    if (!sim.isRunning()) {
+      await sim.start("off", spaceMode);
+      setIsPlaying(true);
+      markSamples(sim);
+    }
+    const base = sim.scheduleCompareSequence(
+      TOUR_STEPS.map((s) => ({ mode: s.mode, atSec: s.atSec })),
+      TOUR_CROSSFADE_SEC
+    );
+    if (base === null) return;
+    tourStartRef.current = performance.now() + 30;
+    tourStepRef.current = 0;
+    setCompareMode(TOUR_STEPS[0].mode);
+    setTourStep(0);
+    setTourProgress(0);
+    setTourActive(true);
   };
 
   const handleSelectSpace = (next: SpaceMode) => {
@@ -234,57 +484,118 @@ export function ComparisonSimulator() {
     simRef.current?.setSpaceMode(next);
   };
 
-  const activeInfo = COMPARE_OPTIONS.find((o) => o.id === compareMode)!;
+  const activeInfo = options.find((o) => o.id === compareMode) ?? options[2];
+  const showTour = tourActive || tourDone;
+  const motionClass = reducedMotion ? "transition-none" : "transition-all duration-100";
 
   return (
     <section
       id="comparison-simulator"
-      aria-label="10초 3단 비교 체험기"
+      aria-label={t.ariaSection}
       className="surface-grain overflow-hidden rounded-2xl border border-[var(--border-hairline)] bg-[#FBF9F5] shadow-[0_18px_48px_rgba(26,30,33,0.06)]"
     >
       <div className="border-b border-[var(--border-hairline)] px-6 py-5 sm:px-8">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <p className="text-xs font-medium tracking-[0.14em] text-[var(--ink-muted)] uppercase">
-              10-Second Acoustic Proof
+              {t.eyebrow}
             </p>
             <h2 className="font-editorial mt-1 text-xl font-medium text-[var(--ink-primary)] sm:text-2xl">
-              문 너머 상담 대화, 3단계로 직접 비교해 보세요
+              {t.title}
             </h2>
           </div>
 
-          <button
-            id="sim-play-toggle"
-            type="button"
-            onClick={handleTogglePlay}
-            className="inline-flex cursor-pointer items-center gap-2.5 rounded-full bg-[#1A1E21] px-5 py-2.5 text-sm font-medium text-[#F6F4EF] transition hover:bg-[#2F363B]"
-          >
-            {isPlaying ? (
-              <>
-                <Square className="h-3.5 w-3.5 fill-current" />
-                체험 정지
-              </>
-            ) : (
-              <>
-                <Play className="h-3.5 w-3.5 fill-current" />
-                소리 켜고 비교 시작
-              </>
-            )}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              id="sim-auto-tour"
+              type="button"
+              onClick={() => void handleStartTour()}
+              className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-[#1A1E21]/20 bg-white px-4 py-2.5 text-sm font-medium text-[var(--ink-primary)] transition hover:bg-[#ECE8DF]"
+            >
+              <Timer className="h-3.5 w-3.5" />
+              {tourDone ? t.tourRestart : t.tour}
+            </button>
+            <button
+              id="sim-play-toggle"
+              type="button"
+              onClick={() => void handleTogglePlay()}
+              className="inline-flex cursor-pointer items-center gap-2.5 rounded-full bg-[#1A1E21] px-5 py-2.5 text-sm font-medium text-[#F6F4EF] transition hover:bg-[#2F363B]"
+            >
+              {isPlaying ? (
+                <>
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                  {t.stop}
+                </>
+              ) : (
+                <>
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                  {t.play}
+                </>
+              )}
+            </button>
+          </div>
         </div>
+
+        {showTour && (
+          <div id="sim-tour-progress" className="mt-4" aria-live="polite">
+            <div className="mb-1.5 flex items-center justify-between text-xs text-[var(--ink-secondary)]">
+              <span className="inline-flex items-center gap-2">
+                <span className="rounded-md bg-[#1A1E21] px-2 py-0.5 font-mono text-[11px] text-[#F6F4EF]">
+                  {tourDone ? "DONE" : t.tourStep(tourStep + 1)}
+                </span>
+                <span className="font-medium text-[var(--ink-primary)]">
+                  {tourDone
+                    ? t.tourDone
+                    : options.find((o) => o.id === TOUR_STEPS[tourStep].mode)?.label}
+                </span>
+              </span>
+              <span className="font-mono tabular-nums">
+                {(tourProgress * TOUR_TOTAL_SEC).toFixed(1)}s / {TOUR_TOTAL_SEC}s
+              </span>
+            </div>
+            <div
+              className="flex h-1.5 w-full gap-1 overflow-hidden"
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round(tourProgress * 100)}
+            >
+              {TOUR_STEPS.map((step, idx) => {
+                const segStart = step.atSec / TOUR_TOTAL_SEC;
+                const segLen = step.durSec / TOUR_TOTAL_SEC;
+                const fill = Math.max(0, Math.min(1, (tourProgress - segStart) / segLen));
+                return (
+                  <div
+                    key={step.mode}
+                    className="relative h-full overflow-hidden rounded-full bg-[#E4DFD5]"
+                    style={{ flexGrow: step.durSec, flexBasis: 0 }}
+                  >
+                    <div
+                      className={`absolute inset-y-0 left-0 rounded-full ${
+                        idx === 0 ? "bg-[#C76F5B]" : idx === 1 ? "bg-[#C99B6B]" : "bg-[#264653]"
+                      }`}
+                      style={{ width: `${fill * 100}%` }}
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="grid gap-6 p-6 sm:p-8 lg:grid-cols-[1.25fr_0.95fr]">
         {/* Left: 3-Way Comparison Switcher */}
         <div className="flex flex-col justify-between gap-5">
           <div className="grid gap-2.5 sm:grid-cols-3">
-            {COMPARE_OPTIONS.map((opt) => {
+            {options.map((opt) => {
               const selected = opt.id === compareMode;
               return (
                 <button
                   key={opt.id}
                   id={`sim-mode-${opt.id}`}
                   type="button"
+                  aria-pressed={selected}
                   onClick={() => void handleSelectCompare(opt.id)}
                   className={`cursor-pointer rounded-xl border px-4 py-4 text-left transition ${
                     selected
@@ -305,13 +616,14 @@ export function ComparisonSimulator() {
           <div className="rounded-xl bg-[#F2EFE8] px-4 py-3.5 text-sm leading-relaxed text-[var(--ink-secondary)]">
             <span className="mr-2 font-semibold text-[var(--ink-primary)]">{activeInfo.label}:</span>
             {activeInfo.detail}
+            <div className="mt-2 text-xs text-[var(--ink-muted)]">{t.fairness}</div>
           </div>
 
-          {/* 4-Space Selector when CloudMask is selected */}
+          {/* 4-Space Selector */}
           <div>
             <div className="mb-2 flex items-center justify-between text-xs text-[var(--ink-muted)]">
-              <span>CloudMask 4공간 음향 텍스처 선택</span>
-              <span>{SPACE_SPECS[spaceMode].bandLabel}</span>
+              <span>{t.spacePicker}</span>
+              <span>{locale === "ko" ? SPACE_SPECS[spaceMode].bandLabel : SPACE_SPECS[spaceMode].labelEn}</span>
             </div>
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
               {SPACE_ORDER.map((mode) => {
@@ -322,6 +634,7 @@ export function ComparisonSimulator() {
                     key={mode}
                     id={`sim-space-${mode}`}
                     type="button"
+                    aria-pressed={active}
                     onClick={() => handleSelectSpace(mode)}
                     className={`cursor-pointer rounded-lg border px-3 py-2 text-left text-xs transition ${
                       active
@@ -329,9 +642,9 @@ export function ComparisonSimulator() {
                         : "border-[var(--border-hairline)] bg-white/70 text-[var(--ink-primary)] hover:bg-white"
                     }`}
                   >
-                    <div className="font-semibold">{spec.labelKo}</div>
+                    <div className="font-semibold">{locale === "ko" ? spec.labelKo : spec.labelEn}</div>
                     <div className={`mt-0.5 text-[11px] ${active ? "text-white/75" : "text-[var(--ink-muted)]"}`}>
-                      {spec.labelEn}
+                      {locale === "ko" ? spec.labelEn : spec.labelKo}
                     </div>
                   </button>
                 );
@@ -345,7 +658,7 @@ export function ComparisonSimulator() {
           <div className="flex items-center justify-between text-xs text-[#A3AEB5]">
             <span className="inline-flex items-center gap-1.5">
               <Volume2 className="h-3.5 w-3.5" />
-              실시간 말소리 대역 (500Hz – 4kHz)
+              {t.meterTitle}
             </span>
             <span className="font-mono">
               {!spectrumLive
@@ -360,9 +673,9 @@ export function ComparisonSimulator() {
             </span>
           </div>
 
-          <div className="my-6 flex h-32 items-end gap-[4px]">
-            {bars.map((height, idx) => {
-              const inSpeechBand = idx >= 4 && idx <= 21;
+          <div className="my-6 flex h-32 items-end gap-[4px]" aria-hidden="true">
+            {(spectrumLive ? bars : IDLE_BARS).map((height, idx) => {
+              const inSpeechBand = BAR_IN_SPEECH_BAND[idx];
               const barColor =
                 !isPlaying && isManualRinging
                   ? inSpeechBand
@@ -382,7 +695,7 @@ export function ComparisonSimulator() {
               return (
                 <div
                   key={idx}
-                  className={`flex-1 rounded-t-sm transition-all duration-100 ${barColor}`}
+                  className={`flex-1 rounded-t-sm ${motionClass} ${barColor}`}
                   style={{ height: `${height}%`, opacity: spectrumLive ? 0.92 : 0.28 }}
                 />
               );
@@ -392,9 +705,9 @@ export function ComparisonSimulator() {
           <div className="flex items-center justify-between border-t border-white/10 pt-3.5 text-xs text-[#9AA5AC]">
             <span className="inline-flex items-center gap-1.5">
               <ShieldCheck className="h-3.5 w-3.5 text-[#8AB4C2]" />
-              브라우저 로컬 합성 · 음성 녹음 없음
+              {t.meterFoot}
             </span>
-            <span className="font-mono text-[11px]">500Hz — 4kHz</span>
+            <span className="font-mono text-[11px]">160Hz · 500Hz — 4kHz · 8kHz</span>
           </div>
         </div>
       </div>
@@ -406,18 +719,16 @@ export function ComparisonSimulator() {
             <div className="flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-[var(--ink-primary)]">
                 <Music2 className="h-4 w-4 text-[#264653]" />
-                실제 피아노 건반 사운드 체크 (C4–C5)
+                {t.pianoTitle}
               </span>
               <span
                 id="sim-piano-sample-status"
                 className="rounded-md border border-[var(--border-hairline)] bg-white/80 px-2 py-0.5 text-xs text-[var(--ink-secondary)]"
               >
-                {samplesReady ? "실제 그랜드 피아노 음원 활성화" : "FluidR3 실제 그랜드 피아노 음원"}
+                {samplesReady ? t.samplesReady : t.samplesIdle}
               </span>
             </div>
-            <p className="mt-0.5 text-xs text-[var(--ink-muted)]">
-              건반을 눌러 합성 비프음이 아닌 실제 그랜드 피아노 샘플 음색을 직접 확인하세요. (키보드 A–K / 검은 건반 W·E·T·Y·U)
-            </p>
+            <p className="mt-0.5 text-xs text-[var(--ink-muted)]">{t.pianoHint}</p>
           </div>
 
           <div className="flex items-center gap-2">
@@ -425,7 +736,7 @@ export function ComparisonSimulator() {
               id="sim-piano-note-readout"
               className="rounded-md border border-[var(--border-hairline)] bg-white/80 px-2.5 py-1 font-mono text-xs tabular-nums text-[var(--ink-secondary)]"
             >
-              {lastNoteText}
+              {lastNote === null ? t.noteIdle : formatMidiLabel(lastNote)}
             </span>
             <button
               id="sim-piano-chord-btn"
@@ -433,7 +744,7 @@ export function ComparisonSimulator() {
               onClick={handlePlayChordPreview}
               className="cursor-pointer rounded-lg border border-[var(--border-hairline)] bg-white px-3 py-1.5 text-xs font-medium text-[var(--ink-primary)] transition hover:bg-[#ECE8DF]"
             >
-              화음 미리듣기 (EbMaj9)
+              {t.chordPreview}
             </button>
           </div>
         </div>
@@ -441,8 +752,8 @@ export function ComparisonSimulator() {
         <div
           id="sim-piano-keyboard"
           role="group"
-          aria-label="실제 그랜드 피아노 건반 C4에서 C5"
-          className="relative flex h-28 w-full select-none overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[#1A1E21] shadow-inner touch-manipulation"
+          aria-label={t.keyboardAria}
+          className="relative flex h-28 w-full touch-manipulation select-none overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[#1A1E21] shadow-inner"
         >
           {WHITE_KEYS.map((key) => {
             const pressed = activeKeys.has(key.midi);
@@ -451,12 +762,20 @@ export function ComparisonSimulator() {
                 key={key.midi}
                 id={`sim-piano-key-${key.midi}`}
                 type="button"
-                aria-label={`${key.note} 피아노 건반`}
+                aria-label={t.whiteKey(key.note)}
                 onPointerDown={(e) => {
                   e.preventDefault();
                   void triggerManualKey(key.midi);
                 }}
-                className={`relative flex h-full flex-1 cursor-pointer flex-col items-center justify-end border-r border-[#1A1E21]/15 pb-2 transition-all duration-75 last:border-r-0 ${
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    void triggerManualKey(key.midi);
+                  }
+                }}
+                className={`relative flex h-full flex-1 cursor-pointer flex-col items-center justify-end border-r border-[#1A1E21]/15 pb-2 last:border-r-0 ${
+                  reducedMotion ? "" : "transition-all duration-75"
+                } ${
                   pressed
                     ? "translate-y-[1px] bg-[#E5E1D6] shadow-[inset_0_-4px_0_#264653]"
                     : "bg-gradient-to-b from-[#FCFBF8] to-[#F1EDE4] hover:from-white hover:to-[#EAE5DA]"
@@ -475,13 +794,21 @@ export function ComparisonSimulator() {
                 key={key.midi}
                 id={`sim-piano-key-${key.midi}`}
                 type="button"
-                aria-label={`${key.note} 피아노 검은 건반`}
+                aria-label={t.blackKey(key.note)}
                 style={{ left: `${key.leftPercent}%` }}
                 onPointerDown={(e) => {
                   e.preventDefault();
                   void triggerManualKey(key.midi);
                 }}
-                className={`absolute top-0 z-10 flex h-[60%] w-[7.6%] cursor-pointer flex-col items-center justify-end rounded-b-md border border-t-0 border-[#0D1012] pb-1.5 transition-all duration-75 ${
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    void triggerManualKey(key.midi);
+                  }
+                }}
+                className={`absolute top-0 z-10 flex h-[60%] w-[7.6%] cursor-pointer flex-col items-center justify-end rounded-b-md border border-t-0 border-[#0D1012] pb-1.5 ${
+                  reducedMotion ? "" : "transition-all duration-75"
+                } ${
                   pressed
                     ? "translate-y-[2px] bg-[#264653] text-[#F6F4EF] shadow-sm"
                     : "bg-gradient-to-b from-[#2E3439] to-[#171B1E] text-[#DDD9D0] shadow-[0_4px_8px_rgba(0,0,0,0.28)] hover:from-[#3B4248] hover:to-[#202529]"
@@ -496,4 +823,3 @@ export function ComparisonSimulator() {
     </section>
   );
 }
-

@@ -106,9 +106,12 @@ export function AtmosphereCanvas({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const ripplesRef = useRef<Ripple[]>([]);
   const stateRef = useRef({ mode, themeOverride, isPlaying });
+  /** Repaints a single static frame when the animation loop is paused (reduced motion). */
+  const staticRedrawRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     stateRef.current = { mode, themeOverride, isPlaying };
+    staticRedrawRef.current?.();
   }, [mode, themeOverride, isPlaying]);
 
   useEffect(() => {
@@ -132,22 +135,31 @@ export function AtmosphereCanvas({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
+    const motionQuery =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-reduced-motion: reduce)")
+        : null;
+    let reducedMotion = motionQuery?.matches ?? false;
     let rafId = 0;
-    let startTime = performance.now();
+    let lastFrameMs: number | null = null;
+    /** Accumulated animation time (s); only advances while visibly animating. */
+    let animTime = 0;
 
     const resize = () => {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const rect = canvas.getBoundingClientRect();
-      canvas.width = Math.max(1, Math.floor(rect.width * dpr));
-      canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+      const nextW = Math.max(1, Math.floor(rect.width * dpr));
+      const nextH = Math.max(1, Math.floor(rect.height * dpr));
+      if (canvas.width !== nextW || canvas.height !== nextH) {
+        canvas.width = nextW;
+        canvas.height = nextH;
+      }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      // Resizing clears the bitmap; repaint immediately if the loop is paused
+      if (rafId === 0 && !document.hidden) paint(false);
     };
 
-    resize();
-    window.addEventListener("resize", resize);
-
-    const draw = (now: number) => {
-      const elapsed = (now - startTime) / 1000;
+    const paint = (animate: boolean) => {
       const { mode: m, themeOverride: to, isPlaying: playing } = stateRef.current;
       const isDark = resolveIsDark(m, to);
       const palette = PALETTES[`${m}_${isDark ? "dark" : "light"}`];
@@ -162,8 +174,7 @@ export function AtmosphereCanvas({
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, w, h);
 
-      const speed = playing ? 1 : 0.25;
-      const t = elapsed * speed;
+      const t = animTime;
 
       // Three slowly breathing atmospheric currents
       const orbs = [
@@ -214,8 +225,9 @@ export function AtmosphereCanvas({
         ctx.restore();
       }
 
-      // Concentric acoustic ripples timed to real piano notes
+      // Concentric acoustic ripples timed to real piano notes (omitted from calm static frames)
       const ripples = ripplesRef.current;
+      if (!animate) return;
       for (let i = ripples.length - 1; i >= 0; i--) {
         const rp = ripples[i];
         rp.radius += playing ? 0.85 : 0.35;
@@ -233,14 +245,72 @@ export function AtmosphereCanvas({
         ctx.stroke();
         ctx.restore();
       }
-
-      rafId = requestAnimationFrame(draw);
     };
 
-    rafId = requestAnimationFrame(draw);
+    const frame = (now: number) => {
+      // Clamp dt so returning from a paused/hidden tab never makes the scene jump
+      const dt = lastFrameMs === null ? 0 : Math.min(0.1, (now - lastFrameMs) / 1000);
+      lastFrameMs = now;
+      animTime += dt * (stateRef.current.isPlaying ? 1 : 0.25);
+      paint(true);
+      rafId = requestAnimationFrame(frame);
+    };
+
+    const stopLoop = () => {
+      if (rafId !== 0) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      lastFrameMs = null;
+    };
+
+    /** Animate only when visible and motion is allowed; otherwise pause (static frame if reduced). */
+    const syncLoop = () => {
+      if (document.hidden) {
+        stopLoop();
+        return;
+      }
+      if (reducedMotion) {
+        stopLoop();
+        paint(false);
+        return;
+      }
+      if (rafId === 0) {
+        rafId = requestAnimationFrame(frame);
+      }
+    };
+
+    const onMotionChange = (e: MediaQueryListEvent) => {
+      reducedMotion = e.matches;
+      syncLoop();
+    };
+
+    resize();
+    syncLoop();
+
+    // Track the container's real size (layout changes, not just window resizes)
+    const container = canvas.parentElement ?? canvas;
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(() => resize());
+      observer.observe(container);
+    }
+    // Window resize still catches devicePixelRatio changes (zoom / monitor moves)
+    window.addEventListener("resize", resize);
+    document.addEventListener("visibilitychange", syncLoop);
+    motionQuery?.addEventListener("change", onMotionChange);
+
+    staticRedrawRef.current = () => {
+      if (rafId === 0 && !document.hidden) paint(false);
+    };
+
     return () => {
-      cancelAnimationFrame(rafId);
+      stopLoop();
+      staticRedrawRef.current = null;
+      observer?.disconnect();
       window.removeEventListener("resize", resize);
+      document.removeEventListener("visibilitychange", syncLoop);
+      motionQuery?.removeEventListener("change", onMotionChange);
     };
   }, []);
 
