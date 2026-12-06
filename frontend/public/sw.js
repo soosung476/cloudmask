@@ -12,7 +12,7 @@
  * have their own versions because their URLs are content-addressed; keeping them across deploys
  * means a long-running kiosk tab can still lazy-load chunks from the build it booted with.
  */
-const CACHE_VERSION = "v4";
+const CACHE_VERSION = "v5";
 const PAGE_CACHE = `cloudmask-pages-${CACHE_VERSION}`;
 const ASSET_CACHE = `cloudmask-assets-${CACHE_VERSION}`;
 const STATIC_CACHE = "cloudmask-static-v1";
@@ -31,9 +31,10 @@ const ASSET_URLS = [
   "/icons/icon-512.png",
   "/icons/apple-touch-icon.png",
 ];
-const AUDIO_URLS = [36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84].map(
-  (midi) => `/audio/piano/${midi}.mp3`
-);
+const AUDIO_URLS = [
+  ...[36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84].map((midi) => `/audio/piano/${midi}.mp3`),
+  "/audio/demo/counseling_speech.mp3",
+];
 
 async function precacheEach(cacheName, urls) {
   const cache = await caches.open(cacheName);

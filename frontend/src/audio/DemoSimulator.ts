@@ -118,9 +118,30 @@ interface LevelMeter {
   samples: number;
 }
 
+const SPEECH_SAMPLE_URL = "/audio/demo/counseling_speech.mp3";
+const speechBufferCache = new WeakMap<AudioContext, Promise<AudioBuffer | null>>();
+
+function loadDemoSpeechBuffer(ctx: AudioContext): Promise<AudioBuffer | null> {
+  const existing = speechBufferCache.get(ctx);
+  if (existing) return existing;
+  const promise = (async () => {
+    try {
+      const res = await fetch(SPEECH_SAMPLE_URL);
+      if (!res.ok) return null;
+      const arr = await res.arrayBuffer();
+      return await ctx.decodeAudioData(arr);
+    } catch {
+      speechBufferCache.delete(ctx);
+      return null;
+    }
+  })();
+  speechBufferCache.set(ctx, promise);
+  return promise;
+}
+
 /**
  * Powers the Landing Page 10-Second 3-Way Comparison Simulator:
- * 1) OFF: Muffled behind-the-door clinic conversation speech formants clearly audible.
+ * 1) OFF: Real recorded Korean behind-the-door clinic conversation clearly audible.
  * 2) Naive BGM: Real sampled Acoustic Grand Piano slow solo ballad — gorgeous music,
  *    yet natural 1.5–1.95s breathing rests between phrases clearly expose overheard speech.
  * 3) CloudMask: Real 500Hz–4kHz speech-band masker + real sampled Acoustic Grand Piano
@@ -134,6 +155,9 @@ export class DemoSimulator {
   private ctx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
   private speechBus: GainNode | null = null;
+  private speechVoiceInput: GainNode | null = null;
+  private speechSource: AudioBufferSourceNode | null = null;
+  private speechBuffer: AudioBuffer | null = null;
   private bgmBus: GainNode | null = null;
   private bgmVoiceBus: GainNode | null = null;
   private bgmTrim: GainNode | null = null;
@@ -177,9 +201,38 @@ export class DemoSimulator {
       this.analyser.smoothingTimeConstant = 0.8;
       this.analyser.connect(ctx.destination);
 
+      // Behind-the-door acoustic transmission filter for realistic overheard speech (PRD §3.5: 2.6kHz LP + subtle room)
       this.speechBus = ctx.createGain();
       this.speechBus.gain.value = SILENT;
       this.speechBus.connect(this.analyser);
+
+      this.speechVoiceInput = ctx.createGain();
+      this.speechVoiceInput.gain.value = 1.0;
+
+      const doorHp = ctx.createBiquadFilter();
+      doorHp.type = "highpass";
+      doorHp.frequency.value = 180;
+      doorHp.Q.value = 0.6;
+
+      const doorLp = ctx.createBiquadFilter();
+      doorLp.type = "lowpass";
+      doorLp.frequency.value = 2600;
+      doorLp.Q.value = 0.7;
+
+      const doorDry = ctx.createGain();
+      doorDry.gain.value = 0.86;
+      const doorRoom = ctx.createConvolver();
+      doorRoom.buffer = buildStudioHallIR(ctx, 0.55, 4.2);
+      const doorWet = ctx.createGain();
+      doorWet.gain.value = 0.22;
+
+      this.speechVoiceInput.connect(doorHp);
+      doorHp.connect(doorLp);
+      doorLp.connect(doorDry);
+      doorDry.connect(this.speechBus);
+      doorLp.connect(doorRoom);
+      doorRoom.connect(doorWet);
+      doorWet.connect(this.speechBus);
 
       // Naive BGM: voices → parlor room → trim (level match) → fader
       this.bgmVoiceBus = ctx.createGain();
@@ -274,14 +327,46 @@ export class DemoSimulator {
   }
 
   /**
-   * Preloads all 13 real Acoustic Grand Piano anchor MP3s into the shared AudioContext cache.
+   * Preloads all 13 real Acoustic Grand Piano anchor MP3s and the real Korean counseling speech clip.
    */
   async ensureSamplesLoaded(): Promise<boolean> {
     const ctx = this.ensureContext();
-    const bank = await loadPianoSampleBank(ctx);
+    const [bank, speech] = await Promise.all([
+      loadPianoSampleBank(ctx),
+      this.speechBuffer ? Promise.resolve(this.speechBuffer) : loadDemoSpeechBuffer(ctx),
+    ]);
     this.sampleBuffers = bank;
+    if (speech) this.speechBuffer = speech;
     await this.piano?.ensureSamplesLoaded();
     return bank.size > 0;
+  }
+
+  private startSpeechTrack(myRunId: number): void {
+    if (!this.ctx || !this.speechVoiceInput || !this.running || this.runId !== myRunId) return;
+    this.stopSpeechSource();
+    if (this.speechBuffer) {
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.speechBuffer;
+      src.loop = true;
+      src.connect(this.speechVoiceInput);
+      src.start(this.ctx.currentTime + 0.02);
+      this.speechSource = src;
+      return;
+    }
+    // Automatic fallback if offline and speech MP3 isn't cached yet
+    this.scheduleSpeechCadence(myRunId);
+  }
+
+  private stopSpeechSource(): void {
+    if (this.speechSource) {
+      try {
+        this.speechSource.stop();
+        this.speechSource.disconnect();
+      } catch {
+        // Already stopped
+      }
+      this.speechSource = null;
+    }
   }
 
   isUsingRealPianoSamples(): boolean {
@@ -347,8 +432,8 @@ export class DemoSimulator {
       }
     }
 
-    // Give real Grand Piano samples a short head start without blocking the demo on slow networks
-    if (this.sampleBuffers.size === 0) {
+    // Give real Grand Piano samples + recorded speech a short head start without blocking on slow networks
+    if (this.sampleBuffers.size === 0 || !this.speechBuffer) {
       await Promise.race([
         this.ensureSamplesLoaded(),
         new Promise((resolve) => window.setTimeout(resolve, 1500)),
@@ -371,7 +456,7 @@ export class DemoSimulator {
       this.speechBus?.gain.cancelScheduledValues(now);
       this.speechBus?.gain.setTargetAtTime(SPEECH_LEVEL, now, 0.08);
 
-      this.scheduleSpeechCadence(myRunId);
+      this.startSpeechTrack(myRunId);
       this.scheduleNaiveBgm(myRunId);
       this.startLevelMatcher();
     }
@@ -452,6 +537,7 @@ export class DemoSimulator {
     this.runId++;
     this.startToken++;
     this.clearSequence();
+    this.stopSpeechSource();
     if (this.speechTimer !== null) {
       window.clearTimeout(this.speechTimer);
       this.speechTimer = null;
