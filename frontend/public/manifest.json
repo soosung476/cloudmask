@@ -1,0 +1,10 @@
+{
+  "name": "CloudMask — 공간 대화 프라이버시 음향 마스킹",
+  "short_name": "CloudMask",
+  "description": "공사비 없이 기존 스피커로 심리상담실·병원 대기실의 대화 유출을 막는 생성형 피아노 음향 마스킹",
+  "start_url": "/kiosk",
+  "display": "standalone",
+  "background_color": "#F5F3EE",
+  "theme_color": "#1D2124",
+  "orientation": "any"
+}

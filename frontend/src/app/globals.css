@@ -1,0 +1,102 @@
+@import "tailwindcss";
+
+:root {
+  --bg-alabaster: #f6f4ef;
+  --bg-stone: #ece9e1;
+  --bg-card: #fbfaf7;
+  --ink-primary: #1a1e21;
+  --ink-secondary: #545d63;
+  --ink-muted: #7a838a;
+  --border-hairline: rgba(26, 30, 33, 0.11);
+  --accent-mineral: #264653;
+  --accent-mineral-hover: #1d3640;
+  --accent-clay: #9e6b4d;
+  --font-sans: var(--font-noto-sans-kr), -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-serif: var(--font-noto-serif-kr), Georgia, serif;
+}
+
+@theme inline {
+  --color-background: var(--bg-alabaster);
+  --color-foreground: var(--ink-primary);
+  --font-sans: var(--font-sans);
+  --font-serif: var(--font-serif);
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  background-color: var(--bg-alabaster);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.font-editorial {
+  font-family: var(--font-serif);
+  letter-spacing: -0.025em;
+}
+
+/* Subtle architectural plaster/paper grain for tactile depth */
+.surface-grain {
+  position: relative;
+}
+.surface-grain::after {
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  opacity: 0.032;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+/* Restrained architectural range slider */
+input[type="range"].cm-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(26, 30, 33, 0.14);
+  outline: none;
+}
+
+input[type="range"].cm-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #1a1e21;
+  border: 2px solid #f6f4ef;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
+  cursor: pointer;
+  transition: transform 0.15s ease;
+}
+
+input[type="range"].cm-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+}
+
+input[type="range"].cm-slider-dark {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(244, 241, 234, 0.22);
+  outline: none;
+}
+
+input[type="range"].cm-slider-dark::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #f4f1ea;
+  border: 2px solid #161b20;
+  cursor: pointer;
+}

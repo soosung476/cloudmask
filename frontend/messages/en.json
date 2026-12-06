@@ -1,0 +1,32 @@
+{
+  "brand": "CloudMask",
+  "tagline": "Acoustic speech privacy, without construction",
+  "privacySealDefault": "Speech Privacy Sound Active · No Audio Recording",
+  "privacySealFft": "Speech Privacy Active · Local Frequency Analysis Only (Zero Audio Saved)",
+  "spaces": {
+    "cloud": {
+      "name": "Cloud",
+      "en": "Cloud",
+      "useCase": "Waiting Room · Lounge",
+      "desc": "Plush acoustic air pads and slow felt piano ease tension while gently veiling consultation speech."
+    },
+    "canyon": {
+      "name": "Canyon",
+      "en": "Canyon",
+      "useCase": "Doorways · Corridors",
+      "desc": "Wide stereo breeze modulation and long acoustic reflection disperse speech leaking through door gaps."
+    },
+    "deep_sea": {
+      "name": "Deep Sea",
+      "en": "Deep Sea",
+      "useCase": "Thin Adjacent Walls",
+      "desc": "Warm low-mid acoustic density absorbs muffled conversation traveling through thin partition walls."
+    },
+    "blue_sky": {
+      "name": "Blue Sky",
+      "en": "Blue Sky",
+      "useCase": "Opening · Open Hours",
+      "desc": "Minimal masking floor paired with clear open-voicing piano to welcome arriving visitors."
+    }
+  }
+}
