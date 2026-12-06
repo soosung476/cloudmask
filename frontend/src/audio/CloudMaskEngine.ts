@@ -54,7 +54,18 @@ function computeLimiterTrimDb(): number {
   return LIMITER.ceilingDb - (fullRangeOutDb + makeupDb);
 }
 
-/** Pre-limiter headroom so normal programme material sits clean below the threshold. */
+/**
+ * Pre-limiter headroom so normal programme material sits clean below the threshold.
+ *
+ * Gain staging with the calibrated 3-layer SpaceMasker (per-channel RMS, Cloud):
+ *   masker in-band @slider 100 = −15.2dBFS (bed −17.5 + texture −20.5 + pad −24.5), full band ≈ −14.7
+ *   slider law (n)^0.8 → @65: −3.0dB          master law (v)^1.4 → vol 65: −5.2dB, vol 75: −3.5dB
+ *   ⇒ kiosk default (level 65, vol 65–75): ≈ −24.9 … −23.2dBFS RMS after this −2dB headroom,
+ *     noise crest ≈ 12dB → peaks ≈ −13 … −11dBFS: piano transients ride on top well below the
+ *     −2dBFS limiter threshold (no gain reduction, no distortion).
+ *   ⇒ worst case (Deep Sea, level 100, vol 100, +6dB adaptive boost): ≈ −9.7dBFS RMS — the warm
+ *     limiter only trims transient peaks to the −1dBFS ceiling.
+ */
 const BUS_HEADROOM_DB = -2;
 
 export class CloudMaskEngine {
@@ -517,6 +528,8 @@ export class CloudMaskEngine {
     this.removeLifecycleListeners();
     this.audioStateListener = null;
     this.fftStateListener = null;
+    this.masker?.dispose();
+    this.masker = null;
     if (this.ctx) {
       this.ctx.removeEventListener("statechange", this.handleContextStateChange);
       void this.ctx.close().catch(() => undefined);

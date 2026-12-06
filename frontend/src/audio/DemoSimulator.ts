@@ -95,15 +95,59 @@ const NAIVE_BALLAD_PHRASES: BalladPhrase[] = [
 
 /** Overheard hallway speech level — IDENTICAL in OFF, BGM and CloudMask modes (fair comparison). */
 const SPEECH_LEVEL = 0.52;
-/** Nominal fader level shared by BGM and CloudMask; content trims level-match them underneath. */
+/** Nominal fader level shared by BGM and CloudMask. */
 const PROGRAM_FADER_LEVEL = 0.9;
 /** Default crossfade between comparison modes. */
 const DEFAULT_CROSSFADE_SEC = 0.2;
 const SILENT = 0.0001;
-/** Level matcher integration time constant (s) and allowed trim range (dB). */
+/** Default SpaceMasker slider in CloudMask mode (≈ −17dBFS total in-band masker, +6…+9dB over speech). */
+const DEFAULT_MASKING_LEVEL = 82;
+/** Level matcher integration time constant (s) and tick. */
 const LEVEL_MATCH_TC_SEC = 3.0;
-const LEVEL_MATCH_MAX_DB = 12;
 const LEVEL_MATCH_TICK_MS = 200;
+/**
+ * BGM trim range (dB). The BGM is steered TOWARD the CloudMask loudness but only within a natural
+ * piano range, so it stays a pleasant piano volume whose phrase rests still reveal the speech.
+ */
+const BGM_TRIM_MIN_DB = -2;
+const BGM_TRIM_MAX_DB = 5;
+/** CloudMask content trim is fixed at unity: the calibrated privacy masker is never weakened. */
+const CLOUDMASK_TRIM = 1.0;
+
+/** Warm master soft limiter (−1dBFS ceiling), identical settings to the kiosk engine. */
+const LIMITER = {
+  threshold: -2,
+  knee: 3,
+  ratio: 20,
+  attack: 0.002,
+  release: 0.15,
+  ceilingDb: -1,
+} as const;
+
+/**
+ * Post-limiter trim. DynamicsCompressorNode adds automatic makeup gain (1/fullRangeGain)^0.6, i.e.
+ * −0.6 × (static 0dBFS output level). We cancel it so the master is exactly unity below threshold
+ * (the speech bus is never re-scaled), which also keeps a 0dBFS input at ≈ −1.9dBFS (≤ ceiling).
+ */
+function computeLimiterTrimDb(): number {
+  const { threshold, ratio, ceilingDb } = LIMITER;
+  const fullRangeOutDb = threshold + (0 - threshold) / ratio;
+  const makeupDb = -0.6 * fullRangeOutDb;
+  return Math.min(-makeupDb, ceilingDb - (fullRangeOutDb + makeupDb));
+}
+
+/** Masking-metrics analysis band (STI-dominant speech region) and smoothing. */
+const METRIC_BAND_LO_HZ = 250;
+const METRIC_BAND_HI_HZ = 3800;
+const METRIC_TC_SEC = 1.5;
+/** Active-speech gating (ITU-T P.56-style simplification): frames within 15dB of the peak track. */
+const SPEECH_ACTIVE_GATE_DB = 15;
+const SPEECH_PEAK_DECAY_DB_PER_SEC = 2;
+const SPEECH_ABS_GATE_DB = -70;
+const METRIC_FLOOR_DB = -100;
+/** Butterworth Q values in dB (WebAudio lowpass/highpass Q is expressed in dB). */
+const BUTTERWORTH2_Q_DB = -3.01;
+const BUTTERWORTH4_Q_DB = [-5.33, 2.32];
 
 interface MixTargets {
   speech: number;
@@ -116,6 +160,24 @@ interface LevelMeter {
   buffer: Float32Array<ArrayBuffer>;
   meanSquare: number;
   samples: number;
+}
+
+/** Per-channel (L/R averaged) band-limited power meter. */
+interface BandMeter {
+  analysers: AnalyserNode[];
+  buffer: Float32Array<ArrayBuffer>;
+  meanSquare: number;
+  samples: number;
+}
+
+/** Live speech-privacy feedback (per-channel band power, 250Hz–3.8kHz, dBFS). */
+export interface MaskingMetrics {
+  /** Active (pause-gated) speech level at the listener. */
+  readonly speechBandDb: number;
+  /** Long-term level of the currently audible programme (BGM or CloudMask). */
+  readonly maskerBandDb: number;
+  /** maskerBandDb − speechBandDb; ≥ +6dB ≈ speech becomes unintelligible. */
+  readonly privacyRatioDb: number;
 }
 
 const SPEECH_SAMPLE_URL = "/audio/demo/counseling_speech.mp3";
@@ -144,15 +206,17 @@ function loadDemoSpeechBuffer(ctx: AudioContext): Promise<AudioBuffer | null> {
  * 1) OFF: Real recorded Korean behind-the-door clinic conversation clearly audible.
  * 2) Naive BGM: Real sampled Acoustic Grand Piano slow solo ballad — gorgeous music,
  *    yet natural 1.5–1.95s breathing rests between phrases clearly expose overheard speech.
- * 3) CloudMask: Real 500Hz–4kHz speech-band masker + real sampled Acoustic Grand Piano
- *    generative engine seamlessly dissolving speech intelligibility.
+ * 3) CloudMask: 3-layer psychoacoustic SpaceMasker (speech-shaped bed + formant modulation
+ *    texture + warm pad, 250Hz–3.8kHz) + real sampled Grand Piano, calibrated to a +6…+9dB
+ *    masker-to-speech ratio so the words dissolve into unintelligible calm.
  *
- * Fairness guarantees: the speech level never changes between modes, and the BGM and CloudMask
- * programmes are continuously loudness-matched (weighted long-term RMS) so CloudMask never "wins"
- * simply by being louder.
+ * Honesty guarantees: the speech bus is IDENTICAL in every mode (never attenuated, never ducked);
+ * any loss of intelligibility comes purely from masking. The master limiter is unity-gain below
+ * its threshold. getMaskingMetrics() reports the measured band levels live.
  */
 export class DemoSimulator {
   private ctx: AudioContext | null = null;
+  private masterInput: GainNode | null = null;
   private analyser: AnalyserNode | null = null;
   private speechBus: GainNode | null = null;
   private speechVoiceInput: GainNode | null = null;
@@ -170,6 +234,10 @@ export class DemoSimulator {
   private piano: PianoGenerator | null = null;
   private bgmMeter: LevelMeter | null = null;
   private cloudmaskMeter: LevelMeter | null = null;
+  private speechBandMeter: BandMeter | null = null;
+  private programmeBandMeter: BandMeter | null = null;
+  private speechPeakDb = METRIC_FLOOR_DB;
+  private maskingLevel = DEFAULT_MASKING_LEVEL;
 
   private sampleBuffers: Map<number, AudioBuffer> = new Map();
 
@@ -201,10 +269,25 @@ export class DemoSimulator {
       this.analyser.smoothingTimeConstant = 0.8;
       this.analyser.connect(ctx.destination);
 
+      // Master: sum → warm −1dBFS soft limiter → unity trim → analyser → speakers
+      this.masterInput = ctx.createGain();
+      this.masterInput.gain.value = 1.0;
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = LIMITER.threshold;
+      limiter.knee.value = LIMITER.knee;
+      limiter.ratio.value = LIMITER.ratio;
+      limiter.attack.value = LIMITER.attack;
+      limiter.release.value = LIMITER.release;
+      const limiterTrim = ctx.createGain();
+      limiterTrim.gain.value = Math.pow(10, computeLimiterTrimDb() / 20);
+      this.masterInput.connect(limiter);
+      limiter.connect(limiterTrim);
+      limiterTrim.connect(this.analyser);
+
       // Behind-the-door acoustic transmission filter for realistic overheard speech (PRD §3.5: 2.6kHz LP + subtle room)
       this.speechBus = ctx.createGain();
       this.speechBus.gain.value = SILENT;
-      this.speechBus.connect(this.analyser);
+      this.speechBus.connect(this.masterInput);
 
       this.speechVoiceInput = ctx.createGain();
       this.speechVoiceInput.gain.value = 1.0;
@@ -259,25 +342,29 @@ export class DemoSimulator {
       this.bgmBus.gain.value = SILENT;
       bgmContent.connect(this.bgmTrim);
       this.bgmTrim.connect(this.bgmBus);
-      this.bgmBus.connect(this.analyser);
+      this.bgmBus.connect(this.masterInput);
       this.bgmMeter = this.createLevelMeter(ctx, bgmContent);
 
-      // CloudMask: SpaceMasker + generative real sampled Grand Piano → trim → fader
+      // CloudMask: SpaceMasker + generative real sampled Grand Piano → (unity) trim → fader
       this.cloudmaskContent = ctx.createGain();
       this.cloudmaskContent.gain.value = 1.0;
       this.cloudmaskTrim = ctx.createGain();
-      this.cloudmaskTrim.gain.value = 1.0;
+      this.cloudmaskTrim.gain.value = CLOUDMASK_TRIM;
       this.cloudmaskBus = ctx.createGain();
       this.cloudmaskBus.gain.value = SILENT;
       this.cloudmaskContent.connect(this.cloudmaskTrim);
       this.cloudmaskTrim.connect(this.cloudmaskBus);
-      this.cloudmaskBus.connect(this.analyser);
+      this.cloudmaskBus.connect(this.masterInput);
       this.cloudmaskMeter = this.createLevelMeter(ctx, this.cloudmaskContent);
+
+      // Live privacy metrics: post-fader speech vs post-fader programme (whatever is audible)
+      this.speechBandMeter = this.createBandMeter(ctx, [this.speechBus]);
+      this.programmeBandMeter = this.createBandMeter(ctx, [this.bgmBus, this.cloudmaskBus]);
 
       // Dedicated manual keyboard bus — always live & resonant regardless of comparison mode or standby
       this.manualPianoBus = ctx.createGain();
       this.manualPianoBus.gain.value = 0.94;
-      this.manualPianoBus.connect(this.analyser);
+      this.manualPianoBus.connect(this.masterInput);
 
       this.manualVoiceBus = ctx.createGain();
       this.manualVoiceBus.gain.value = 1.0;
@@ -324,6 +411,121 @@ export class DemoSimulator {
       meanSquare: 0,
       samples: 0,
     };
+  }
+
+  /**
+   * Band-limited (250Hz–3.8kHz, 2nd-order HP + 4th-order Butterworth LP) per-channel power meter.
+   * Mono sources are up-mixed to L=R first, so mono speech and decorrelated stereo maskers are
+   * compared on the same per-ear basis (an AnalyserNode alone would down-mix and under-read the
+   * decorrelated masker by 3dB).
+   */
+  private createBandMeter(ctx: AudioContext, sources: AudioNode[]): BandMeter {
+    const input = ctx.createGain();
+    input.channelCount = 2;
+    input.channelCountMode = "explicit";
+    input.channelInterpretation = "speakers";
+
+    const hp = ctx.createBiquadFilter();
+    hp.type = "highpass";
+    hp.frequency.value = METRIC_BAND_LO_HZ;
+    hp.Q.value = BUTTERWORTH2_Q_DB;
+    const lp1 = ctx.createBiquadFilter();
+    lp1.type = "lowpass";
+    lp1.frequency.value = METRIC_BAND_HI_HZ;
+    lp1.Q.value = BUTTERWORTH4_Q_DB[0];
+    const lp2 = ctx.createBiquadFilter();
+    lp2.type = "lowpass";
+    lp2.frequency.value = METRIC_BAND_HI_HZ;
+    lp2.Q.value = BUTTERWORTH4_Q_DB[1];
+
+    const splitter = ctx.createChannelSplitter(2);
+    const analysers = [0, 1].map((ch) => {
+      const a = ctx.createAnalyser();
+      a.fftSize = 4096;
+      splitter.connect(a, ch);
+      return a;
+    });
+
+    for (const src of sources) src.connect(input);
+    input.connect(hp);
+    hp.connect(lp1);
+    lp1.connect(lp2);
+    lp2.connect(splitter);
+
+    return {
+      analysers,
+      buffer: new Float32Array(new ArrayBuffer(analysers[0].fftSize * 4)),
+      meanSquare: 0,
+      samples: 0,
+    };
+  }
+
+  /** Instantaneous per-channel mean-square power of a band meter (average of L and R). */
+  private readBandPower(meter: BandMeter): number {
+    let total = 0;
+    for (const a of meter.analysers) {
+      a.getFloatTimeDomainData(meter.buffer);
+      let sum = 0;
+      for (let i = 0; i < meter.buffer.length; i++) sum += meter.buffer[i] * meter.buffer[i];
+      total += sum / meter.buffer.length;
+    }
+    return total / meter.analysers.length;
+  }
+
+  private resetMaskingMetrics(): void {
+    for (const m of [this.speechBandMeter, this.programmeBandMeter]) {
+      if (!m) continue;
+      m.meanSquare = 0;
+      m.samples = 0;
+    }
+    this.speechPeakDb = METRIC_FLOOR_DB;
+  }
+
+  private updateMaskingMetrics(dt: number): void {
+    const speech = this.speechBandMeter;
+    const prog = this.programmeBandMeter;
+    if (!speech || !prog) return;
+    const alpha = 1 - Math.exp(-dt / METRIC_TC_SEC);
+
+    // Programme (masker): continuous long-term level
+    const progMs = this.readBandPower(prog);
+    prog.meanSquare = prog.samples === 0 ? progMs : prog.meanSquare + (progMs - prog.meanSquare) * alpha;
+    prog.samples++;
+
+    // Speech: active level only (pauses excluded) — the conservative, honest reference
+    const speechMs = this.readBandPower(speech);
+    const frameDb = 10 * Math.log10(Math.max(1e-12, speechMs));
+    this.speechPeakDb = Math.max(frameDb, this.speechPeakDb - SPEECH_PEAK_DECAY_DB_PER_SEC * dt);
+    if (frameDb > SPEECH_ABS_GATE_DB && frameDb >= this.speechPeakDb - SPEECH_ACTIVE_GATE_DB) {
+      speech.meanSquare =
+        speech.samples === 0 ? speechMs : speech.meanSquare + (speechMs - speech.meanSquare) * alpha;
+      speech.samples++;
+    }
+  }
+
+  /**
+   * Live speech-privacy feedback: active speech level, audible programme level and their ratio,
+   * all per-channel in 250Hz–3.8kHz (dBFS). Returns floor values (−100dB) before data exists.
+   */
+  getMaskingMetrics(): MaskingMetrics {
+    const toDb = (m: BandMeter | null): number =>
+      m && m.samples > 0 && m.meanSquare > 1e-10 ? 10 * Math.log10(m.meanSquare) : METRIC_FLOOR_DB;
+    const speechBandDb = toDb(this.speechBandMeter);
+    const maskerBandDb = toDb(this.programmeBandMeter);
+    const privacyRatioDb =
+      speechBandDb > METRIC_FLOOR_DB ? Math.max(-60, Math.min(60, maskerBandDb - speechBandDb)) : 0;
+    return { speechBandDb, maskerBandDb, privacyRatioDb };
+  }
+
+  /** CloudMask masking intensity (SpaceMasker slider 0–100, default 82). Safe to call anytime. */
+  setMaskingLevel(level: number): void {
+    const clamped = Math.max(0, Math.min(100, Number.isFinite(level) ? level : DEFAULT_MASKING_LEVEL));
+    this.maskingLevel = clamped;
+    this.masker?.setLevel(clamped, 0.3);
+  }
+
+  getMaskingLevel(): number {
+    return this.maskingLevel;
   }
 
   /**
@@ -446,7 +648,7 @@ export class DemoSimulator {
       const myRunId = ++this.runId;
 
       this.masker?.setMode(this.spaceMode, 0.25);
-      this.masker?.setLevel(78, 0.25);
+      this.masker?.setLevel(this.maskingLevel, 0.25);
       this.masker?.start();
       this.piano?.setMode(this.spaceMode, 0.25);
       this.piano?.setDensity(58);
@@ -614,15 +816,21 @@ export class DemoSimulator {
   }
 
   /**
-   * Honest loudness matching: both programme paths run continuously (muted at their faders), and
-   * the BGM trim is steered so its weighted long-term RMS equals CloudMask's. CloudMask therefore
-   * never gains intelligibility masking merely by playing louder than the BGM it is compared to.
+   * Gentle BGM level steering + live masking metrics. Both programme paths run continuously (muted
+   * at their faders). The BGM trim is steered toward CloudMask's weighted long-term RMS but capped
+   * to [−2dB, +5dB] so ordinary piano stays at a natural volume. The CloudMask trim is never
+   * touched (fixed at unity): the calibrated privacy masker is never weakened.
    */
   private startLevelMatcher(): void {
     if (this.levelTimer !== null) window.clearInterval(this.levelTimer);
     const bgm = this.bgmMeter;
     const cm = this.cloudmaskMeter;
     if (!bgm || !cm) return;
+    for (const meter of [bgm, cm]) {
+      meter.meanSquare = 0;
+      meter.samples = 0;
+    }
+    this.resetMaskingMetrics();
     let last = performance.now();
 
     this.levelTimer = window.setInterval(() => {
@@ -631,6 +839,8 @@ export class DemoSimulator {
       const dt = Math.min(1, (nowMs - last) / 1000);
       last = nowMs;
       const alpha = 1 - Math.exp(-dt / LEVEL_MATCH_TC_SEC);
+
+      this.updateMaskingMetrics(dt);
 
       for (const meter of [bgm, cm]) {
         meter.analyser.getFloatTimeDomainData(meter.buffer);
@@ -643,8 +853,9 @@ export class DemoSimulator {
 
       // Wait for ~1.5s of programme before steering (avoids reacting to the fade-in)
       if (bgm.samples < 8 || bgm.meanSquare <= 1e-10 || cm.meanSquare <= 1e-10) return;
+      // bgm.meanSquare is measured pre-trim, so diffDb is the absolute trim that would equalize
       const diffDb = 10 * Math.log10(cm.meanSquare / bgm.meanSquare);
-      const trimDb = Math.max(-LEVEL_MATCH_MAX_DB, Math.min(LEVEL_MATCH_MAX_DB, diffDb));
+      const trimDb = Math.max(BGM_TRIM_MIN_DB, Math.min(BGM_TRIM_MAX_DB, diffDb));
       this.bgmTrim.gain.setTargetAtTime(Math.pow(10, trimDb / 20), this.ctx.currentTime, 0.8);
     }, LEVEL_MATCH_TICK_MS);
   }
@@ -827,6 +1038,8 @@ export class DemoSimulator {
 
   dispose(): void {
     this.stop();
+    this.masker?.dispose();
+    this.masker = null;
     if (this.ctx) {
       void this.ctx.close().catch(() => undefined);
       this.ctx = null;

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Play, Square, Volume2, ShieldCheck, Music2, Timer } from "lucide-react";
-import { DemoSimulator, type CompareMode } from "@/audio/DemoSimulator";
+import { DemoSimulator, type CompareMode, type MaskingMetrics } from "@/audio/DemoSimulator";
 import { SPACE_ORDER, SPACE_SPECS, type SpaceMode } from "@/lib/types";
 
 type Locale = "ko" | "en";
@@ -38,7 +38,7 @@ const COMPARE_OPTIONS: Record<Locale, CompareOption[]> = {
       label: "CloudMask 엔진",
       verdict: "명료도 차단",
       detail:
-        "500Hz–4kHz 말소리 대역을 4공간 텍스처와 실제 그랜드 피아노 음원으로 부드럽게 덮어 내용을 못 알아듣게 합니다.",
+        "250Hz–4kHz 말소리 대역을 말소리 스펙트럼 음향층 · 음절 리듬 텍스처 · 따뜻한 하모닉 패드의 3중 레이어와 실제 그랜드 피아노로 덮어 내용을 알아들을 수 없게 합니다.",
     },
   ],
   en: [
@@ -62,7 +62,7 @@ const COMPARE_OPTIONS: Record<Locale, CompareOption[]> = {
       label: "CloudMask engine",
       verdict: "Intelligibility veiled",
       detail:
-        "The 500Hz–4kHz speech band is gently covered by a 4-space texture plus real grand-piano samples, so words can no longer be understood.",
+        "The 250Hz–4kHz speech band is covered by three layers — a speech-shaped bed, a syllable-rate texture and a warm harmonic pad — plus real grand-piano samples, so words can no longer be understood.",
     },
   ],
 };
@@ -78,7 +78,12 @@ const TEXT = {
     tourRestart: "자동 비교 다시 듣기",
     tourStep: (n: number) => `STEP ${n}/3`,
     tourDone: "비교 완료 · CloudMask 엔진 유지 중",
-    fairness: "세 단계 모두 대화 음량 동일 · BGM과 CloudMask 음량 자동 일치",
+    fairness: "세 단계 모두 대화 음량 100% 동일 · 말소리는 절대 줄이지 않음 — 차이는 오직 마스킹 효과",
+    maskingLevel: "마스킹 강도",
+    maskingLevelHint: "슬라이더를 올리며 대화가 공간 속으로 사라지는 순간을 들어보세요.",
+    metricSpeech: "말소리",
+    metricMasker: "마스커",
+    metricMargin: "프라이버시 마진",
     spacePicker: "CloudMask 4공간 음향 텍스처 선택",
     meterTitle: "실시간 말소리 대역 (500Hz – 4kHz)",
     meterFoot: "브라우저 로컬 합성 · 음성 녹음 없음",
@@ -103,7 +108,12 @@ const TEXT = {
     tourRestart: "Replay auto comparison",
     tourStep: (n: number) => `STEP ${n}/3`,
     tourDone: "Comparison done · CloudMask engine stays on",
-    fairness: "Speech level identical in all 3 steps · BGM and CloudMask loudness auto-matched",
+    fairness: "Speech level 100% identical in all 3 steps · speech is never turned down — the difference is pure masking",
+    maskingLevel: "Masking intensity",
+    maskingLevelHint: "Raise the slider and hear the conversation dissolve into the space.",
+    metricSpeech: "Speech",
+    metricMasker: "Masker",
+    metricMargin: "Privacy margin",
     spacePicker: "Choose a CloudMask 4-space texture",
     meterTitle: "Live speech band (500Hz – 4kHz)",
     meterFoot: "Synthesized locally in your browser · nothing recorded",
@@ -204,6 +214,17 @@ const IDLE_BARS: number[] = Array(BAR_COUNT).fill(IDLE_BAR_HEIGHT);
 const SPECTRUM_FRAME_MS = 50; // ~20fps React updates
 const SPECTRUM_FRAME_MS_REDUCED = 250;
 
+const DEFAULT_MASKING_LEVEL = 82;
+const METRICS_POLL_MS = 400;
+const METRICS_POLL_MS_REDUCED = 1000;
+/** Below this the meters have no valid speech reading yet. */
+const METRIC_VALID_DB = -90;
+
+function formatDb(db: number, signed = false): string {
+  const sign = signed && db > 0 ? "+" : "";
+  return `${sign}${db.toFixed(1)} dB`;
+}
+
 // ---- prefers-reduced-motion as an external store (no setState-in-effect) ----
 const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 function subscribeReducedMotion(onChange: () => void): () => void {
@@ -261,6 +282,8 @@ export function ComparisonSimulator({ locale = "ko" }: ComparisonSimulatorProps 
   const [tourDone, setTourDone] = useState(false);
   const [tourStep, setTourStep] = useState(0);
   const [tourProgress, setTourProgress] = useState(0);
+  const [maskingLevel, setMaskingLevel] = useState(DEFAULT_MASKING_LEVEL);
+  const [metrics, setMetrics] = useState<MaskingMetrics | null>(null);
 
   const reducedMotion = useSyncExternalStore(
     subscribeReducedMotion,
@@ -331,6 +354,19 @@ export function ComparisonSimulator({ locale = "ko" }: ComparisonSimulatorProps 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
   }, [spectrumLive, reducedMotion]);
+
+  // Live masking metrics (measured band levels from DemoSimulator), polled while playing
+  useEffect(() => {
+    if (!isPlaying) return;
+    const id = window.setInterval(
+      () => {
+        const m = simRef.current?.getMaskingMetrics();
+        if (m) setMetrics(m);
+      },
+      reducedMotion ? METRICS_POLL_MS_REDUCED : METRICS_POLL_MS
+    );
+    return () => window.clearInterval(id);
+  }, [isPlaying, reducedMotion]);
 
   // Guided tour progress (audio switching itself is scheduled sample-accurately in DemoSimulator)
   useEffect(() => {
@@ -484,7 +520,13 @@ export function ComparisonSimulator({ locale = "ko" }: ComparisonSimulatorProps 
     simRef.current?.setSpaceMode(next);
   };
 
+  const handleMaskingLevel = (next: number) => {
+    setMaskingLevel(next);
+    simRef.current?.setMaskingLevel(next);
+  };
+
   const activeInfo = options.find((o) => o.id === compareMode) ?? options[2];
+  const metricsValid = isPlaying && metrics !== null && metrics.speechBandDb > METRIC_VALID_DB;
   const showTour = tourActive || tourDone;
   const motionClass = reducedMotion ? "transition-none" : "transition-all duration-100";
 
@@ -619,6 +661,29 @@ export function ComparisonSimulator({ locale = "ko" }: ComparisonSimulatorProps 
             <div className="mt-2 text-xs text-[var(--ink-muted)]">{t.fairness}</div>
           </div>
 
+          {compareMode === "cloudmask" && (
+            <div className="rounded-xl border border-[var(--border-hairline)] bg-white/70 px-4 py-3">
+              <div className="mb-1.5 flex items-center justify-between text-xs">
+                <label htmlFor="sim-masking-level" className="font-semibold text-[var(--ink-primary)]">
+                  {t.maskingLevel}
+                </label>
+                <span className="font-mono tabular-nums text-[var(--ink-secondary)]">{maskingLevel}%</span>
+              </div>
+              <input
+                id="sim-masking-level"
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={maskingLevel}
+                aria-valuetext={`${maskingLevel}%`}
+                onChange={(e) => handleMaskingLevel(Number(e.target.value))}
+                className="h-2 w-full cursor-pointer accent-[#264653]"
+              />
+              <p className="mt-1.5 text-[11px] text-[var(--ink-muted)]">{t.maskingLevelHint}</p>
+            </div>
+          )}
+
           {/* 4-Space Selector */}
           <div>
             <div className="mb-2 flex items-center justify-between text-xs text-[var(--ink-muted)]">
@@ -701,6 +766,29 @@ export function ComparisonSimulator({ locale = "ko" }: ComparisonSimulatorProps 
               );
             })}
           </div>
+
+          {metricsValid && metrics && (
+            <div
+              id="sim-masking-metrics"
+              aria-live="off"
+              className="mb-3 grid grid-cols-3 gap-2 font-mono text-[11px] tabular-nums text-[#A3AEB5]"
+            >
+              <div>
+                <div className="opacity-70">{t.metricSpeech}</div>
+                <div className="text-[#ECEAE3]">{formatDb(metrics.speechBandDb)}</div>
+              </div>
+              <div>
+                <div className="opacity-70">{t.metricMasker}</div>
+                <div className="text-[#ECEAE3]">{formatDb(metrics.maskerBandDb)}</div>
+              </div>
+              <div>
+                <div className="opacity-70">{t.metricMargin}</div>
+                <div className={metrics.privacyRatioDb >= 6 ? "text-[#8AB4C2]" : "text-[#C99B6B]"}>
+                  {formatDb(metrics.privacyRatioDb, true)}
+                </div>
+              </div>
+            </div>
+          )}
 
           <div className="flex items-center justify-between border-t border-white/10 pt-3.5 text-xs text-[#9AA5AC]">
             <span className="inline-flex items-center gap-1.5">
