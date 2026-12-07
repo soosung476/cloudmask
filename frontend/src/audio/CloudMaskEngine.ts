@@ -188,8 +188,8 @@ export class CloudMaskEngine {
   }
 
   /**
-   * Keeps the piano balanced above the masker: slider follow (−5…+2dB) plus half the adaptive FFT
-   * boost (0…+3dB), total clamped to [−5, +4]dB. Piano bus only — the masker itself is untouched.
+   * Keeps the piano balanced above the masker: slider follow (−4.5…+2dB) plus half the adaptive FFT
+   * boost (0…+3dB), clamped in PianoGenerator to [−6, +2]dB. Piano bus only — masker untouched.
    */
   private updatePianoMaskerFollow(rampSec: number): void {
     const sliderFollowDb = computeSliderFollowDb(this.state.maskingLevel);

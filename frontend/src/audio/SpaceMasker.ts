@@ -2,13 +2,16 @@ import type { SpaceMode } from "@/lib/types";
 
 /* =====================================================================================
  * CloudMask 3-layer psychoacoustic speech-privacy masker (ANSI S3.5 / STI oriented)
+ * "Silky intelligibility-only" calibration: just enough energy to blur speech intelligibility,
+ * with no 2–4kHz white-noise hiss and no overkill level.
  *
- *   Layer 1  Speech-shaped energetic bed   — decorrelated stereo pink noise, 120Hz HP,
- *            ANSI S3.5 long-term speech-spectrum EQ, 24dB/oct Butterworth ceiling ≤3.8kHz.
+ *   Layer 1  Speech-shaped energetic bed   — decorrelated stereo pink noise, 120–150Hz HP,
+ *            warm low-mid speech-spectrum EQ, 24dB/oct Butterworth ceiling 2.0–2.6kHz.
  *   Layer 2  Modulation-masking texture    — 4 uncorrelated formant-band noise streams
- *            (350/800/1500/2600Hz) with organic 3–8Hz syllable-rate envelopes, −3dB vs L1.
+ *            (320/650/1150/1650Hz) with organic 3–7.5Hz syllable-rate envelopes (m = 0.42)
+ *            under a 2.5kHz LP, −6dB vs L1 (−6.5dB for Blue Sky).
  *   Layer 3  Warm harmonic pad             — key-matched sine/triangle partials 130–950Hz
- *            under a 1.35kHz LP with 0.05–0.18Hz drift, −7dB vs L1.
+ *            under a 1.15kHz LP with 0.05–0.18Hz drift, −4.5dB vs L1 (−4dB for Blue Sky).
  *
  * Every layer is calibrated ANALYTICALLY (no guessing): the exact transfer function of the
  * pink-noise generator and of every biquad (WebAudio-spec RBJ formulas) are integrated over
@@ -16,8 +19,8 @@ import type { SpaceMode } from "@/lib/types";
  *
  *   in-band(level) = target_dB(mode) + 20·log10((level/100)^0.8)
  *
- * e.g. Cloud bed: −17.5 dBFS @100, −18.9 @82, −19.5 @75 → total masker (L1+L2+L3, +2.3dB)
- * ≈ −16.6 dBFS in-band @82.
+ * e.g. Cloud bed: −21.0 dBFS @100, −24.0 @65 → total masker (L1+L2+L3, +2.1dB)
+ * ≈ −21.9 dBFS in-band @65 (≈5.3dB quieter than −16.6 dBFS @82, with 2.5–4kHz hiss removed).
  * ===================================================================================== */
 
 type BiquadKind = "lowpass" | "highpass" | "bandpass" | "peaking" | "lowshelf" | "highshelf";
@@ -38,7 +41,7 @@ interface PadPartial {
 }
 
 interface SpaceDspProfile {
-  /** Layer 1: 2nd-order Butterworth highpass (≥120Hz). */
+  /** Layer 1: 2nd-order Butterworth highpass (100–140Hz). */
   floorHz: number;
   /** Layer 1: vowel/F1 body (low shelf + broad peak). */
   bodyShelfHz: number;
@@ -52,7 +55,7 @@ interface SpaceDspProfile {
   presenceHz: number;
   presenceQ: number;
   presenceDb: number;
-  /** Layer 1: 4th-order Butterworth band ceiling (≤3.8kHz → no hiss above 4kHz). */
+  /** Layer 1: 4th-order Butterworth band ceiling (≤2.4kHz → no 2–4kHz white-noise hiss). */
   ceilingHz: number;
   /** Slow ceiling sweep (underwater swell). */
   filterLfoFreq: number;
@@ -88,33 +91,33 @@ function partials(
 
 /**
  * Four-space DSP characteristics.
- * - deep_sea: densest low-mid masking (220Hz–2.8kHz focus), slow 0.05Hz underwater swell, loudest.
- * - canyon:   consultation-corridor masking (300Hz–3.6kHz), diffuse wind with ±0.35 stereo drift.
- * - cloud:    warm balanced waiting-room masking (240Hz–3.3kHz) with 0.06Hz gentle breathing.
- * - blue_sky: light airy welcome preset, 12dB softer than Cloud.
+ * - deep_sea: densest low-mid masking (100Hz–1.75kHz), slow 0.05Hz underwater swell, loudest.
+ * - canyon:   consultation-corridor masking (150Hz–2.55kHz), diffuse wind with ±0.35 stereo drift.
+ * - cloud:    warm balanced waiting-room masking (130Hz–2.35kHz) with 0.06Hz gentle breathing.
+ * - blue_sky: light airy welcome preset, 10dB softer than Cloud.
  */
 const SPACE_DSP: Record<SpaceMode, SpaceDspProfile> = {
   cloud: {
     floorHz: 130,
-    bodyShelfHz: 300,
-    bodyShelfDb: 1.5,
-    bodyPeakHz: 480,
-    bodyPeakQ: 0.8,
-    bodyPeakDb: 2.5,
-    tiltDb: -5,
-    presenceHz: 1500,
+    bodyShelfHz: 280,
+    bodyShelfDb: 2.0,
+    bodyPeakHz: 420,
+    bodyPeakQ: 0.75,
+    bodyPeakDb: 2.8,
+    tiltDb: -6.0,
+    presenceHz: 1100,
     presenceQ: 0.9,
-    presenceDb: 1,
-    ceilingHz: 3500,
+    presenceDb: 0.5,
+    ceilingHz: 2350,
     filterLfoFreq: 0.03,
     filterLfoDepthHz: 120,
     panLfoFreq: 0.035,
     panDepth: 0.12,
     breathLfoFreq: 0.06,
     breathDepth: 0.12,
-    bedDbAt100: -17.5,
-    textureRelDb: -3,
-    padRelDb: -7,
+    bedDbAt100: -21.0,
+    textureRelDb: -6.0,
+    padRelDb: -4.5,
     // Eb major add9 (Eb3 Bb3 Eb4 G4 Bb4 F5) — consonant with the Cloud piano harmony
     padPartials: partials([
       [155.56, "triangle", -4],
@@ -126,26 +129,26 @@ const SPACE_DSP: Record<SpaceMode, SpaceDspProfile> = {
     ]),
   },
   canyon: {
-    floorHz: 160,
-    bodyShelfHz: 320,
-    bodyShelfDb: 0.5,
-    bodyPeakHz: 620,
+    floorHz: 150,
+    bodyShelfHz: 300,
+    bodyShelfDb: 1.5,
+    bodyPeakHz: 520,
     bodyPeakQ: 0.8,
-    bodyPeakDb: 2,
-    tiltDb: -4.5,
-    presenceHz: 1800,
+    bodyPeakDb: 2.5,
+    tiltDb: -5.5,
+    presenceHz: 1300,
     presenceQ: 0.9,
-    presenceDb: 2.5,
-    ceilingHz: 3800,
+    presenceDb: 0.8,
+    ceilingHz: 2550,
     filterLfoFreq: 0.04,
     filterLfoDepthHz: 150,
     panLfoFreq: 0.08,
     panDepth: 0.35,
     breathLfoFreq: 0.07,
     breathDepth: 0.06,
-    bedDbAt100: -17,
-    textureRelDb: -3,
-    padRelDb: -7,
+    bedDbAt100: -20.5,
+    textureRelDb: -6.0,
+    padRelDb: -4.5,
     // A sus2 open fifths (E3 A3 B3 E4 A4 E5)
     padPartials: partials([
       [164.81, "triangle", -3],
@@ -158,25 +161,25 @@ const SPACE_DSP: Record<SpaceMode, SpaceDspProfile> = {
   },
   deep_sea: {
     floorHz: 120,
-    bodyShelfHz: 280,
-    bodyShelfDb: 3,
-    bodyPeakHz: 420,
+    bodyShelfHz: 260,
+    bodyShelfDb: 2.5,
+    bodyPeakHz: 380,
     bodyPeakQ: 0.75,
-    bodyPeakDb: 3.5,
-    tiltDb: -6,
-    presenceHz: 1100,
+    bodyPeakDb: 3.0,
+    tiltDb: -6.5,
+    presenceHz: 950,
     presenceQ: 1.0,
-    presenceDb: 1,
-    ceilingHz: 2900,
+    presenceDb: 0.5,
+    ceilingHz: 2000,
     filterLfoFreq: 0.05,
-    filterLfoDepthHz: 300,
+    filterLfoDepthHz: 250,
     panLfoFreq: 0.025,
     panDepth: 0.14,
     breathLfoFreq: 0.05,
     breathDepth: 0.12,
-    bedDbAt100: -16.5,
-    textureRelDb: -3,
-    padRelDb: -7,
+    bedDbAt100: -20.0,
+    textureRelDb: -6.0,
+    padRelDb: -4.5,
     // D minor 9 (D3 A3 C4 F4 A4 E5)
     padPartials: partials([
       [146.83, "triangle", -5],
@@ -190,25 +193,25 @@ const SPACE_DSP: Record<SpaceMode, SpaceDspProfile> = {
   blue_sky: {
     floorHz: 150,
     bodyShelfHz: 300,
-    bodyShelfDb: -2,
-    bodyPeakHz: 700,
+    bodyShelfDb: 0,
+    bodyPeakHz: 580,
     bodyPeakQ: 0.8,
-    bodyPeakDb: 1,
-    tiltDb: -3.5,
-    presenceHz: 2200,
+    bodyPeakDb: 1.0,
+    tiltDb: -5.0,
+    presenceHz: 1450,
     presenceQ: 0.9,
-    presenceDb: 2,
-    ceilingHz: 3800,
+    presenceDb: 0,
+    ceilingHz: 2600,
     filterLfoFreq: 0.03,
     filterLfoDepthHz: 150,
     panLfoFreq: 0.03,
     panDepth: 0.12,
     breathLfoFreq: 0.04,
     breathDepth: 0.08,
-    // Open welcome preset: 12dB below Cloud
-    bedDbAt100: -29.5,
-    textureRelDb: -3,
-    padRelDb: -7,
+    // Open welcome preset: 10dB below Cloud
+    bedDbAt100: -31.0,
+    textureRelDb: -6.5,
+    padRelDb: -4.0,
     // C major 9 (C3 G3 E4 B4 D5 G5)
     padPartials: partials([
       [130.81, "triangle", -4],
@@ -221,15 +224,18 @@ const SPACE_DSP: Record<SpaceMode, SpaceDspProfile> = {
   },
 };
 
-/** Layer 2 formant bands: centre, Q, pan, amplitude weight (gentle speech tilt), dual LFO rates. */
+/**
+ * Layer 2 formant bands: centre, Q, pan, amplitude weight (steep speech tilt), dual LFO rates.
+ * Focused softly on 320–1650Hz vowel/consonant transitions — no harsh 2.6kHz chatter band.
+ */
 const TEXTURE_BANDS: Array<{ freq: number; q: number; pan: number; weight: number; lfoHz: [number, number] }> = [
-  { freq: 350, q: 1.6, pan: -0.3, weight: 1.0, lfoHz: [3.1, 4.9] },
-  { freq: 800, q: 1.8, pan: 0.4, weight: 0.9, lfoHz: [3.8, 6.1] },
-  { freq: 1500, q: 2.0, pan: -0.4, weight: 0.75, lfoHz: [4.4, 7.3] },
-  { freq: 2600, q: 2.2, pan: 0.25, weight: 0.55, lfoHz: [5.2, 7.9] },
+  { freq: 320, q: 1.5, pan: -0.3, weight: 1.0, lfoHz: [3.1, 4.9] },
+  { freq: 650, q: 1.7, pan: 0.4, weight: 0.85, lfoHz: [3.8, 6.1] },
+  { freq: 1150, q: 1.9, pan: -0.4, weight: 0.6, lfoHz: [4.4, 7.1] },
+  { freq: 1650, q: 2.1, pan: 0.25, weight: 0.25, lfoHz: [5.0, 7.5] },
 ];
 /** Envelope g = 1 + (m/2)(sin a + sin b) ∈ [1−m, 1+m]; never silent, never phase-inverted. */
-const TEXTURE_MOD_DEPTH = 0.55;
+const TEXTURE_MOD_DEPTH = 0.42;
 /** E[g²] = 1 + m²/4 for two independent unit sines of amplitude m/2. */
 const TEXTURE_ENV_POWER = 1 + (TEXTURE_MOD_DEPTH * TEXTURE_MOD_DEPTH) / 4;
 /** E[(1 + d·sin)²] for the pad drift. */
@@ -241,10 +247,10 @@ const BUTTERWORTH4_Q_DB: [number, number] = [
   20 * Math.log10(0.5411961), // ≈ −5.33dB
   20 * Math.log10(1.3065630), // ≈ +2.32dB
 ];
-const TILT_SHELF_HZ = [800, 1600, 3150];
+const TILT_SHELF_HZ = [800, 1500, 2400];
 const TEXTURE_FLOOR_HZ = 180;
-const TEXTURE_CEILING_HZ = 3800;
-const PAD_LP_HZ = 1350;
+const TEXTURE_CEILING_HZ = 2500;
+const PAD_LP_HZ = 1150;
 
 /** Speech-privacy analysis band (ANSI S3.5 / STI dominant region). */
 const BAND_LO_HZ = 250;

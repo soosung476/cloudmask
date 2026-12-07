@@ -101,8 +101,11 @@ const PROGRAM_FADER_LEVEL = 0.9;
 /** Default crossfade between comparison modes. */
 const DEFAULT_CROSSFADE_SEC = 0.2;
 const SILENT = 0.0001;
-/** Default SpaceMasker slider in CloudMask mode (≈ −17dBFS total in-band masker, +6…+9dB over speech). */
-const DEFAULT_MASKING_LEVEL = 82;
+/**
+ * Default SpaceMasker slider in CloudMask mode: silky intelligibility-threshold calibration
+ * (Cloud ≈ −24dBFS total in-band masker @65, ~7dB quieter than the former 82 default).
+ */
+const DEFAULT_MASKING_LEVEL = 65;
 /** Level matcher integration time constant (s) and tick. */
 const LEVEL_MATCH_TC_SEC = 3.0;
 const LEVEL_MATCH_TICK_MS = 200;
@@ -235,8 +238,8 @@ function loadDemoSpeechBuffer(ctx: AudioContext): Promise<AudioBuffer | null> {
  * 2) Naive BGM: Real sampled Acoustic Grand Piano slow solo ballad — gorgeous music,
  *    yet natural 1.5–1.95s breathing rests between phrases clearly expose overheard speech.
  * 3) CloudMask: 3-layer psychoacoustic SpaceMasker (speech-shaped bed + formant modulation
- *    texture + warm pad, 250Hz–3.8kHz) + real sampled Grand Piano, calibrated to a +6…+9dB
- *    masker-to-speech ratio so the words dissolve into unintelligible calm.
+ *    texture + warm pad, silky ≤2.4kHz ceiling) + real sampled Grand Piano, calibrated at the
+ *    intelligibility threshold (default slider 65) so words lose clarity without audible hiss.
  *
  * Honesty guarantees: the speech bus is IDENTICAL in every mode (never attenuated, never ducked);
  * any loss of intelligibility comes purely from masking. The master limiter is unity-gain below
@@ -570,7 +573,7 @@ export class DemoSimulator {
     return { speechBandDb, maskerBandDb, privacyRatioDb };
   }
 
-  /** CloudMask masking intensity (SpaceMasker slider 0–100, default 82). Safe to call anytime. */
+  /** CloudMask masking intensity (SpaceMasker slider 0–100, default 65). Safe to call anytime. */
   setMaskingLevel(level: number): void {
     const clamped = Math.max(0, Math.min(100, Number.isFinite(level) ? level : DEFAULT_MASKING_LEVEL));
     this.maskingLevel = clamped;

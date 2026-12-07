@@ -265,7 +265,7 @@ const IDLE_BARS: number[] = Array(BAR_COUNT).fill(IDLE_BAR_HEIGHT);
 const SPECTRUM_FRAME_MS = 50; // ~20fps React updates
 const SPECTRUM_FRAME_MS_REDUCED = 250;
 
-const DEFAULT_MASKING_LEVEL = 82;
+const DEFAULT_MASKING_LEVEL = 65;
 const METRICS_POLL_MS = 400;
 const METRICS_POLL_MS_REDUCED = 1000;
 /** Below this the meters have no valid speech reading yet. */
@@ -1063,7 +1063,7 @@ export function ComparisonSimulator({ locale = "ko" }: ComparisonSimulatorProps 
               </div>
               <div>
                 <div className="opacity-70">{t.metricMargin}</div>
-                <div className={metrics.privacyRatioDb >= 6 ? "text-[#8AB4C2]" : "text-[#C99B6B]"}>
+                <div className={metrics.privacyRatioDb >= 3 ? "text-[#8AB4C2]" : "text-[#C99B6B]"}>
                   {formatDb(metrics.privacyRatioDb, true)}
                 </div>
               </div>

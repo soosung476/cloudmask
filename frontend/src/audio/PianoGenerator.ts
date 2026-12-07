@@ -534,12 +534,13 @@ const LOOKAHEAD_VISIBLE_SEC = 0.6;
 const LOOKAHEAD_HIDDEN_SEC = 1.8;
 
 /*
- * Acoustic mix calibration: keeps the sampled Grand Piano floating clearly (+3.5…+6dB peak) above
- * the 3-layer SpaceMasker bed without touching the 250Hz–3.8kHz privacy masker or the speech bus.
+ * Acoustic mix calibration: keeps the sampled Grand Piano warmly foregrounded (+4…+6dB peak) above
+ * the quieter silky 3-layer SpaceMasker bed (≤2.4kHz ceiling) without touching the privacy masker
+ * or the speech bus, and without becoming jarring versus BGM.
  */
 
 /** Generative note gain scale (per-voice peak multiplier). */
-const GEN_NOTE_GAIN_SCALE = 1.0;
+const GEN_NOTE_GAIN_SCALE = 0.82;
 /** Generative chord-voice velocity window: no ghost notes vanishing under the masker. */
 const GEN_VELOCITY_MIN = 0.38;
 const GEN_VELOCITY_MAX = 0.55;
@@ -560,7 +561,7 @@ const MASKER_FOLLOW_MAX_DB = 2;
 /** Default masker-follow ramp (s); time constant = ramp / 3, mirroring SpaceMasker.setLevel(). */
 const MASKER_FOLLOW_DEFAULT_RAMP_SEC = 0.4;
 /** Masking slider position at which the piano sits at its nominal (0dB follow) level. */
-const MASKER_FOLLOW_REFERENCE_LEVEL = 82;
+const MASKER_FOLLOW_REFERENCE_LEVEL = 65;
 
 /** Piano voicing EQ on the output bus (post dry/wet mix). */
 interface VoicingBand {
@@ -579,8 +580,8 @@ const VOICING_EQ: readonly VoicingBand[] = [
   { type: "peaking", frequency: 420, gainDb: -1.0, q: 0.9 },
   // Felt hammer attack clarity
   { type: "peaking", frequency: 2800, gainDb: 1.5, q: 1.0 },
-  // Silky acoustic air above the 3.8kHz masker ceiling
-  { type: "highshelf", frequency: 4500, gainDb: 2.5 },
+  // Silky acoustic air well above the ≤2.4kHz masker ceiling
+  { type: "highshelf", frequency: 4500, gainDb: 2.0 },
 ];
 
 function dbToGain(db: number): number {
@@ -606,13 +607,13 @@ function mapGenerativeVelocity(raw: number): number {
 
 /**
  * Piano follow level (dB) for a SpaceMasker slider position (0–100) so the piano stays balanced
- * above the masker: monotonic 16·log10(max(10, level) / 82) clamped to [−5, +2]dB (0dB at 82).
+ * above the masker: monotonic 16·log10(max(10, level) / 65) clamped to [−4.5, +2]dB (0dB at 65).
  */
 export function computeSliderFollowDb(maskingLevel: number): number {
   if (!Number.isFinite(maskingLevel)) return 0;
   const clamped = Math.max(0, Math.min(100, maskingLevel));
   const db = 16 * Math.log10(Math.max(10, clamped) / MASKER_FOLLOW_REFERENCE_LEVEL);
-  return Math.max(-5, Math.min(2, db));
+  return Math.max(-4.5, Math.min(MASKER_FOLLOW_MAX_DB, db));
 }
 
 export class PianoGenerator {
