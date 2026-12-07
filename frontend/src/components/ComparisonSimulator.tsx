@@ -1,11 +1,31 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { Play, Square, Volume2, ShieldCheck, Music2, Timer } from "lucide-react";
-import { DemoSimulator, type CompareMode, type MaskingMetrics } from "@/audio/DemoSimulator";
+import {
+  CircleAlert,
+  Info,
+  LoaderCircle,
+  Music2,
+  Play,
+  ShieldCheck,
+  Square,
+  Timer,
+  Volume2,
+  X,
+} from "lucide-react";
+import {
+  DemoSimulator,
+  type CompareMode,
+  type MaskingMetrics,
+  type StartResult,
+} from "@/audio/DemoSimulator";
 import { SPACE_ORDER, SPACE_SPECS, type SpaceMode } from "@/lib/types";
 
 type Locale = "ko" | "en";
+
+function getNowMs(): number {
+  return performance.now();
+}
 
 interface CompareOption {
   id: CompareMode;
@@ -76,8 +96,14 @@ const TEXT = {
     stop: "체험 정지",
     tour: "10초 자동 비교 체험",
     tourRestart: "자동 비교 다시 듣기",
+    tourStarting: "오디오 준비 중…",
     tourStep: (n: number) => `STEP ${n}/3`,
     tourDone: "비교 완료 · CloudMask 엔진 유지 중",
+    audioPending: "브라우저 오디오 권한 대기 중 — 한 번 더 클릭해 주세요",
+    audioError: "오디오를 시작하지 못했습니다",
+    audioUnavailable: "이 브라우저에서는 오디오 엔진을 준비할 수 없습니다. 페이지를 새로고침해 주세요.",
+    tourScheduleError: "자동 비교를 예약하지 못했습니다. 다시 시도해 주세요.",
+    dismissNotice: "알림 닫기",
     fairness: "세 단계 모두 대화 음량 100% 동일 · 말소리는 절대 줄이지 않음 — 차이는 오직 마스킹 효과",
     maskingLevel: "마스킹 강도",
     maskingLevelHint: "슬라이더를 올리며 대화가 공간 속으로 사라지는 순간을 들어보세요.",
@@ -106,8 +132,14 @@ const TEXT = {
     stop: "Stop demo",
     tour: "10-second auto comparison",
     tourRestart: "Replay auto comparison",
+    tourStarting: "Preparing audio…",
     tourStep: (n: number) => `STEP ${n}/3`,
     tourDone: "Comparison done · CloudMask engine stays on",
+    audioPending: "Waiting for browser audio permission — please click once more",
+    audioError: "Audio could not be started",
+    audioUnavailable: "The audio engine isn't available in this browser. Please reload the page.",
+    tourScheduleError: "The auto comparison could not be scheduled. Please try again.",
+    dismissNotice: "Dismiss notice",
     fairness: "Speech level 100% identical in all 3 steps · speech is never turned down — the difference is pure masking",
     maskingLevel: "Masking intensity",
     maskingLevelHint: "Raise the slider and hear the conversation dissolve into the space.",
@@ -138,6 +170,25 @@ const TOUR_STEPS: Array<{ mode: CompareMode; atSec: number; durSec: number }> = 
 ];
 const TOUR_TOTAL_SEC = 10;
 const TOUR_CROSSFADE_SEC = 0.2;
+/** Progress tick: a plain interval keeps advancing in throttled/hidden tabs & iframes where RAF stalls. */
+const TOUR_TICK_MS = 80;
+/** A second click this soon after a tour (re)start is treated as an accidental double-click. */
+const TOUR_RESTART_GUARD_MS = 700;
+/** While audio is gesture-gated, poll the context so the notice clears as soon as sound is allowed. */
+const AUDIO_STATE_POLL_MS = 400;
+
+type NoticeKind = "audio-pending" | "error";
+
+interface SimNotice {
+  kind: NoticeKind;
+  message: string;
+}
+
+function errorDetail(err: unknown): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === "string") return err;
+  return "";
+}
 
 interface PianoKeySpec {
   midi: number;
@@ -269,6 +320,12 @@ export function ComparisonSimulator({ locale = "ko" }: ComparisonSimulatorProps 
   const manualRingTimerRef = useRef<number | null>(null);
   const tourStartRef = useRef(0);
   const tourStepRef = useRef(0);
+  /** Bumped by every playback action; an awaited start() whose seq is stale is ignored. */
+  const opSeqRef = useRef(0);
+  /** Synchronous re-entrancy guard for the tour button (set before React re-renders). */
+  const tourBusyRef = useRef(false);
+  /** Latest slider value, re-applied whenever the simulator is (re)created or started. */
+  const maskingLevelRef = useRef(DEFAULT_MASKING_LEVEL);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [isManualRinging, setIsManualRinging] = useState(false);
@@ -279,11 +336,14 @@ export function ComparisonSimulator({ locale = "ko" }: ComparisonSimulatorProps 
   const [lastNote, setLastNote] = useState<number | null>(null);
   const [samplesReady, setSamplesReady] = useState<boolean>(false);
   const [tourActive, setTourActive] = useState(false);
+  const [tourRunId, setTourRunId] = useState(0);
   const [tourDone, setTourDone] = useState(false);
   const [tourStep, setTourStep] = useState(0);
   const [tourProgress, setTourProgress] = useState(0);
   const [maskingLevel, setMaskingLevel] = useState(DEFAULT_MASKING_LEVEL);
   const [metrics, setMetrics] = useState<MaskingMetrics | null>(null);
+  const [tourStarting, setTourStarting] = useState(false);
+  const [notice, setNotice] = useState<SimNotice | null>(null);
 
   const reducedMotion = useSyncExternalStore(
     subscribeReducedMotion,
@@ -293,10 +353,17 @@ export function ComparisonSimulator({ locale = "ko" }: ComparisonSimulatorProps 
 
   useEffect(() => {
     const sim = new DemoSimulator();
+    // Keep a re-created simulator (StrictMode remount / HMR) in sync with the visible slider.
+    sim.setMaskingLevel(maskingLevelRef.current);
     simRef.current = sim;
     const timers = timersRef;
     const ringTimer = manualRingTimerRef;
+    const opSeq = opSeqRef;
+    const tourBusy = tourBusyRef;
     return () => {
+      // Invalidate any awaited start() of this simulator instance.
+      opSeq.current += 1;
+      tourBusy.current = false;
       timers.current.forEach((id) => window.clearTimeout(id));
       timers.current = [];
       if (ringTimer.current !== null) {
@@ -360,20 +427,34 @@ export function ComparisonSimulator({ locale = "ko" }: ComparisonSimulatorProps 
     if (!isPlaying) return;
     const id = window.setInterval(
       () => {
-        const m = simRef.current?.getMaskingMetrics();
-        if (m) setMetrics(m);
+        const sim = simRef.current;
+        // Self-heal: the UI must never claim to be playing while the engine is stopped
+        // (e.g. simulator re-created by Fast Refresh) — unless a start is still in flight.
+        if (!sim || (!sim.isRunning() && !tourBusyRef.current)) {
+          setIsPlaying(false);
+          setTourActive(false);
+          return;
+        }
+        setMetrics(sim.getMaskingMetrics());
       },
       reducedMotion ? METRICS_POLL_MS_REDUCED : METRICS_POLL_MS
     );
     return () => window.clearInterval(id);
   }, [isPlaying, reducedMotion]);
 
-  // Guided tour progress (audio switching itself is scheduled sample-accurately in DemoSimulator)
+  // Guided tour progress (audio switching itself is scheduled sample-accurately in DemoSimulator).
+  // Driven by BOTH a plain 80ms interval (keeps advancing in hidden/throttled tabs and iframes where
+  // RAF is paused) and RAF (smooth when visible). Elapsed time is always derived from
+  // performance.now(), so whichever driver fires late simply catches up.
   useEffect(() => {
     if (!tourActive) return;
     let rafId = 0;
-    let lastPaint = 0;
-    const loop = (now: number) => {
+    let finished = false;
+    let lastPaint = -Infinity;
+
+    const tick = () => {
+      if (finished) return;
+      const now = performance.now();
       const elapsed = Math.max(0, (now - tourStartRef.current) / 1000);
       let stepIdx = 0;
       for (let i = 0; i < TOUR_STEPS.length; i++) {
@@ -385,6 +466,7 @@ export function ComparisonSimulator({ locale = "ko" }: ComparisonSimulatorProps 
         setCompareMode(TOUR_STEPS[stepIdx].mode);
       }
       if (elapsed >= TOUR_TOTAL_SEC) {
+        finished = true;
         setTourProgress(1);
         setTourActive(false);
         setTourDone(true);
@@ -394,11 +476,62 @@ export function ComparisonSimulator({ locale = "ko" }: ComparisonSimulatorProps 
         lastPaint = now;
         setTourProgress(elapsed / TOUR_TOTAL_SEC);
       }
-      rafId = requestAnimationFrame(loop);
     };
-    rafId = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(rafId);
-  }, [tourActive]);
+
+    const rafLoop = () => {
+      tick();
+      if (!finished) rafId = requestAnimationFrame(rafLoop);
+    };
+    const intervalId = window.setInterval(tick, TOUR_TICK_MS);
+    rafId = requestAnimationFrame(rafLoop);
+    const onVisibility = () => tick();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      finished = true;
+      window.clearInterval(intervalId);
+      cancelAnimationFrame(rafId);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [tourActive, tourRunId]);
+
+  // While the browser still gates audio, retry resume on the next gesture anywhere on the page
+  // and clear the notice as soon as the context is actually running. If a tour was active while
+  // the audio clock was frozen, restart the sequence cleanly so audio and UI stay aligned.
+  const audioPending = notice?.kind === "audio-pending";
+  useEffect(() => {
+    if (!audioPending) return;
+    const check = () => {
+      const sim = simRef.current;
+      if (sim?.getAudioState() === "running") {
+        setNotice((prev) => (prev?.kind === "audio-pending" ? null : prev));
+        if (tourActive && sim.isRunning()) {
+          sim.scheduleCompareSequence(
+            TOUR_STEPS.map((s) => ({ mode: s.mode, atSec: s.atSec })),
+            TOUR_CROSSFADE_SEC
+          );
+          tourStartRef.current = getNowMs() + 30;
+          tourStepRef.current = 0;
+          setCompareMode(TOUR_STEPS[0].mode);
+          setTourStep(0);
+          setTourProgress(0);
+          setTourRunId((n) => n + 1);
+        }
+      }
+    };
+    const onGesture = () => {
+      const sim = simRef.current;
+      if (!sim) return;
+      void sim.resumeIfSuspended().then(check);
+    };
+    const id = window.setInterval(check, AUDIO_STATE_POLL_MS);
+    window.addEventListener("pointerdown", onGesture, true);
+    window.addEventListener("keydown", onGesture, true);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener("pointerdown", onGesture, true);
+      window.removeEventListener("keydown", onGesture, true);
+    };
+  }, [audioPending, tourActive]);
 
   const triggerManualKey = useCallback(async (midi: number) => {
     setLastNote(midi);
@@ -465,17 +598,65 @@ export function ComparisonSimulator({ locale = "ko" }: ComparisonSimulatorProps 
     if (sim.isUsingRealPianoSamples()) setSamplesReady(true);
   };
 
+  const showError = (detail?: string) => {
+    setNotice({
+      kind: "error",
+      message: detail ? `${t.audioError}: ${detail}` : t.audioError,
+    });
+  };
+
+  /** Notice for a successful start: ask for one more click while the context is gesture-gated. */
+  const reportAudioState = (state: string) => {
+    if (state === "running") {
+      setNotice(null);
+    } else {
+      setNotice({ kind: "audio-pending", message: t.audioPending });
+    }
+  };
+
+  /**
+   * Applies a start() outcome to the UI. Returns true only if THIS start really armed playback.
+   * Superseded starts (another click / stop won the race) are ignored silently by design.
+   */
+  const applyStartResult = (sim: DemoSimulator, result: StartResult): boolean => {
+    if (!result.started) {
+      setIsPlaying(sim.isRunning());
+      if (!result.superseded) showError(result.error);
+      return false;
+    }
+    setIsPlaying(true);
+    markSamples(sim);
+    reportAudioState(result.audioState);
+    return true;
+  };
+
+  /** True if the awaited operation is still the latest one for the same simulator instance. */
+  const isCurrentOp = (seq: number, sim: DemoSimulator) =>
+    seq === opSeqRef.current && simRef.current === sim;
+
   const handleTogglePlay = async () => {
     const sim = simRef.current;
-    if (!sim) return;
-    if (isPlaying) {
-      cancelTour();
-      sim.stop();
-      setIsPlaying(false);
-    } else {
-      await sim.start(compareMode, spaceMode);
-      setIsPlaying(true);
-      markSamples(sim);
+    if (!sim) {
+      setNotice({ kind: "error", message: t.audioUnavailable });
+      return;
+    }
+    const seq = ++opSeqRef.current;
+    try {
+      if (isPlaying) {
+        cancelTour();
+        sim.stop();
+        setIsPlaying(false);
+        setNotice(null);
+        return;
+      }
+      sim.setMaskingLevel(maskingLevelRef.current);
+      const result = await sim.start(compareMode, spaceMode);
+      if (!isCurrentOp(seq, sim)) return;
+      applyStartResult(sim, result);
+    } catch (err) {
+      if (!isCurrentOp(seq, sim)) return;
+      setIsPlaying(sim.isRunning());
+      showError(errorDetail(err));
     }
   };
 
@@ -483,36 +664,84 @@ export function ComparisonSimulator({ locale = "ko" }: ComparisonSimulatorProps 
     const sim = simRef.current;
     if (tourActive) cancelTour();
     setCompareMode(next);
-    if (!sim) return;
-    if (!isPlaying) {
-      await sim.start(next, spaceMode);
-      setIsPlaying(true);
-      markSamples(sim);
-    } else {
-      sim.setCompareMode(next);
+    if (!sim) {
+      setNotice({ kind: "error", message: t.audioUnavailable });
+      return;
+    }
+    const seq = ++opSeqRef.current;
+    try {
+      if (isPlaying && sim.isRunning()) {
+        sim.setCompareMode(next);
+        const state = await sim.resumeIfSuspended();
+        if (!isCurrentOp(seq, sim)) return;
+        if (state === "running") setNotice((prev) => (prev?.kind === "audio-pending" ? null : prev));
+        return;
+      }
+      sim.setMaskingLevel(maskingLevelRef.current);
+      const result = await sim.start(next, spaceMode);
+      if (!isCurrentOp(seq, sim)) return;
+      applyStartResult(sim, result);
+    } catch (err) {
+      if (!isCurrentOp(seq, sim)) return;
+      setIsPlaying(sim.isRunning());
+      showError(errorDetail(err));
     }
   };
 
   const handleStartTour = async () => {
     const sim = simRef.current;
-    if (!sim) return;
-    setTourDone(false);
-    if (!sim.isRunning()) {
-      await sim.start("off", spaceMode);
-      setIsPlaying(true);
-      markSamples(sim);
+    if (!sim) {
+      setNotice({ kind: "error", message: t.audioUnavailable });
+      return;
     }
-    const base = sim.scheduleCompareSequence(
-      TOUR_STEPS.map((s) => ({ mode: s.mode, atSec: s.atSec })),
-      TOUR_CROSSFADE_SEC
-    );
-    if (base === null) return;
-    tourStartRef.current = performance.now() + 30;
-    tourStepRef.current = 0;
-    setCompareMode(TOUR_STEPS[0].mode);
-    setTourStep(0);
-    setTourProgress(0);
-    setTourActive(true);
+    // Re-entrancy: ignore clicks while a start is in flight, and an accidental double-click right
+    // after a tour (re)started (the guard ref is set synchronously, before React re-renders).
+    if (tourBusyRef.current) return;
+    if (tourActive && getNowMs() - tourStartRef.current < TOUR_RESTART_GUARD_MS) return;
+
+    tourBusyRef.current = true;
+    setTourStarting(true);
+    const seq = ++opSeqRef.current;
+    try {
+      sim.setMaskingLevel(maskingLevelRef.current);
+      let audioState: string;
+      if (!sim.isRunning()) {
+        const result = await sim.start("off", spaceMode);
+        if (!isCurrentOp(seq, sim)) return;
+        if (!applyStartResult(sim, result)) return;
+        audioState = result.audioState;
+      } else {
+        audioState = await sim.resumeIfSuspended();
+        if (!isCurrentOp(seq, sim)) return;
+        setIsPlaying(true);
+      }
+
+      const base = sim.scheduleCompareSequence(
+        TOUR_STEPS.map((s) => ({ mode: s.mode, atSec: s.atSec })),
+        TOUR_CROSSFADE_SEC
+      );
+      if (base === null) {
+        setIsPlaying(sim.isRunning());
+        setNotice({ kind: "error", message: t.tourScheduleError });
+        return;
+      }
+      tourStartRef.current = getNowMs() + 30;
+      tourStepRef.current = 0;
+      setCompareMode(TOUR_STEPS[0].mode);
+      setTourStep(0);
+      setTourProgress(0);
+      setTourDone(false);
+      setTourActive(true);
+      setTourRunId((n) => n + 1);
+      reportAudioState(audioState);
+    } catch (err) {
+      if (!isCurrentOp(seq, sim)) return;
+      setIsPlaying(sim.isRunning());
+      showError(errorDetail(err));
+    } finally {
+      tourBusyRef.current = false;
+      setTourStarting(false);
+    }
   };
 
   const handleSelectSpace = (next: SpaceMode) => {
@@ -521,6 +750,7 @@ export function ComparisonSimulator({ locale = "ko" }: ComparisonSimulatorProps 
   };
 
   const handleMaskingLevel = (next: number) => {
+    maskingLevelRef.current = next;
     setMaskingLevel(next);
     simRef.current?.setMaskingLevel(next);
   };
@@ -551,16 +781,32 @@ export function ComparisonSimulator({ locale = "ko" }: ComparisonSimulatorProps 
             <button
               id="sim-auto-tour"
               type="button"
-              onClick={() => void handleStartTour()}
-              className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-[#1A1E21]/20 bg-white px-4 py-2.5 text-sm font-medium text-[var(--ink-primary)] transition hover:bg-[#ECE8DF]"
+              onClick={() => {
+                handleStartTour().catch((err: unknown) => showError(errorDetail(err)));
+              }}
+              aria-busy={tourStarting}
+              aria-disabled={tourStarting}
+              data-state={tourStarting ? "starting" : tourActive ? "active" : tourDone ? "done" : "idle"}
+              className={`inline-flex cursor-pointer items-center gap-2 rounded-full border border-[#1A1E21]/20 bg-white px-4 py-2.5 text-sm font-medium text-[var(--ink-primary)] transition hover:bg-[#ECE8DF] ${
+                tourStarting ? "cursor-wait opacity-80" : ""
+              }`}
             >
-              <Timer className="h-3.5 w-3.5" />
-              {tourDone ? t.tourRestart : t.tour}
+              {tourStarting ? (
+                <LoaderCircle
+                  className={`h-3.5 w-3.5 ${reducedMotion ? "" : "animate-spin"}`}
+                  aria-hidden="true"
+                />
+              ) : (
+                <Timer className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              {tourStarting ? t.tourStarting : tourDone ? t.tourRestart : t.tour}
             </button>
             <button
               id="sim-play-toggle"
               type="button"
-              onClick={() => void handleTogglePlay()}
+              onClick={() => {
+                handleTogglePlay().catch((err: unknown) => showError(errorDetail(err)));
+              }}
               className="inline-flex cursor-pointer items-center gap-2.5 rounded-full bg-[#1A1E21] px-5 py-2.5 text-sm font-medium text-[#F6F4EF] transition hover:bg-[#2F363B]"
             >
               {isPlaying ? (
@@ -577,6 +823,38 @@ export function ComparisonSimulator({ locale = "ko" }: ComparisonSimulatorProps 
             </button>
           </div>
         </div>
+
+        {notice && (
+          <div
+            id="sim-audio-notice"
+            role={notice.kind === "error" ? "alert" : "status"}
+            aria-live={notice.kind === "error" ? "assertive" : "polite"}
+            data-kind={notice.kind}
+            className={`mt-4 flex items-start justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs ${
+              notice.kind === "error"
+                ? "border-[#C76F5B]/35 bg-[#C76F5B]/10 text-[#8A3A28]"
+                : "border-[#264653]/20 bg-[#EBF1F3] text-[#1E3944]"
+            }`}
+          >
+            <span className="inline-flex items-start gap-2">
+              {notice.kind === "error" ? (
+                <CircleAlert className="mt-px h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              ) : (
+                <Info className="mt-px h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span>{notice.message}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              aria-label={t.dismissNotice}
+              title={t.dismissNotice}
+              className="-m-1 inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-full hover:bg-black/5"
+            >
+              <X className="h-3 w-3" aria-hidden="true" />
+            </button>
+          </div>
+        )}
 
         {showTour && (
           <div id="sim-tour-progress" className="mt-4" aria-live="polite">
@@ -638,7 +916,9 @@ export function ComparisonSimulator({ locale = "ko" }: ComparisonSimulatorProps 
                   id={`sim-mode-${opt.id}`}
                   type="button"
                   aria-pressed={selected}
-                  onClick={() => void handleSelectCompare(opt.id)}
+                  onClick={() => {
+                    handleSelectCompare(opt.id).catch((err: unknown) => showError(errorDetail(err)));
+                  }}
                   className={`cursor-pointer rounded-xl border px-4 py-4 text-left transition ${
                     selected
                       ? "border-[#1A1E21] bg-[#1A1E21] text-[#F6F4EF]"

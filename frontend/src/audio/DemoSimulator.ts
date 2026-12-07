@@ -180,6 +180,33 @@ export interface MaskingMetrics {
   readonly privacyRatioDb: number;
 }
 
+/** Result of start(): whether this call actually (re)started playback, and the live context state. */
+export interface StartResult {
+  /** true only if THIS call ran to completion (not superseded by stop()/a newer start()). */
+  readonly started: boolean;
+  /** AudioContext state after the (time-boxed) resume attempt. "suspended" ⇒ audio still gesture-gated. */
+  readonly audioState: AudioContextState;
+  /** true when a later stop()/start() call made this one obsolete (callers should ignore it). */
+  readonly superseded?: boolean;
+  /** Human-readable reason when start() could not run (Web Audio missing, graph build failure…). */
+  readonly error?: string;
+}
+
+/** ctx.resume() can stay pending forever without a user gesture (autoplay policy): never wait longer. */
+const RESUME_TIMEOUT_MS = 1200;
+/** Head start given to real samples before playback begins (runs in parallel with resume). */
+const SAMPLE_HEAD_START_MS = 1200;
+
+function describeError(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === "string" && err) return err;
+  return fallback;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
 const SPEECH_SAMPLE_URL = "/audio/demo/counseling_speech.mp3";
 const speechBufferCache = new WeakMap<AudioContext, Promise<AudioBuffer | null>>();
 
@@ -252,16 +279,36 @@ export class DemoSimulator {
   private manualActiveUntil = 0;
 
   private running = false;
+  private disposed = false;
   private compareMode: CompareMode = "off";
   private spaceMode: SpaceMode = "cloud";
 
   private ensureContext(): AudioContext {
+    if (this.disposed) throw new Error("DemoSimulator has been disposed");
     if (!this.ctx) {
       const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.ctx = new AudioCtx();
-      const ctx = this.ctx;
+        typeof window !== "undefined"
+          ? window.AudioContext ||
+            (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+          : undefined;
+      if (!AudioCtx) throw new Error("Web Audio API is not supported in this browser");
+      const ctx = new AudioCtx();
+      this.ctx = ctx;
+      try {
+        this.buildGraph(ctx);
+      } catch (err) {
+        // Never leave a half-built graph behind: the next start() rebuilds from scratch.
+        this.ctx = null;
+        void ctx.close().catch(() => undefined);
+        throw err;
+      }
+      void this.ensureSamplesLoaded();
+    }
+    return this.ctx;
+  }
+
+  private buildGraph(ctx: AudioContext): void {
+    try {
       this.sampleBuffers = getLoadedPianoSampleBank(ctx);
 
       this.analyser = ctx.createAnalyser();
@@ -383,11 +430,14 @@ export class DemoSimulator {
       manualWet.connect(this.manualPianoBus);
 
       this.masker = new SpaceMasker(ctx, this.cloudmaskContent);
+      this.masker.setLevel(this.maskingLevel, 0);
       this.piano = new PianoGenerator(ctx, this.cloudmaskContent);
-
-      void this.ensureSamplesLoaded();
+    } catch (err) {
+      this.masker?.dispose();
+      this.masker = null;
+      this.piano = null;
+      throw err;
     }
-    return this.ctx;
   }
 
   /** Perceptual-ish weighting (≈ K-weighting: 150Hz HP + presence shelf) feeding an RMS meter. */
@@ -521,7 +571,11 @@ export class DemoSimulator {
   setMaskingLevel(level: number): void {
     const clamped = Math.max(0, Math.min(100, Number.isFinite(level) ? level : DEFAULT_MASKING_LEVEL));
     this.maskingLevel = clamped;
-    this.masker?.setLevel(clamped, 0.3);
+    try {
+      this.masker?.setLevel(clamped, 0.3);
+    } catch {
+      // Context closed: the stored level is applied on the next start()
+    }
   }
 
   getMaskingLevel(): number {
@@ -532,15 +586,71 @@ export class DemoSimulator {
    * Preloads all 13 real Acoustic Grand Piano anchor MP3s and the real Korean counseling speech clip.
    */
   async ensureSamplesLoaded(): Promise<boolean> {
-    const ctx = this.ensureContext();
-    const [bank, speech] = await Promise.all([
-      loadPianoSampleBank(ctx),
-      this.speechBuffer ? Promise.resolve(this.speechBuffer) : loadDemoSpeechBuffer(ctx),
-    ]);
-    this.sampleBuffers = bank;
-    if (speech) this.speechBuffer = speech;
-    await this.piano?.ensureSamplesLoaded();
-    return bank.size > 0;
+    // Never rejects: network / decode / context errors simply leave the synth fallbacks in place.
+    try {
+      const ctx = this.ensureContext();
+      const [bank, speech] = await Promise.all([
+        loadPianoSampleBank(ctx).catch(() => getLoadedPianoSampleBank(ctx)),
+        this.speechBuffer ? Promise.resolve(this.speechBuffer) : loadDemoSpeechBuffer(ctx),
+      ]);
+      if (this.ctx !== ctx) return false; // disposed while loading
+      this.sampleBuffers = bank;
+      if (speech) this.speechBuffer = speech;
+      try {
+        await this.piano?.ensureSamplesLoaded();
+      } catch {
+        // Generative piano falls back to its warm synth voice
+      }
+      return bank.size > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /** AudioContext state, or "uninitialized" before the first start()/playManualNote(). */
+  getAudioState(): AudioContextState | "uninitialized" {
+    return this.ctx ? this.ctx.state : "uninitialized";
+  }
+
+  /**
+   * Resumes a suspended/interrupted context (call from a user gesture). Never hangs (time-boxed to
+   * RESUME_TIMEOUT_MS) and never rejects. Before the context exists it reports "suspended".
+   */
+  resumeIfSuspended(): Promise<AudioContextState> {
+    if (!this.ctx) return Promise.resolve("suspended");
+    return this.resumeWithTimeout(this.ctx, RESUME_TIMEOUT_MS);
+  }
+
+  /** ctx.resume() raced against a timeout; resolves with the resulting state, never rejects. */
+  private resumeWithTimeout(ctx: AudioContext, timeoutMs: number): Promise<AudioContextState> {
+    if (ctx.state === "running" || ctx.state === "closed") return Promise.resolve(ctx.state);
+    let pending: Promise<void>;
+    try {
+      pending = ctx.resume();
+    } catch {
+      return Promise.resolve(ctx.state);
+    }
+    return new Promise<AudioContextState>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        resolve(ctx.state);
+      };
+      const timer = window.setTimeout(finish, timeoutMs);
+      pending.then(finish, finish);
+    });
+  }
+
+  /** Once the real recording arrives, swap the synthetic speech fallback for it (same run only). */
+  private upgradeToRealSpeech(myRunId: number): void {
+    if (!this.running || this.runId !== myRunId || !this.speechBuffer || this.speechSource) return;
+    if (this.speechTimer !== null) {
+      window.clearTimeout(this.speechTimer);
+      this.speechTimer = null;
+    }
+    this.startSpeechTrack(myRunId);
   }
 
   private startSpeechTrack(myRunId: number): void {
@@ -582,13 +692,15 @@ export class DemoSimulator {
    * instantly while samples continue warming in the background.
    */
   async playManualNote(midi: number, velocity = 0.76): Promise<void> {
-    const ctx = this.ensureContext();
+    let ctx: AudioContext;
+    try {
+      ctx = this.ensureContext();
+    } catch {
+      return; // Web Audio unavailable or simulator disposed
+    }
     if (ctx.state !== "running") {
-      try {
-        await ctx.resume();
-      } catch {
-        // Gesture-gated resume failure; nothing else to do
-      }
+      await this.resumeWithTimeout(ctx, RESUME_TIMEOUT_MS);
+      if (this.ctx !== ctx) return;
     }
     if (this.sampleBuffers.size < 13) {
       void this.ensureSamplesLoaded();
@@ -621,49 +733,89 @@ export class DemoSimulator {
     }
   }
 
-  async start(compareMode: CompareMode, spaceMode: SpaceMode): Promise<void> {
+  /**
+   * Starts (or re-targets) the comparison playback. Never rejects and never hangs:
+   * - ctx.resume() is kicked off synchronously (inside the caller's user gesture) and time-boxed;
+   * - sample loading is time-boxed in parallel and its failures fall back to synth voices;
+   * - a stop()/newer start() during the awaits makes this call return { started: false, superseded: true }.
+   * Playback is armed even if the context is still "suspended" (it becomes audible on resume);
+   * callers should check audioState and ask for another click when it isn't "running".
+   */
+  async start(compareMode: CompareMode, spaceMode: SpaceMode): Promise<StartResult> {
+    const token = ++this.startToken;
     this.compareMode = compareMode;
     this.spaceMode = spaceMode;
-    const token = ++this.startToken;
-    const ctx = this.ensureContext();
-    if (ctx.state !== "running") {
-      try {
-        await ctx.resume();
-      } catch {
-        // Gesture-gated
+
+    let ctx: AudioContext;
+    try {
+      ctx = this.ensureContext();
+    } catch (err) {
+      return {
+        started: false,
+        audioState: this.ctx?.state ?? "closed",
+        error: describeError(err, "Web Audio could not be initialised"),
+      };
+    }
+
+    // Resume FIRST, synchronously within the user-gesture call stack (before any await).
+    const resumed = this.resumeWithTimeout(ctx, RESUME_TIMEOUT_MS);
+    // Real Grand Piano samples + recorded speech get a short head start, in parallel with resume.
+    const needSamples = this.sampleBuffers.size === 0 || !this.speechBuffer;
+    const samplesLoaded = needSamples ? this.ensureSamplesLoaded() : null;
+    await Promise.all([
+      resumed,
+      samplesLoaded ? Promise.race([samplesLoaded, delay(SAMPLE_HEAD_START_MS)]) : null,
+    ]);
+
+    if (token !== this.startToken || this.ctx !== ctx) {
+      // stop(), dispose() or another start() superseded us
+      return { started: false, superseded: true, audioState: ctx.state };
+    }
+
+    try {
+      if (!this.running) {
+        const myRunId = this.startEngine(ctx);
+        if (samplesLoaded) {
+          void samplesLoaded.then(() => this.upgradeToRealSpeech(myRunId));
+        }
       }
+      this.applyCompareMix(DEFAULT_CROSSFADE_SEC);
+    } catch (err) {
+      this.stop();
+      return {
+        started: false,
+        audioState: ctx.state,
+        error: describeError(err, "Audio playback could not be started"),
+      };
     }
 
-    // Give real Grand Piano samples + recorded speech a short head start without blocking on slow networks
-    if (this.sampleBuffers.size === 0 || !this.speechBuffer) {
-      await Promise.race([
-        this.ensureSamplesLoaded(),
-        new Promise((resolve) => window.setTimeout(resolve, 1500)),
-      ]);
+    if (ctx.state !== "running") {
+      // Keep trying in the background; the engine is armed and becomes audible once allowed.
+      void this.resumeWithTimeout(ctx, RESUME_TIMEOUT_MS);
     }
-    if (token !== this.startToken) return; // stop() or another start() superseded us
+    return { started: true, audioState: ctx.state };
+  }
 
-    if (!this.running) {
-      this.running = true;
-      const myRunId = ++this.runId;
+  /** Arms all generators (synchronous). Returns the new run id. */
+  private startEngine(ctx: AudioContext): number {
+    this.running = true;
+    const myRunId = ++this.runId;
 
-      this.masker?.setMode(this.spaceMode, 0.25);
-      this.masker?.setLevel(this.maskingLevel, 0.25);
-      this.masker?.start();
-      this.piano?.setMode(this.spaceMode, 0.25);
-      this.piano?.setDensity(58);
-      this.piano?.start();
+    this.masker?.setMode(this.spaceMode, 0.25);
+    this.masker?.setLevel(this.maskingLevel, 0.25);
+    this.masker?.start();
+    this.piano?.setMode(this.spaceMode, 0.25);
+    this.piano?.setDensity(58);
+    this.piano?.start();
 
-      const now = ctx.currentTime;
-      this.speechBus?.gain.cancelScheduledValues(now);
-      this.speechBus?.gain.setTargetAtTime(SPEECH_LEVEL, now, 0.08);
+    const now = ctx.currentTime;
+    this.speechBus?.gain.cancelScheduledValues(now);
+    this.speechBus?.gain.setTargetAtTime(SPEECH_LEVEL, now, 0.08);
 
-      this.startSpeechTrack(myRunId);
-      this.scheduleNaiveBgm(myRunId);
-      this.startLevelMatcher();
-    }
-
-    this.applyCompareMix(DEFAULT_CROSSFADE_SEC);
+    this.startSpeechTrack(myRunId);
+    this.scheduleNaiveBgm(myRunId);
+    this.startLevelMatcher();
+    return myRunId;
   }
 
   isRunning(): boolean {
@@ -685,7 +837,9 @@ export class DemoSimulator {
   /**
    * Schedules a guided comparison (e.g., the 10-second auto tour) sample-accurately on the
    * AudioContext clock. Any manual setCompareMode()/stop() cancels the remaining steps.
-   * Returns the sequence start time in ctx seconds, or null if not running.
+   * Returns the sequence start time in ctx seconds; null ONLY if not running (or no steps).
+   * If the context is suspended the steps are still scheduled/tracked and a resume is attempted
+   * (the audio clock then starts the sequence as soon as the browser allows sound).
    */
   scheduleCompareSequence(
     steps: CompareSequenceStep[],
@@ -694,34 +848,51 @@ export class DemoSimulator {
     if (!this.ctx || !this.running || steps.length === 0) return null;
     this.clearSequence();
     const ctx = this.ctx;
+    if (ctx.state !== "running") {
+      void this.resumeWithTimeout(ctx, RESUME_TIMEOUT_MS);
+    }
     const base = ctx.currentTime + 0.03;
     const sorted = [...steps].sort((a, b) => a.atSec - b.atSec);
+    const fade = Math.max(0.01, crossfadeSec);
 
-    const faders = this.faderNodes();
-    if (!faders) return null;
-    for (const node of Object.values(faders)) {
-      node.gain.cancelScheduledValues(base);
-      node.gain.setValueAtTime(node.gain.value, base);
-    }
-    let prevTargets: MixTargets | null = null;
+    // Wall-clock mode tracking (kept even if automation below fails, so getCompareMode() stays true)
+    let automated = false;
     for (const step of sorted) {
-      const t = base + Math.max(0, step.atSec);
-      const targets = this.mixTargets(step.mode);
-      const from = prevTargets;
-      (Object.keys(faders) as Array<keyof typeof faders>).forEach((key) => {
-        const g = faders[key].gain;
-        // First step ramps from the live value; later steps hold the previous target until t
-        if (from) g.setValueAtTime(from[key], t);
-        g.linearRampToValueAtTime(targets[key], t + crossfadeSec);
-      });
-      prevTargets = targets;
-
       const delayMs = Math.max(0, step.atSec * 1000);
       this.sequenceTimers.push(
         window.setTimeout(() => {
+          if (!this.running) return;
           this.compareMode = step.mode;
+          if (!automated) this.applyCompareMix(fade);
         }, delayMs)
       );
+    }
+    this.compareMode = sorted[0].atSec <= 0 ? sorted[0].mode : this.compareMode;
+
+    const faders = this.faderNodes();
+    if (!faders) return base;
+    try {
+      for (const node of Object.values(faders)) {
+        node.gain.cancelScheduledValues(base);
+        node.gain.setValueAtTime(node.gain.value, base);
+      }
+      let prevTargets: MixTargets | null = null;
+      for (const step of sorted) {
+        const t = base + Math.max(0, step.atSec);
+        const targets = this.mixTargets(step.mode);
+        const from = prevTargets;
+        (Object.keys(faders) as Array<keyof typeof faders>).forEach((key) => {
+          const g = faders[key].gain;
+          // First step ramps from the live value; later steps hold the previous target until t
+          if (from) g.setValueAtTime(from[key], t);
+          g.linearRampToValueAtTime(targets[key], t + fade);
+        });
+        prevTargets = targets;
+      }
+      automated = true;
+    } catch {
+      // Automation conflict (should not happen): fall back to an immediate mix of the first step
+      this.applyCompareMix(fade);
     }
     return base;
   }
@@ -752,9 +923,17 @@ export class DemoSimulator {
       window.clearInterval(this.levelTimer);
       this.levelTimer = null;
     }
-    this.masker?.stop();
-    this.piano?.stop();
-    if (this.ctx) {
+    try {
+      this.masker?.stop();
+    } catch {
+      // Masker already stopped / context closed
+    }
+    try {
+      this.piano?.stop();
+    } catch {
+      // Piano already stopped / context closed
+    }
+    if (this.ctx && this.ctx.state !== "closed") {
       const now = this.ctx.currentTime;
       for (const bus of [this.speechBus, this.bgmBus, this.cloudmaskBus]) {
         if (!bus) continue;
@@ -1038,7 +1217,12 @@ export class DemoSimulator {
 
   dispose(): void {
     this.stop();
-    this.masker?.dispose();
+    this.disposed = true;
+    try {
+      this.masker?.dispose();
+    } catch {
+      // Already disposed
+    }
     this.masker = null;
     if (this.ctx) {
       void this.ctx.close().catch(() => undefined);
