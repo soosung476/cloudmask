@@ -1,6 +1,7 @@
 import type { SpaceMode } from "@/lib/types";
 import {
   buildStudioHallIR,
+  computeSliderFollowDb,
   getLoadedPianoSampleBank,
   loadPianoSampleBank,
   PianoGenerator,
@@ -432,9 +433,11 @@ export class DemoSimulator {
       this.masker = new SpaceMasker(ctx, this.cloudmaskContent);
       this.masker.setLevel(this.maskingLevel, 0);
       this.piano = new PianoGenerator(ctx, this.cloudmaskContent);
+      this.piano.setMaskerFollowDb(computeSliderFollowDb(this.maskingLevel), 0);
     } catch (err) {
       this.masker?.dispose();
       this.masker = null;
+      this.piano?.dispose();
       this.piano = null;
       throw err;
     }
@@ -573,6 +576,8 @@ export class DemoSimulator {
     this.maskingLevel = clamped;
     try {
       this.masker?.setLevel(clamped, 0.3);
+      // Keep the piano balanced above the masker (piano bus only; speech bus untouched)
+      this.piano?.setMaskerFollowDb(computeSliderFollowDb(clamped), 0.3);
     } catch {
       // Context closed: the stored level is applied on the next start()
     }
@@ -804,6 +809,7 @@ export class DemoSimulator {
     this.masker?.setMode(this.spaceMode, 0.25);
     this.masker?.setLevel(this.maskingLevel, 0.25);
     this.masker?.start();
+    this.piano?.setMaskerFollowDb(computeSliderFollowDb(this.maskingLevel), 0.25);
     this.piano?.setMode(this.spaceMode, 0.25);
     this.piano?.setDensity(58);
     this.piano?.start();
@@ -1224,6 +1230,12 @@ export class DemoSimulator {
       // Already disposed
     }
     this.masker = null;
+    try {
+      this.piano?.dispose();
+    } catch {
+      // Already disposed
+    }
+    this.piano = null;
     if (this.ctx) {
       void this.ctx.close().catch(() => undefined);
       this.ctx = null;

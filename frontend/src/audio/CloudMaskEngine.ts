@@ -1,6 +1,6 @@
 import type { SpaceMode } from "@/lib/types";
 import { LocalFftSensor } from "./LocalFftSensor";
-import { PianoGenerator, type PianoNoteEvent } from "./PianoGenerator";
+import { computeSliderFollowDb, PianoGenerator, type PianoNoteEvent } from "./PianoGenerator";
 import { SpaceMasker } from "./SpaceMasker";
 
 export interface EngineStateSnapshot {
@@ -68,6 +68,14 @@ function computeLimiterTrimDb(): number {
  */
 const BUS_HEADROOM_DB = -2;
 
+/** Piano masker-follow: share of the adaptive FFT masker boost mirrored on the piano, and limits (dB). */
+const ADAPTIVE_FOLLOW_RATIO = 0.5;
+const ADAPTIVE_FOLLOW_MAX_DB = 3;
+const PIANO_FOLLOW_MIN_DB = -5;
+const PIANO_FOLLOW_MAX_DB = 4;
+/** Follow ramp for adaptive boost changes: τ = 0.25s, matching SpaceMasker.setAdaptiveBoostDb(). */
+const ADAPTIVE_FOLLOW_RAMP_SEC = 0.75;
+
 export class CloudMaskEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
@@ -91,6 +99,8 @@ export class CloudMaskEngine {
   private fftStateListener: ((state: EngineFftState) => void) | null = null;
   private visibilityHandler: (() => void) | null = null;
   private resumeHandler: (() => void) | null = null;
+  /** Latest adaptive FFT masker boost (dB), mirrored into the piano masker-follow trim. */
+  private adaptiveBoostDb = 0;
 
   private state: EngineStateSnapshot = {
     spaceMode: "cloud",
@@ -158,10 +168,13 @@ export class CloudMaskEngine {
       this.piano = new PianoGenerator(ctx, this.masterGain, (ev) => {
         this.onNoteCallback?.(ev);
       });
+      this.updatePianoMaskerFollow(0);
       this.fftSensor = new LocalFftSensor(
         ctx,
         (boostDb, energy) => {
           this.masker?.setAdaptiveBoostDb(boostDb);
+          this.adaptiveBoostDb = Number.isFinite(boostDb) ? boostDb : 0;
+          this.updatePianoMaskerFollow(ADAPTIVE_FOLLOW_RAMP_SEC);
           this.onFftCallback?.(boostDb, energy);
         },
         { referenceAnalyser: this.referenceAnalyser }
@@ -172,6 +185,23 @@ export class CloudMaskEngine {
       this.emitAudioState();
     }
     return this.ctx;
+  }
+
+  /**
+   * Keeps the piano balanced above the masker: slider follow (−5…+2dB) plus half the adaptive FFT
+   * boost (0…+3dB), total clamped to [−5, +4]dB. Piano bus only — the masker itself is untouched.
+   */
+  private updatePianoMaskerFollow(rampSec: number): void {
+    const sliderFollowDb = computeSliderFollowDb(this.state.maskingLevel);
+    const adaptiveFollowDb = Math.max(
+      0,
+      Math.min(ADAPTIVE_FOLLOW_MAX_DB, ADAPTIVE_FOLLOW_RATIO * this.adaptiveBoostDb)
+    );
+    const totalDb = Math.max(
+      PIANO_FOLLOW_MIN_DB,
+      Math.min(PIANO_FOLLOW_MAX_DB, sliderFollowDb + adaptiveFollowDb)
+    );
+    this.piano?.setMaskerFollowDb(totalDb, rampSec);
   }
 
   private volumeToGain(volume: number): number {
@@ -227,6 +257,7 @@ export class CloudMaskEngine {
     this.masker?.setMode(this.state.spaceMode, 0.4);
     this.masker?.setLevel(this.state.maskingLevel, 0.4);
     this.masker?.start();
+    this.updatePianoMaskerFollow(0.4);
 
     // PianoGenerator.start() itself gives real samples a short head start and falls back to the
     // synth voice, so there's no need to await the sample bank here.
@@ -361,6 +392,7 @@ export class CloudMaskEngine {
     }
     if (patch.maskingLevel !== undefined) {
       this.masker?.setLevel(patch.maskingLevel, 0.35);
+      this.updatePianoMaskerFollow(0.35);
     }
     if (patch.pianoDensity !== undefined) {
       this.piano?.setDensity(patch.pianoDensity);
@@ -530,6 +562,9 @@ export class CloudMaskEngine {
     this.fftStateListener = null;
     this.masker?.dispose();
     this.masker = null;
+    this.piano?.dispose();
+    this.piano = null;
+    this.adaptiveBoostDb = 0;
     if (this.ctx) {
       this.ctx.removeEventListener("statechange", this.handleContextStateChange);
       void this.ctx.close().catch(() => undefined);

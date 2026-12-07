@@ -71,7 +71,7 @@ const HARMONIC_CONFIGS: Record<SpaceMode, HarmonicSpaceConfig> = {
     melodyPool: [63, 65, 67, 70, 72, 75, 77, 79],
     baseIntervalMs: 3600,
     decaySeconds: 3.4,
-    feltCutoffHz: 3200,
+    feltCutoffHz: 5200,
     wetMix: 0.44,
     echoFeedback: 0.14,
     echoTimeSec: 0.42,
@@ -105,7 +105,7 @@ const HARMONIC_CONFIGS: Record<SpaceMode, HarmonicSpaceConfig> = {
     melodyPool: [57, 59, 62, 64, 67, 69, 71, 76],
     baseIntervalMs: 4200,
     decaySeconds: 3.6,
-    feltCutoffHz: 3900,
+    feltCutoffHz: 5800,
     wetMix: 0.54,
     echoFeedback: 0.3,
     echoTimeSec: 0.62,
@@ -139,7 +139,7 @@ const HARMONIC_CONFIGS: Record<SpaceMode, HarmonicSpaceConfig> = {
     melodyPool: [50, 52, 53, 55, 57, 59, 60, 62, 64],
     baseIntervalMs: 4800,
     decaySeconds: 3.7,
-    feltCutoffHz: 2300,
+    feltCutoffHz: 4200,
     wetMix: 0.5,
     echoFeedback: 0.2,
     echoTimeSec: 0.52,
@@ -173,7 +173,7 @@ const HARMONIC_CONFIGS: Record<SpaceMode, HarmonicSpaceConfig> = {
     melodyPool: [64, 66, 67, 69, 71, 72, 74, 76, 79],
     baseIntervalMs: 3100,
     decaySeconds: 3.3,
-    feltCutoffHz: 5200,
+    feltCutoffHz: 6800,
     wetMix: 0.3,
     echoFeedback: 0.1,
     echoTimeSec: 0.34,
@@ -533,6 +533,88 @@ const LOOKAHEAD_VISIBLE_SEC = 0.6;
 // Hidden tabs throttle timers to ~1Hz; schedule further ahead so playback never gaps
 const LOOKAHEAD_HIDDEN_SEC = 1.8;
 
+/*
+ * Acoustic mix calibration: keeps the sampled Grand Piano floating clearly (+3.5…+6dB peak) above
+ * the 3-layer SpaceMasker bed without touching the 250Hz–3.8kHz privacy masker or the speech bus.
+ */
+
+/** Generative note gain scale (per-voice peak multiplier). */
+const GEN_NOTE_GAIN_SCALE = 1.0;
+/** Generative chord-voice velocity window: no ghost notes vanishing under the masker. */
+const GEN_VELOCITY_MIN = 0.38;
+const GEN_VELOCITY_MAX = 0.55;
+/** Raw phrase velocity span from buildPhrase() (0.34…0.52) plus humanisation (+0…0.14). */
+const RAW_PHRASE_VELOCITY_MIN = 0.34;
+const RAW_PHRASE_VELOCITY_MAX = 0.66;
+/** Melody voice velocity: base + random × span. */
+const MELODY_VELOCITY_BASE = 0.5;
+const MELODY_VELOCITY_SPAN = 0.06;
+/** Gentle register tilt so melody notes sing above the low-mid masker. */
+const REGISTER_BASS_BELOW_MIDI = 48;
+const REGISTER_TREBLE_ABOVE_MIDI = 72;
+const REGISTER_BASS_TRIM_DB = -1.5;
+const REGISTER_TREBLE_BOOST_DB = 1.5;
+/** Masker-follow trim range (dB) on the piano output (capped at +2dB to preserve limiter headroom). */
+const MASKER_FOLLOW_MIN_DB = -6;
+const MASKER_FOLLOW_MAX_DB = 2;
+/** Default masker-follow ramp (s); time constant = ramp / 3, mirroring SpaceMasker.setLevel(). */
+const MASKER_FOLLOW_DEFAULT_RAMP_SEC = 0.4;
+/** Masking slider position at which the piano sits at its nominal (0dB follow) level. */
+const MASKER_FOLLOW_REFERENCE_LEVEL = 82;
+
+/** Piano voicing EQ on the output bus (post dry/wet mix). */
+interface VoicingBand {
+  type: BiquadFilterType;
+  frequency: number;
+  gainDb?: number;
+  q?: number;
+}
+
+const VOICING_EQ: readonly VoicingBand[] = [
+  // Clean sub rumble (2nd-order Butterworth: WebAudio highpass Q is in dB, −3.01dB ≙ Q 0.7071)
+  { type: "highpass", frequency: 60, q: -3.01 },
+  // Piano body warmth
+  { type: "lowshelf", frequency: 200, gainDb: 2.0 },
+  // Subtle pocket for the masker's speech-vowel bed
+  { type: "peaking", frequency: 420, gainDb: -1.0, q: 0.9 },
+  // Felt hammer attack clarity
+  { type: "peaking", frequency: 2800, gainDb: 1.5, q: 1.0 },
+  // Silky acoustic air above the 3.8kHz masker ceiling
+  { type: "highshelf", frequency: 4500, gainDb: 2.5 },
+];
+
+function dbToGain(db: number): number {
+  return Math.pow(10, db / 20);
+}
+
+const REGISTER_BASS_TRIM_GAIN = dbToGain(REGISTER_BASS_TRIM_DB);
+const REGISTER_TREBLE_BOOST_GAIN = dbToGain(REGISTER_TREBLE_BOOST_DB);
+
+/** Register-dependent gain tilt: trims the low register, lifts the treble. */
+function registerTiltGain(midi: number): number {
+  if (midi < REGISTER_BASS_BELOW_MIDI) return REGISTER_BASS_TRIM_GAIN;
+  if (midi > REGISTER_TREBLE_ABOVE_MIDI) return REGISTER_TREBLE_BOOST_GAIN;
+  return 1;
+}
+
+/** Linearly maps a raw phrase velocity into the narrowed generative window (dynamics preserved). */
+function mapGenerativeVelocity(raw: number): number {
+  const t = (raw - RAW_PHRASE_VELOCITY_MIN) / (RAW_PHRASE_VELOCITY_MAX - RAW_PHRASE_VELOCITY_MIN);
+  const v = GEN_VELOCITY_MIN + t * (GEN_VELOCITY_MAX - GEN_VELOCITY_MIN);
+  return Math.max(GEN_VELOCITY_MIN, Math.min(GEN_VELOCITY_MAX, v));
+}
+
+/**
+ * Piano follow level (dB) for a SpaceMasker slider position (0–100) so the piano stays balanced
+ * above the masker: monotonic 16·log10(max(10, level) / 82) clamped to [−5, +2]dB (0dB at 82).
+ */
+export function computeSliderFollowDb(maskingLevel: number): number {
+  if (!Number.isFinite(maskingLevel)) return 0;
+  const clamped = Math.max(0, Math.min(100, maskingLevel));
+  const db = 16 * Math.log10(Math.max(10, clamped) / MASKER_FOLLOW_REFERENCE_LEVEL);
+  return Math.max(-5, Math.min(2, db));
+}
+
 export class PianoGenerator {
   private ctx: AudioContext;
   private outputGain: GainNode;
@@ -545,6 +627,10 @@ export class PianoGenerator {
   private echoDelay: DelayNode;
   private echoFeedback: GainNode;
   private echoFilter: BiquadFilterNode;
+  private voicingEq: BiquadFilterNode[];
+  private maskerFollowGain: GainNode;
+  private maskerFollowDb = 0;
+  private disposed = false;
 
   private mode: SpaceMode = "cloud";
   private density = 55;
@@ -567,10 +653,30 @@ export class PianoGenerator {
     this.onNote = onNote;
     this.sampleBuffers = getOrCreateSampleBank(ctx);
 
-    // Master output into caller's destination (stays live so manual piano keys work even when generative loop is paused)
+    // Master output into caller's destination (stays live so manual piano keys work even when generative loop is paused):
+    // dry/wet sum → voicing EQ → masker-follow trim → destination
     this.outputGain = ctx.createGain();
     this.outputGain.gain.value = 1.0;
-    this.outputGain.connect(destination);
+
+    this.voicingEq = VOICING_EQ.map((band) => {
+      const f = ctx.createBiquadFilter();
+      f.type = band.type;
+      f.frequency.value = band.frequency;
+      if (band.gainDb !== undefined) f.gain.value = band.gainDb;
+      if (band.q !== undefined) f.Q.value = band.q;
+      return f;
+    });
+
+    this.maskerFollowGain = ctx.createGain();
+    this.maskerFollowGain.gain.value = 1.0;
+
+    let eqTail: AudioNode = this.outputGain;
+    for (const filter of this.voicingEq) {
+      eqTail.connect(filter);
+      eqTail = filter;
+    }
+    eqTail.connect(this.maskerFollowGain);
+    this.maskerFollowGain.connect(destination);
 
     this.dryGain = ctx.createGain();
     this.dryGain.gain.value = 0.72;
@@ -644,6 +750,7 @@ export class PianoGenerator {
    * instantly while the bank keeps warming in the background.
    */
   async playManualNote(midi: number, velocity = 0.74): Promise<void> {
+    if (this.disposed) return;
     if (this.ctx.state !== "running") {
       try {
         await this.ctx.resume();
@@ -687,7 +794,7 @@ export class PianoGenerator {
   }
 
   start(): void {
-    if (this.running) return;
+    if (this.running || this.disposed) return;
     this.running = true;
     const myRunId = ++this.runId;
 
@@ -755,9 +862,68 @@ export class PianoGenerator {
     }
   }
 
+  /**
+   * Trims the whole piano output (generative + manual) so it stays balanced above the SpaceMasker
+   * when the masking slider moves or the adaptive FFT boost kicks in. Clamped to [−6, +2]dB;
+   * non-finite input is treated as 0dB. `rampSec` ≤ 0 applies instantly.
+   */
+  setMaskerFollowDb(db: number, rampSec = MASKER_FOLLOW_DEFAULT_RAMP_SEC): void {
+    if (this.disposed) return;
+    const clamped = Math.max(
+      MASKER_FOLLOW_MIN_DB,
+      Math.min(MASKER_FOLLOW_MAX_DB, Number.isFinite(db) ? db : 0)
+    );
+    this.maskerFollowDb = clamped;
+    const target = dbToGain(clamped);
+    const param = this.maskerFollowGain.gain;
+    const now = this.ctx.currentTime;
+    if (!(rampSec > 0)) {
+      param.cancelScheduledValues(now);
+      param.setValueAtTime(target, now);
+      return;
+    }
+    param.setTargetAtTime(target, now, Math.max(0.08, rampSec / 3));
+  }
+
+  /** Current masker-follow trim in dB (see setMaskerFollowDb). */
+  getMaskerFollowDb(): number {
+    return this.maskerFollowDb;
+  }
+
+  /** Stops playback and disconnects every node owned by this generator. Idempotent. */
+  dispose(): void {
+    if (this.disposed) return;
+    this.stop();
+    this.disposed = true;
+    const nodes: AudioNode[] = [
+      this.generativeBus,
+      this.manualBus,
+      this.reverbSend,
+      this.echoDelay,
+      this.echoFilter,
+      this.echoFeedback,
+      this.dryGain,
+      this.wetGain,
+      this.outputGain,
+      ...this.voicingEq,
+      this.maskerFollowGain,
+    ];
+    if (this.reverbSlot) {
+      nodes.push(this.reverbSlot.convolver, this.reverbSlot.gain);
+      this.reverbSlot = null;
+    }
+    for (const node of nodes) {
+      try {
+        node.disconnect();
+      } catch {
+        // Already disconnected
+      }
+    }
+  }
+
   private computeGenerativeGain(): number {
     if (this.density <= 2) return 0.0001;
-    return 0.36 + (this.density / 100) * 0.44;
+    return Math.min(1.0, 0.5 + (this.density / 100) * 0.62);
   }
 
   private applySpaceRouting(mode: SpaceMode, ramp: number): void {
@@ -776,7 +942,7 @@ export class PianoGenerator {
    * convolver glitches, so the old slot keeps ringing while fading out and is then disconnected.
    */
   private switchReverb(mode: SpaceMode, rampSec: number): void {
-    if (this.reverbSlot?.mode === mode) return;
+    if (this.disposed || this.reverbSlot?.mode === mode) return;
     const now = this.ctx.currentTime;
 
     const convolver = this.ctx.createConvolver();
@@ -973,7 +1139,7 @@ export class PianoGenerator {
 
     for (const note of this.buildPhrase(shape, chord)) {
       const offset = note.offset + Math.random() * 0.03; // human rubato
-      const velocity = note.velocity + Math.random() * 0.14;
+      const velocity = mapGenerativeVelocity(note.velocity + Math.random() * 0.14);
       this.triggerNote(note.midi, velocity, startTime + offset, cfg, note.decayScale);
     }
 
@@ -981,7 +1147,8 @@ export class PianoGenerator {
     const melodyChance = (shape === "sustained" ? 0.2 : 0.38) + (this.density / 100) * 0.4;
     if (Math.random() < melodyChance) {
       const melodyDelay = 0.72 + Math.random() * 1.05;
-      this.triggerNote(this.nextMelodyNote(cfg), 0.34 + Math.random() * 0.16, startTime + melodyDelay, cfg);
+      const melodyVelocity = MELODY_VELOCITY_BASE + Math.random() * MELODY_VELOCITY_SPAN;
+      this.triggerNote(this.nextMelodyNote(cfg), melodyVelocity, startTime + melodyDelay, cfg);
     }
 
     this.lastShape = shape;
@@ -1001,11 +1168,13 @@ export class PianoGenerator {
       const myRunId = this.runId;
       const mode = this.mode;
       window.setTimeout(() => {
-        if (this.running && this.runId === myRunId) {
+        if (!this.disposed && this.running && this.runId === myRunId) {
           this.onNote?.({ midi, velocity, mode, timestamp: Date.now() });
         }
       }, delayMs);
     }
+
+    const tilt = registerTiltGain(midi);
 
     // Use real sampled Concert Grand Piano buffers whenever loaded
     const playedSample = triggerGrandPianoSampleVoice(
@@ -1018,13 +1187,13 @@ export class PianoGenerator {
       {
         decaySeconds: cfg.decaySeconds * decayScale,
         cutoffHz: cfg.feltCutoffHz,
-        gainScale: 0.82,
+        gainScale: GEN_NOTE_GAIN_SCALE * tilt,
       }
     );
     if (playedSample) return;
 
     // Warm fallback only if MP3 fetch failed (e.g. offline without cache)
-    this.triggerFeltSynthNote(midi, velocity, startTime, cfg, this.generativeBus);
+    this.triggerFeltSynthNote(midi, velocity, startTime, cfg, this.generativeBus, tilt);
   }
 
   private triggerFeltSynthNote(
@@ -1032,7 +1201,8 @@ export class PianoGenerator {
     velocity: number,
     startTime: number,
     cfg: HarmonicSpaceConfig,
-    bus: AudioNode
+    bus: AudioNode,
+    gainScale = 1
   ): void {
     const freq = midiToFreq(midi);
     const decay = cfg.decaySeconds * (midi < 54 ? 1.15 : 0.92);
@@ -1047,8 +1217,8 @@ export class PianoGenerator {
 
     const env = this.ctx.createGain();
     env.gain.setValueAtTime(0.0001, startTime);
-    env.gain.linearRampToValueAtTime(velocity * 0.34, startTime + 0.015);
-    env.gain.exponentialRampToValueAtTime(velocity * 0.13, startTime + 0.55);
+    env.gain.linearRampToValueAtTime(velocity * 0.34 * gainScale, startTime + 0.015);
+    env.gain.exponentialRampToValueAtTime(velocity * 0.13 * gainScale, startTime + 0.55);
     env.gain.exponentialRampToValueAtTime(0.0001, startTime + decay);
 
     const pan = this.ctx.createStereoPanner();
