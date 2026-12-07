@@ -430,26 +430,32 @@ const ZoneCard = memo(function ZoneCard({
           ))}
         </div>
 
-        <button
-          type="button"
-          aria-pressed={z.fft_enabled}
-          disabled={!fftAllowed && !z.fft_enabled}
-          onClick={() => onPatch(z.id, { fft_enabled: !z.fft_enabled }, "immediate")}
-          className={`inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-60 sm:min-h-7 ${
-            z.fft_enabled
-              ? "border-[#264653] bg-[#264653] text-white"
-              : "border-[var(--border-hairline)] bg-white text-[var(--ink-secondary)]"
-          }`}
-        >
-          {z.fft_enabled ? <Mic className="h-3 w-3" aria-hidden="true" /> : <MicOff className="h-3 w-3" aria-hidden="true" />}
-          {r.fft} {z.fft_enabled ? t.common.on : r.fftDefault}
-          {!fftAllowed && (
-            <span className="ml-1 inline-flex items-center gap-0.5 rounded-full bg-[#EFECE5] px-1.5 py-0.5 text-[10px] text-[var(--ink-secondary)]">
-              <Lock className="h-2.5 w-2.5" aria-hidden="true" />
-              {r.planLocked}
-            </span>
-          )}
-        </button>
+        <div className="flex flex-col items-end gap-1">
+          <button
+            type="button"
+            aria-pressed={z.fft_enabled}
+            aria-describedby={`zone-${z.id}-fft-subtitle`}
+            disabled={!fftAllowed && !z.fft_enabled}
+            onClick={() => onPatch(z.id, { fft_enabled: !z.fft_enabled }, "immediate")}
+            className={`inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-60 sm:min-h-7 ${
+              z.fft_enabled
+                ? "border-[#264653] bg-[#264653] text-white"
+                : "border-[var(--border-hairline)] bg-white text-[var(--ink-secondary)]"
+            }`}
+          >
+            {z.fft_enabled ? <Mic className="h-3 w-3" aria-hidden="true" /> : <MicOff className="h-3 w-3" aria-hidden="true" />}
+            {r.fft} {z.fft_enabled ? t.common.on : r.fftDefault}
+            {!fftAllowed && (
+              <span className="ml-1 inline-flex items-center gap-0.5 rounded-full bg-[#EFECE5] px-1.5 py-0.5 text-[10px] text-[var(--ink-secondary)]">
+                <Lock className="h-2.5 w-2.5" aria-hidden="true" />
+                {r.planLocked}
+              </span>
+            )}
+          </button>
+          <span id={`zone-${z.id}-fft-subtitle`} className="text-[10px] text-[var(--ink-muted)]">
+            {r.fftSubtitle}
+          </span>
+        </div>
       </div>
     </section>
   );

@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as
 import Link from "next/link";
 import QRCode from "qrcode";
 import { Mic, MicOff, Pause, Play, RefreshCw, ShieldCheck, Volume2, Wifi, WifiOff, X } from "lucide-react";
-import { CloudMaskEngine, type EngineFftState } from "@/audio/CloudMaskEngine";
+import { CloudMaskEngine, type EngineFftState, type SensorEngineMode } from "@/audio/CloudMaskEngine";
 import type { PianoNoteEvent } from "@/audio/PianoGenerator";
 import { FftBoostReadout, KioskAtmosphere } from "@/components/KioskLiveDisplays";
 import { LocaleSwitcher } from "@/components/LocaleSwitcher";
@@ -173,6 +173,10 @@ export default function KioskPage() {
    * null = unknown / permission prompt pending (mic NOT capturing yet).
    */
   const [fftStatus, setFftStatus] = useState<boolean | null>(null);
+  /** Which local engine processes the mic (staff panel only — never shown to patients or sent). */
+  const [sensorMode, setSensorMode] = useState<SensorEngineMode>("off");
+  /** Staff-only diagnostic (detector id / fallback cause) for the hidden panel. Never sent anywhere. */
+  const [sensorModeReason, setSensorModeReason] = useState<string | null>(null);
   /** This kiosk's socket was taken over by another tab/device (WS 4409); auto-reconnect paused. */
   const [socketReplaced, setSocketReplaced] = useState(false);
 
@@ -208,9 +212,14 @@ export default function KioskPage() {
     engine.setAudioStateListener((state) => setEngineAudioState(state));
     // The privacy seal is driven by the ACTUAL mic stream state, never by the requested setting.
     engine.setFftStateListener((state) => setFftStatus(fftStateToStatus(state)));
+    engine.setSensorEngineModeListener((mode, reason) => {
+      setSensorMode(mode);
+      setSensorModeReason(reason ?? null);
+    });
     return () => {
       engine.setAudioStateListener(null);
       engine.setFftStateListener(null);
+      engine.setSensorEngineModeListener(null);
       engine.dispose();
       engineRef.current = null;
     };
@@ -917,7 +926,18 @@ export default function KioskPage() {
   // can never claim "no recording function" while the mic is live (and vice versa).
   const micOpen = fftStatus === true;
   const fftDenied = zone.fft_enabled && fftStatus === false && audible;
+  // Patient-facing copy stays calm and engine-neutral (no "AI" / "음성 인식" wording).
   const sealKo = micOpen ? SEAL_KO.privacySealFft : SEAL_KO.privacySealDefault;
+  // Technical engine status: hidden staff panel only.
+  const sensorModeLabel = !zone.fft_enabled
+    ? null
+    : sensorMode === "ai" && micOpen
+      ? panel.sensorModeAi
+      : sensorMode === "fft-fallback" && micOpen
+        ? panel.sensorModeFallback
+        : micOpen
+          ? panel.sensorModePreparing
+          : null;
   const sealSecondary = locale === "ko" ? null : micOpen ? a.sealSecondaryFft : a.sealSecondary;
   // Don't repeat the mandatory seal when the clinic notice is just the default seal text.
   const customNotice = isDistinctNotice(clinic.custom_notice) ? clinic.custom_notice.trim() : null;
@@ -1192,8 +1212,21 @@ export default function KioskPage() {
               <div>
                 <div className="font-medium">{panel.fft}</div>
                 <div className="text-[11px] opacity-65">{fftDenied ? panel.fftDenied : panel.fftHint}</div>
+                {sensorModeLabel && (
+                  <div
+                    id="kiosk-sensor-mode"
+                    data-mode={sensorMode}
+                    data-reason={sensorModeReason ?? ""}
+                    role="status"
+                    aria-live="polite"
+                    className="mt-0.5 font-mono text-[10px] opacity-75"
+                  >
+                    {sensorModeLabel}
+                  </div>
+                )}
               </div>
               <button
+                id="kiosk-sensor-toggle"
                 type="button"
                 aria-pressed={zone.fft_enabled}
                 onClick={() => setZone((prev) => ({ ...prev, fft_enabled: !prev.fft_enabled }))}

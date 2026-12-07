@@ -27,8 +27,11 @@ export const KioskAtmosphere = memo(function KioskAtmosphere({
   );
 });
 
-/** FFT boost readout, isolated so ~10 Hz sensor updates don't re-render the page. */
+/**
+ * Adaptive boost readout, isolated so ~10 Hz sensor updates don't re-render the page. Labelled
+ * neutrally ("ADAPT") on the patient-facing display, whichever local engine (AI / FFT) drives it.
+ */
 export const FftBoostReadout = memo(function FftBoostReadout({ fftBus }: { fftBus: ValueBus<number> }) {
   const boostDb = useBusValue(fftBus, 0);
-  return <span>FFT +{boostDb.toFixed(1)}dB</span>;
+  return <span id="kiosk-adapt-readout">ADAPT +{boostDb.toFixed(1)}dB</span>;
 });

@@ -1,7 +1,9 @@
 import type { SpaceMode } from "@/lib/types";
-import { LocalFftSensor } from "./LocalFftSensor";
 import { computeSliderFollowDb, PianoGenerator, type PianoNoteEvent } from "./PianoGenerator";
 import { SpaceMasker } from "./SpaceMasker";
+import { AdaptiveVoiceSensor, type SensorEngineMode } from "./voice/AdaptiveVoiceSensor";
+
+export type { SensorEngineMode } from "./voice/AdaptiveVoiceSensor";
 
 export interface EngineStateSnapshot {
   spaceMode: SpaceMode;
@@ -15,10 +17,11 @@ export interface EngineStateSnapshot {
 export type EngineAudioState = "running" | "suspended" | "interrupted" | "closed";
 
 /**
- * Live microphone state of the opt-in local FFT sensor.
+ * Live microphone state of the opt-in local adaptive sensor (local voice AI or its FFT fallback).
  * - "off":      no microphone stream open (disabled, stopped, or permission denied)
  * - "starting": getUserMedia requested, permission prompt may be open — mic NOT yet capturing
- * - "active":   microphone stream open and analysed locally (never recorded / transmitted)
+ * - "active":   microphone stream open and analysed locally (never recorded / transmitted).
+ *               Stays "active" across an automatic ai → fft-fallback handoff (same mic stream).
  */
 export type EngineFftState = "off" | "starting" | "active";
 
@@ -86,7 +89,7 @@ export class CloudMaskEngine {
   private referenceAnalyser: AnalyserNode | null = null;
   private masker: SpaceMasker | null = null;
   private piano: PianoGenerator | null = null;
-  private fftSensor: LocalFftSensor | null = null;
+  private fftSensor: AdaptiveVoiceSensor | null = null;
   private wakeLock: WakeLockSentinel | null = null;
   private wakeLockPending = false;
   private manualActiveUntil = 0;
@@ -97,6 +100,7 @@ export class CloudMaskEngine {
   private fftState: EngineFftState = "off";
   private fftStartToken = 0;
   private fftStateListener: ((state: EngineFftState) => void) | null = null;
+  private sensorEngineModeListener: ((mode: SensorEngineMode, reason?: string) => void) | null = null;
   private visibilityHandler: (() => void) | null = null;
   private resumeHandler: (() => void) | null = null;
   /** Latest adaptive FFT masker boost (dB), mirrored into the piano masker-follow trim. */
@@ -169,7 +173,8 @@ export class CloudMaskEngine {
         this.onNoteCallback?.(ev);
       });
       this.updatePianoMaskerFollow(0);
-      this.fftSensor = new LocalFftSensor(
+      // Nothing is downloaded / no Worker or mic is created until fftEnabled starts the sensor.
+      this.fftSensor = new AdaptiveVoiceSensor(
         ctx,
         (boostDb, energy) => {
           this.masker?.setAdaptiveBoostDb(boostDb);
@@ -177,7 +182,12 @@ export class CloudMaskEngine {
           this.updatePianoMaskerFollow(ADAPTIVE_FOLLOW_RAMP_SEC);
           this.onFftCallback?.(boostDb, energy);
         },
-        { referenceAnalyser: this.referenceAnalyser }
+        {
+          referenceNode: this.ceilingTrim,
+          referenceAnalyser: this.referenceAnalyser,
+          onActiveChange: (active) => this.handleSensorActiveChange(active),
+          onEngineModeChange: (mode, reason) => this.sensorEngineModeListener?.(mode, reason),
+        }
       );
 
       ctx.addEventListener("statechange", this.handleContextStateChange);
@@ -297,6 +307,20 @@ export class CloudMaskEngine {
       });
   }
 
+  /**
+   * The sensor reports the mic stream as soon as it opens (before the AI model finished loading)
+   * and when it closes unexpectedly (e.g. AI failed AND the fallback failed). The ai → fft-fallback
+   * handoff keeps the stream open, so no "off" is emitted in between.
+   */
+  private handleSensorActiveChange(active: boolean): void {
+    if (this.disposed) return;
+    if (active) {
+      if (this.state.isPlaying && this.state.fftEnabled) this.setFftState("active");
+    } else if (this.fftState === "active") {
+      this.setFftState("off");
+    }
+  }
+
   private stopFft(): void {
     this.fftStartToken++;
     this.fftSensor?.stop();
@@ -321,6 +345,25 @@ export class CloudMaskEngine {
   setFftStateListener(cb: ((state: EngineFftState) => void) | null): void {
     this.fftStateListener = cb;
     cb?.(this.fftState);
+  }
+
+  /** Which local sensor engine is processing the mic: "ai", "fft-fallback" or "off". */
+  getSensorEngineMode(): SensorEngineMode {
+    return this.fftSensor?.engineMode ?? "off";
+  }
+
+  /** Reason of the latest sensor mode change (detector id, fallback cause, …). Staff-only. */
+  getSensorEngineModeReason(): string | undefined {
+    return this.fftSensor?.getEngineModeReason();
+  }
+
+  /**
+   * Subscribe to sensor engine mode changes (staff panel / diagnostics only — never shown to
+   * patients, never sent to the server). Invoked immediately with the current mode and reason.
+   */
+  setSensorEngineModeListener(cb: ((mode: SensorEngineMode, reason?: string) => void) | null): void {
+    this.sensorEngineModeListener = cb;
+    cb?.(this.getSensorEngineMode(), this.getSensorEngineModeReason());
   }
 
   /**
@@ -403,6 +446,10 @@ export class CloudMaskEngine {
         this.ctx.currentTime,
         0.15
       );
+      if (patch.masterVolume !== prev.masterVolume && this.fftSensor?.isActive) {
+        // Self-output level step: let the echo suppressor re-settle instead of boosting on it.
+        this.fftSensor.notifyVolumeChange();
+      }
     }
     if (patch.fftEnabled !== undefined && patch.fftEnabled !== prev.fftEnabled) {
       if (patch.fftEnabled && this.state.isPlaying) {
@@ -436,7 +483,7 @@ export class CloudMaskEngine {
     return "suspended";
   }
 
-  /** True while the opt-in local microphone speech-band sensor is actively running. */
+  /** True while the opt-in local microphone sensor (AI or FFT fallback) has an open stream. */
   isFftActive(): boolean {
     return this.fftSensor?.isActive ?? false;
   }
@@ -457,8 +504,14 @@ export class CloudMaskEngine {
   }
 
   private handleContextStateChange = (): void => {
+    const prevState = this.lastAudioState;
     this.emitAudioState();
     const state = this.getAudioState();
+    // iOS interruption (phone call / Siri) ended: the acoustic path and the mic's own processing
+    // were reset underneath us → re-estimate floor / coupling / echo delay instead of boosting on it.
+    if (prevState === "interrupted" && state === "running" && this.state.isPlaying && this.fftSensor?.isActive) {
+      this.fftSensor.recalibrate();
+    }
     // Auto-recover from OS/browser suspension while we're supposed to be playing.
     // (iOS 'interrupted' resolves itself once the interruption ends; resume() is a harmless retry.)
     if (
@@ -560,6 +613,9 @@ export class CloudMaskEngine {
     this.removeLifecycleListeners();
     this.audioStateListener = null;
     this.fftStateListener = null;
+    this.sensorEngineModeListener = null;
+    this.fftSensor?.dispose();
+    this.fftSensor = null;
     this.masker?.dispose();
     this.masker = null;
     this.piano?.dispose();

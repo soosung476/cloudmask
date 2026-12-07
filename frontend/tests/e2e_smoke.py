@@ -16,6 +16,14 @@ Scenarios
   b) Kiosk page (/kiosk): loads with zero uncaught page errors, even with no backend running
      (backend network failures in the console are tolerated and listed as diagnostics).
   c) Admin page (/app): renders the auth screen with zero uncaught page errors.
+  T7) Local voice AI regression (docs/LOCAL_VOICE_AI_DESIGN.md §6, §8 T7):
+     a) '/' and '/kiosk' (preview, sensor OFF): ZERO requests to /ml/ or /worklets/, zero
+        getUserMedia calls, no (unexpected) console errors;
+     b) '/kiosk' preview with '/ml/*.onnx' answered by HTTP 404: enabling the hidden-panel sensor
+        falls back to 'fft-fallback' on the SAME mic stream (1 getUserMedia call), the privacy seal
+        switches to the sensor copy and never flickers back, zero uncaught page errors;
+     c) '/kiosk' preview without interception: the sensor initializes in 'ai' mode, stays there,
+        and switching it off returns the seal to the default copy, zero uncaught page errors.
 
 Exit status: 0 only if every assertion passed; 1 on any assertion failure; 2 on setup errors
 (Playwright missing, browser launch failure, server unreachable).
@@ -482,6 +490,329 @@ def admin_ready(page: Page) -> str:
 
 
 # --------------------------------------------------------------------------------------------
+# Scenario T7) Local voice AI: zero-byte default, automatic fallback, AI mode
+# --------------------------------------------------------------------------------------------
+
+ML_PATH_RE = re.compile(r"^https?://[^/]+/(ml|worklets)/")
+# Patient-facing seal copy (ko.json privacySealDefault / privacySealFft) — always Korean.
+SEAL_DEFAULT_MARK = "음성 녹음 기능 없음"
+SEAL_SENSOR_MARK = "로컬 음향 감응만 동작"
+# Words that must never appear on the patient-facing seal.
+SEAL_FORBIDDEN = ("AI", "음성 인식")
+
+# Counts getUserMedia() calls so we can prove "no prompt when OFF" and "no second prompt on fallback",
+# keeps every returned MediaStream so we can prove the mic tracks are really stopped (readyState
+# 'ended') after switching OFF, and records AudioWorklet.addModule() URLs (those module fetches are
+# not reliably surfaced as Playwright request events or Resource Timing entries).
+GUM_COUNTER_SCRIPT = """
+(() => {
+  window.__gumCalls = 0;
+  window.__gumStreams = [];
+  window.__workletModules = [];
+  if (typeof AudioWorklet !== 'undefined' && AudioWorklet.prototype && AudioWorklet.prototype.addModule) {
+    const origAdd = AudioWorklet.prototype.addModule;
+    AudioWorklet.prototype.addModule = function (url, options) {
+      try { window.__workletModules.push(String(new URL(String(url), location.href))); } catch (e) {}
+      return origAdd.call(this, url, options);
+    };
+  }
+  const md = navigator.mediaDevices;
+  if (!md || !md.getUserMedia) return;
+  const orig = md.getUserMedia.bind(md);
+  md.getUserMedia = (constraints) => {
+    window.__gumCalls++;
+    return orig(constraints).then((stream) => { window.__gumStreams.push(stream); return stream; });
+  };
+})();
+"""
+
+# Records every distinct text of the privacy seal (flicker detection).
+SEAL_LOG_SCRIPT = """
+() => {
+  const read = () => {
+    const el = document.querySelector('#privacy-reassurance-seal');
+    return el ? el.innerText.trim() : '';
+  };
+  let last = read();
+  window.__sealLog = [last];
+  new MutationObserver(() => {
+    const s = read();
+    if (s !== last) { last = s; window.__sealLog.push(s); }
+  }).observe(document.body, { subtree: true, childList: true, characterData: true });
+}
+"""
+
+
+def track_ml_requests(page: Page) -> List[str]:
+    """Context-level: also sees AudioWorklet addModule() and Worker fetches (page events don't)."""
+    hits: List[str] = []
+    page.context.on("request", lambda req: hits.append(req.url) if ML_PATH_RE.match(req.url) else None)
+    return hits
+
+
+def ml_resource_urls(page: Page) -> List[str]:
+    """Resource Timing view of /ml/ + /worklets/ loads (AudioWorklet addModule() fetches are not
+    surfaced as Playwright request events, but do appear here)."""
+    urls: List[str] = page.evaluate(
+        "() => performance.getEntriesByType('resource').map(e => e.name)"
+    )
+    return [u for u in urls if ML_PATH_RE.match(u)]
+
+
+def gum_calls(page: Page) -> int:
+    return int(page.evaluate("() => window.__gumCalls ?? -1"))
+
+
+def worklet_modules(page: Page) -> List[str]:
+    return list(page.evaluate("() => window.__workletModules || []"))
+
+
+def gum_track_states(page: Page) -> List[str]:
+    """readyState of every track of every stream getUserMedia() ever returned on this page."""
+    return list(
+        page.evaluate(
+            "() => (window.__gumStreams || []).flatMap(s => s.getTracks().map(t => t.readyState))"
+        )
+    )
+
+
+def enter_kiosk_preview(page: Page, base_url: str, timeout_ms: int) -> str:
+    resp = page.goto(f"{base_url}/kiosk", wait_until="domcontentloaded", timeout=timeout_ms)
+    assert resp is not None and resp.ok, f"HTTP {resp.status if resp else 'no response'}"
+    preview = page.locator("#kiosk-preview-btn")
+    # No backend: registration fails and the pairing screen (with the preview button) appears.
+    expect(preview, "pairing screen with preview button").to_be_visible(timeout=25000)
+    preview.click()
+    seal = page.locator("#privacy-reassurance-seal")
+    expect(seal, "active display with privacy seal").to_be_visible(timeout=10000)
+    expect(seal).to_contain_text(SEAL_DEFAULT_MARK, timeout=5000)
+    return seal.inner_text().strip().splitlines()[0]
+
+
+def open_staff_panel(page: Page) -> None:
+    toggle = page.locator("#kiosk-sensor-toggle")
+    if toggle.count() and toggle.is_visible():
+        return
+    page.locator("#kiosk-staff-corner").dblclick()
+    expect(toggle, "hidden staff panel with sensor toggle").to_be_visible(timeout=5000)
+
+
+def assert_seal_never_flickered(page: Page) -> str:
+    log_entries: List[str] = page.evaluate("() => window.__sealLog || []")
+    seen_sensor = False
+    for entry in log_entries:
+        if SEAL_SENSOR_MARK in entry:
+            seen_sensor = True
+        elif seen_sensor:
+            raise AssertionError(f"privacy seal flickered back after the mic opened: {log_entries!r}")
+    assert seen_sensor, f"seal never switched to the sensor copy: {log_entries!r}"
+    return f"{len(log_entries)} seal state(s), no flicker"
+
+
+def assert_seal_patient_safe(page: Page) -> str:
+    text = page.locator("#privacy-reassurance-seal").inner_text()
+    for word in SEAL_FORBIDDEN:
+        assert word not in text, f"patient-facing seal must not mention {word!r}: {text!r}"
+    return "no 'AI' / '음성 인식' on the seal"
+
+
+def finish_watch(result: ScenarioResult, watch: PageWatch, strict_console: bool) -> None:
+    if watch.page_errors:
+        result.failed.append("uncaught page errors:\n      - " + "\n      - ".join(watch.page_errors))
+    else:
+        result.passed.append("zero uncaught page errors")
+    if strict_console:
+        unexpected, tolerated = watch.console_errors, []
+    else:
+        tolerated, unexpected = split_console(watch.console_errors)
+    if unexpected:
+        result.failed.append("unexpected console errors:\n      - " + "\n      - ".join(unexpected))
+    else:
+        result.passed.append("no unexpected console errors")
+    if tolerated:
+        result.notes.append(f"{len(tolerated)} tolerated backend-offline/404 console message(s), e.g. {tolerated[0]!r}")
+
+
+def run_t7_zero_byte(page: Page, base_url: str, timeout_ms: int) -> ScenarioResult:
+    result = ScenarioResult("T7a) sensor OFF: zero /ml/ & /worklets/ bytes")
+    log("Scenario T7a) zero-byte default (sensor OFF)")
+    hits = track_ml_requests(page)
+    page.context.add_init_script(GUM_COUNTER_SCRIPT)  # also covers the kiosk page opened below
+
+    # Landing page: strict console.
+    landing_watch = PageWatch()
+    landing_watch.attach(page)
+    try:
+        def landing() -> str:
+            resp = page.goto(f"{base_url}/", wait_until="domcontentloaded", timeout=timeout_ms)
+            assert resp is not None and resp.ok, f"HTTP {resp.status if resp else 'no response'}"
+            try:
+                page.wait_for_load_state("networkidle", timeout=8000)
+            except PlaywrightTimeoutError:
+                pass
+            page.wait_for_timeout(1500)
+            assert not hits, f"landing requested voice-AI assets: {hits}"
+            assert not ml_resource_urls(page), f"landing loaded voice-AI assets: {ml_resource_urls(page)}"
+            assert gum_calls(page) == 0, f"landing called getUserMedia {gum_calls(page)}x"
+            assert not worklet_modules(page), f"landing loaded worklet modules: {worklet_modules(page)}"
+            return "0 /ml/ + /worklets/ requests, 0 worklet modules, 0 getUserMedia"
+
+        step(result, "landing / loads without voice-AI assets or mic", landing)
+    except ScenarioAbort:
+        pass
+    except Exception as exc:  # noqa: BLE001
+        result.failed.append(f"unexpected error: {exc!r}")
+        log(traceback.format_exc())
+    landing_part = ScenarioResult("landing")
+    finish_watch(landing_part, landing_watch, strict_console=True)
+    result.passed.extend(f"landing: {p}" for p in landing_part.passed)
+    result.failed.extend(f"landing: {f}" for f in landing_part.failed)
+
+    # Kiosk preview with the sensor OFF: masking plays, nothing voice-AI related is fetched.
+    kiosk_page = page.context.new_page()
+    kiosk_page.set_default_timeout(15000)
+    kiosk_hits = track_ml_requests(kiosk_page)
+    kiosk_watch = PageWatch()
+    kiosk_watch.attach(kiosk_page)
+    try:
+        step(result, "kiosk preview active (sensor OFF)", lambda: enter_kiosk_preview(kiosk_page, base_url, timeout_ms))
+
+        def stays_zero() -> str:
+            open_staff_panel(kiosk_page)
+            expect(kiosk_page.locator("#kiosk-sensor-toggle")).to_have_attribute("aria-pressed", "false")
+            kiosk_page.wait_for_timeout(3000)
+            assert not kiosk_hits, f"kiosk requested voice-AI assets with the sensor OFF: {kiosk_hits}"
+            loaded = ml_resource_urls(kiosk_page)
+            assert not loaded, f"kiosk loaded voice-AI assets with the sensor OFF: {loaded}"
+            assert gum_calls(kiosk_page) == 0, f"kiosk called getUserMedia {gum_calls(kiosk_page)}x"
+            modules = worklet_modules(kiosk_page)
+            assert not modules, f"kiosk loaded AudioWorklet modules with the sensor OFF: {modules}"
+            assert kiosk_page.locator("#kiosk-sensor-mode").count() == 0, "sensor mode shown while OFF"
+            expect(kiosk_page.locator("#privacy-reassurance-seal")).to_contain_text(SEAL_DEFAULT_MARK)
+            return "0 /ml/ + /worklets/ requests, 0 worklet modules, 0 getUserMedia, default seal"
+
+        step(result, "kiosk (sensor OFF) stays zero-byte & mic-free", stays_zero)
+    except ScenarioAbort:
+        shot = save_screenshot(kiosk_page, "t7a_kiosk")
+        if shot:
+            result.notes.append(f"screenshot: {shot}")
+    except Exception as exc:  # noqa: BLE001
+        result.failed.append(f"unexpected error: {exc!r}")
+        log(traceback.format_exc())
+    kiosk_part = ScenarioResult("kiosk")
+    finish_watch(kiosk_part, kiosk_watch, strict_console=False)
+    result.passed.extend(f"kiosk: {p}" for p in kiosk_part.passed)
+    result.failed.extend(f"kiosk: {f}" for f in kiosk_part.failed)
+    result.notes.extend(kiosk_part.notes)
+    return result
+
+
+def run_t7_sensor(page: Page, base_url: str, timeout_ms: int, block_model: bool) -> ScenarioResult:
+    expected = "fft-fallback" if block_model else "ai"
+    label = "T7b) model 404 -> fft-fallback" if block_model else "T7c) sensor ON -> ai"
+    result = ScenarioResult(label)
+    log(f"Scenario {label}")
+    watch = PageWatch()
+    watch.attach(page)
+    hits = track_ml_requests(page)
+    page.add_init_script(GUM_COUNTER_SCRIPT)
+    if block_model:
+        page.route(
+            re.compile(r".*/ml/.*\.onnx(\?.*)?$"),
+            lambda route: route.fulfill(status=404, content_type="text/plain", body="not found"),
+        )
+
+    try:
+        step(result, "kiosk preview active", lambda: enter_kiosk_preview(page, base_url, timeout_ms))
+
+        def enable_sensor() -> str:
+            open_staff_panel(page)
+            page.evaluate(SEAL_LOG_SCRIPT)
+            toggle = page.locator("#kiosk-sensor-toggle")
+            toggle.click()
+            expect(toggle).to_have_attribute("aria-pressed", "true", timeout=3000)
+            return "toggle ON"
+
+        step(result, "enable sensor in hidden panel", enable_sensor)
+
+        def reaches_mode() -> str:
+            t0 = time.monotonic()
+            mode = page.locator("#kiosk-sensor-mode")
+            # READY timeout is 25s (first-time ~17 MB WASM + model); a 404 falls back immediately.
+            expect(mode, f"engine mode {expected}").to_have_attribute("data-mode", expected, timeout=35000)
+            reason = mode.get_attribute("data-reason") or ""
+            if block_model:
+                assert "MODEL_FETCH" in reason, f"fallback reason should name MODEL_FETCH, got {reason!r}"
+            return f"{expected} after {time.monotonic() - t0:.2f}s: {mode.inner_text().strip()!r} (reason {reason!r})"
+
+        step(result, f"engine mode becomes '{expected}'", reaches_mode)
+
+        def mic_and_seal() -> str:
+            seal = page.locator("#privacy-reassurance-seal")
+            expect(seal).to_contain_text(SEAL_SENSOR_MARK, timeout=3000)
+            calls = gum_calls(page)
+            assert calls == 1, f"expected exactly 1 getUserMedia call (no second prompt), got {calls}"
+            states = gum_track_states(page)
+            live = states.count("live")
+            assert live == 1, f"expected exactly 1 live mic track, got {live} ({states!r})"
+            return "seal shows sensor copy, 1 getUserMedia call, 1 live mic track"
+
+        step(result, "mic open & privacy seal truthful", mic_and_seal)
+        step(result, "seal never flickered back to 'no mic'", lambda: assert_seal_never_flickered(page))
+        step(result, "seal stays patient-safe", lambda: assert_seal_patient_safe(page))
+
+        def stays_in_mode() -> str:
+            page.wait_for_timeout(4000)
+            mode = page.locator("#kiosk-sensor-mode").get_attribute("data-mode")
+            assert mode == expected, f"mode changed to {mode!r} while running"
+            expect(page.locator("#privacy-reassurance-seal")).to_contain_text(SEAL_SENSOR_MARK)
+            assert_no_crash_screen(page)
+            return f"still {expected} after 4s"
+
+        step(result, f"stays in '{expected}' while running", stays_in_mode)
+
+        def adapt_readout() -> str:
+            readout = page.locator("#kiosk-adapt-readout")
+            expect(readout).to_be_visible(timeout=3000)
+            text = readout.inner_text().strip()
+            assert text.startswith("ADAPT +"), f"unexpected readout {text!r}"
+            return text
+
+        step(result, "ADAPT readout shown (no 'FFT' on patient display)", adapt_readout, critical=False)
+
+        def assets_loaded_lazily() -> str:
+            modules = worklet_modules(page)
+            assert any("voice-capture.worklet.js" in u for u in modules), f"worklet module never loaded: {modules}"
+            seen = sorted(set(hits) | set(ml_resource_urls(page)))
+            assert any("/ml/silero_vad_v5.onnx" in u for u in seen), f"model never requested: {seen}"
+            return f"worklet module loaded, {len(seen)} on-demand /ml/ + /worklets/ resource(s)"
+
+        step(result, "voice-AI assets requested only after opt-in", assets_loaded_lazily, critical=False)
+
+        def disable_sensor() -> str:
+            open_staff_panel(page)
+            page.locator("#kiosk-sensor-toggle").click()
+            expect(page.locator("#privacy-reassurance-seal")).to_contain_text(SEAL_DEFAULT_MARK, timeout=5000)
+            expect(page.locator("#kiosk-sensor-mode")).to_have_count(0, timeout=3000)
+            ended = wait_until(lambda: all(st == "ended" for st in gum_track_states(page)), 3.0)
+            states = gum_track_states(page)
+            assert states and ended, f"mic tracks still open after switching OFF: {states!r}"
+            return f"seal back to default, sensor mode hidden, all {len(states)} mic track(s) ended"
+
+        step(result, "switching the sensor OFF closes the mic", disable_sensor)
+    except ScenarioAbort:
+        shot = save_screenshot(page, "t7_fallback" if block_model else "t7_ai")
+        if shot:
+            result.notes.append(f"screenshot: {shot}")
+    except Exception as exc:  # noqa: BLE001
+        result.failed.append(f"unexpected error: {exc!r}")
+        log(traceback.format_exc())
+
+    finish_watch(result, watch, strict_console=False)
+    return result
+
+
+# --------------------------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------------------------
 
@@ -562,6 +893,18 @@ def main() -> int:
             results.append(
                 run_simple_page(page, base_url, "/app", "c) Admin /app", args.timeout, admin_ready, 2.0)
             )
+            page.context.close()
+
+            page = new_page()
+            results.append(run_t7_zero_byte(page, base_url, args.timeout))
+            page.context.close()
+
+            page = new_page()
+            results.append(run_t7_sensor(page, base_url, args.timeout, block_model=True))
+            page.context.close()
+
+            page = new_page()
+            results.append(run_t7_sensor(page, base_url, args.timeout, block_model=False))
             page.context.close()
 
             browser.close()

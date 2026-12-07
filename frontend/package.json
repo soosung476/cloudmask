@@ -4,6 +4,8 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
+    "sync:ml": "node -e \"const fs=require('fs');fs.mkdirSync('public/ml/ort',{recursive:true});for(const f of ['ort-wasm-simd-threaded.mjs','ort-wasm-simd-threaded.wasm'])fs.copyFileSync('node_modules/onnxruntime-web/dist/'+f,'public/ml/ort/'+f);\"",
+    "prebuild": "npm run sync:ml",
     "build": "next build",
     "start": "next start",
     "lint": "eslint"
@@ -12,6 +14,7 @@
     "@types/qrcode": "^1.5.6",
     "lucide-react": "^1.88.0",
     "next": "16.5.0",
+    "onnxruntime-web": "1.31.1",
     "qrcode": "^1.5.4",
     "react": "19.3.1",
     "react-dom": "19.3.1"

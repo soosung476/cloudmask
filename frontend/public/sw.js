@@ -4,6 +4,9 @@
  * - Pages (navigations, /, /app, /kiosk): network-first with a 3.5s timeout, falling back to the
  *   cached shell (ignoreSearch so /app?pair=123456 or /kiosk?x still resolves offline).
  * - /audio/* and /_next/static/* (immutable, content-hashed): cache-first.
+ * - /ml/* and /worklets/* (opt-in local voice AI: Silero VAD model, ONNX Runtime WASM, capture
+ *   worklet): cache-first in ML_CACHE, filled ON DEMAND only — never precached at install, so users
+ *   who never enable the sensor download 0 bytes. Once cached, the AI boots fully offline.
  * - /uploads/* (clinic logos) and /icons/*, /manifest.json: stale-while-revalidate so the kiosk
  *   keeps its branding during Wi-Fi drops.
  * - /api/* and /ws/* are never intercepted.
@@ -17,7 +20,9 @@ const PAGE_CACHE = `cloudmask-pages-${CACHE_VERSION}`;
 const ASSET_CACHE = `cloudmask-assets-${CACHE_VERSION}`;
 const STATIC_CACHE = "cloudmask-static-v1";
 const AUDIO_CACHE = "cloudmask-audio-v1";
-const KNOWN_CACHES = [PAGE_CACHE, ASSET_CACHE, STATIC_CACHE, AUDIO_CACHE];
+/** On-demand only (NOT in the install precache). Bump when /ml/ or /worklets/ assets change. */
+const ML_CACHE = "cloudmask-ml-v1";
+const KNOWN_CACHES = [PAGE_CACHE, ASSET_CACHE, STATIC_CACHE, AUDIO_CACHE, ML_CACHE];
 
 const NETWORK_TIMEOUT_MS = 3500;
 const STATIC_CACHE_MAX_ENTRIES = 300;
@@ -131,14 +136,28 @@ async function networkFirstPage(request) {
   }
 }
 
-async function cacheFirst(request, cacheName, maxEntries) {
+/**
+ * @param {FetchEvent} [event] When given (large /ml/ + /worklets/ assets), the network response is
+ *   returned IMMEDIATELY and res.clone() is stored in the background via event.waitUntil(), so the
+ *   page can stream-compile the ~15 MB WASM instead of waiting for the whole body to hit the cache.
+ */
+async function cacheFirst(request, cacheName, maxEntries, event) {
   const cache = await caches.open(cacheName);
   const cached = await cache.match(request);
   if (cached) return cached;
   const res = await fetch(request);
   if (res.ok && res.type === "basic") {
-    await cache.put(request, res.clone());
-    if (maxEntries) void trimCache(cacheName, maxEntries);
+    const store = cache
+      .put(request, res.clone())
+      .then(() => {
+        if (maxEntries) void trimCache(cacheName, maxEntries);
+      })
+      .catch(() => undefined);
+    if (event) {
+      event.waitUntil(store);
+    } else {
+      await store;
+    }
   }
   return res;
 }
@@ -174,6 +193,10 @@ self.addEventListener("fetch", (event) => {
   }
   if (url.pathname.startsWith("/audio/")) {
     event.respondWith(cacheFirst(request, AUDIO_CACHE));
+    return;
+  }
+  if (url.pathname.startsWith("/ml/") || url.pathname.startsWith("/worklets/")) {
+    event.respondWith(cacheFirst(request, ML_CACHE, undefined, event));
     return;
   }
   if (

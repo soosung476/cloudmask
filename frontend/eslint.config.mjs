@@ -12,6 +12,8 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Vendored ONNX Runtime Web artifacts (copied from node_modules by `npm run sync:ml`).
+    "public/ml/**",
   ]),
 ]);
 

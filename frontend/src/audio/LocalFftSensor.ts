@@ -123,24 +123,35 @@ export class LocalFftSensor {
     this.beginCalibration();
   }
 
-  async start(): Promise<boolean> {
+  /**
+   * @param existingStream Optional already-open microphone stream (AdaptiveVoiceSensor fallback).
+   *   When given, no getUserMedia() prompt is shown, the sensor becomes active synchronously and
+   *   takes OWNERSHIP of the stream (its tracks are stopped by stop() or on setup failure).
+   */
+  async start(existingStream?: MediaStream): Promise<boolean> {
     if (this.stream) return true;
     if (this.startPromise) return this.startPromise;
-    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+    if (
+      !existingStream &&
+      (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia)
+    ) {
       return false;
     }
 
     const myGeneration = ++this.generation;
-    this.startPromise = (async () => {
+    const p = (async () => {
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: false,
-            autoGainControl: false,
-          },
-          video: false,
-        });
+        // No await on the existing-stream path: isActive flips to true synchronously.
+        const stream = existingStream
+          ? existingStream
+          : await navigator.mediaDevices.getUserMedia({
+              audio: {
+                echoCancellation: true,
+                noiseSuppression: false,
+                autoGainControl: false,
+              },
+              video: false,
+            });
 
         // stop() was called while the permission prompt was open
         if (myGeneration !== this.generation) {
@@ -195,11 +206,15 @@ export class LocalFftSensor {
       } catch {
         if (myGeneration === this.generation) this.stop();
         return false;
-      } finally {
-        if (myGeneration === this.generation) this.startPromise = null;
       }
     })();
-    return this.startPromise;
+    // The existing-stream path runs synchronously up to its first return, so the IIFE has already
+    // "finished" here: assign first, then clear only if this exact promise is still current.
+    this.startPromise = p;
+    void p.finally(() => {
+      if (this.startPromise === p) this.startPromise = null;
+    });
+    return p;
   }
 
   stop(): void {
