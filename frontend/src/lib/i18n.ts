@@ -29,7 +29,15 @@ function normalizeNotice(text: string): string {
   return text.trim().replace(/\s+/g, " ");
 }
 
-const DEFAULT_SEAL_TEXTS = new Set(LOCALES.map((l) => normalizeNotice(MESSAGES[l].privacySealDefault)));
+/** Built-in seal lines (stock + room-calibrated variants) that must never repeat as a clinic notice. */
+const DEFAULT_SEAL_TEXTS = new Set(
+  LOCALES.flatMap((l) => [
+    MESSAGES[l].privacySealDefault,
+    MESSAGES[l].privacySealFft,
+    MESSAGES[l].privacySealCalibrated,
+    MESSAGES[l].privacySealCalibratedFft,
+  ]).map(normalizeNotice)
+);
 
 /**
  * True when a clinic's custom notice should be rendered next to the mandatory privacy seal:

@@ -1,8 +1,9 @@
+import json
 import re
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, StrictBool, field_validator, model_validator
 
 from app.core.security import BCRYPT_MAX_BYTES
 
@@ -154,6 +155,10 @@ class ZoneOut(BaseModel):
     # Last time the zone state changed (manual edit or server-applied schedule). Clients use it
     # to avoid re-applying a schedule firing that happened before a later manual override.
     updated_at: datetime | None = None
+    # Room Calibration AI: profile is plan-filtered by `serialize_zone` (see serializers).
+    calibration_enabled: bool = False
+    calibration_profile: dict | None = None
+    has_calibration_backup: bool = False
 
 
 class ZoneCreate(BaseModel):
@@ -249,3 +254,188 @@ class PaymentLogOut(BaseModel):
     status: str
     receipt_url: str | None = None
     paid_at: datetime
+
+
+# ── Room Calibration AI (docs/ROOM_CALIBRATION_AI_DESIGN.md §6.2) ─────────────
+
+CalibrationMode = Literal["single", "dual"]
+CalibrationSolverId = Literal["dsp-sti-v1", "onnx-room-v2"]
+SpeakerClass = Literal["small_portable", "standard_bt", "full_range"]
+LeakageType = Literal["minimal", "low_mid_wall", "high_mid_gap", "broadband"]
+PrivacyGrade = Literal["A+", "A", "B", "C"]
+CalibrationTipCode = Literal[
+    "high_mid_door_placement",
+    "low_mid_wall_placement",
+    "broadband_leakage_partition",
+    "minimal_leakage_light_masking",
+    "small_speaker_wall_placement",
+    "speaker_distortion_volume_capped",
+    "high_reverb_piano_tamed",
+    "bluetooth_delay_detected",
+    "ambient_noise_unsteady",
+]
+
+ROOM_EQ_FREQS: tuple[int, ...] = (200, 360, 650, 1150, 2000, 3200)
+SPEAKER_SAFE_MAX: dict[str, int] = {"small_portable": 80, "standard_bt": 90, "full_range": 95}
+CALIBRATION_MAX_BYTES = 8192
+CALIBRATION_MAX_TIPS = 3
+
+# Per-band boost caps (dB). Harsh presence bands are always capped; small portable speakers
+# additionally can't reproduce low-mid boosts without distortion.
+_EQ_GAIN_CAPS: dict[int, float] = {2000: 2.0, 3200: 1.5}
+_EQ_GAIN_CAPS_SMALL_PORTABLE: dict[int, float] = {200: 0.0, 360: 1.5}
+
+
+def _finite(ge: float, le: float):
+    # strict: rejects numeric strings/bools (ints are still accepted for floats).
+    return Annotated[float, Field(strict=True, ge=ge, le=le, allow_inf_nan=False)]
+
+
+def _strict_int(ge: int, le: int):
+    return Annotated[int, Field(strict=True, ge=ge, le=le)]
+
+
+FiniteUnitFloat = _finite(0, 1)
+
+
+def sti_to_privacy_grade(sti: float) -> PrivacyGrade:
+    if sti <= 0.18:
+        return "A+"
+    if sti <= 0.28:
+        return "A"
+    if sti <= 0.42:
+        return "B"
+    return "C"
+
+
+class _StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class RoomEqBandDto(_StrictModel):
+    freq: _finite(100, 5000)
+    q: _finite(0.5, 4.0)
+    gain_db: _finite(-6.0, 3.5)
+
+
+class RoomMaskerOffsetsDto(_StrictModel):
+    ceiling_hz_delta: _finite(-350, 450)
+    tilt_db_delta: _finite(-1.5, 1.5)
+    body_peak_db_delta: _finite(-1.5, 2.0)
+    texture_rel_db_delta: _finite(-2.0, 2.0)
+
+
+class PianoReverbScaleDto(_StrictModel):
+    wet_scale: _finite(0.45, 1.0)
+    rt60_scale: _finite(0.55, 1.0)
+
+
+class PreferenceAxesDto(_StrictModel):
+    masking: _finite(-1.0, 1.0)
+    warmth: _finite(-1.0, 1.0)
+    piano: _finite(-1.0, 1.0)
+
+
+class CalibrationRecommendedDto(_StrictModel):
+    space_mode: SpaceMode
+    masking_level: _strict_int(0, 100)
+    piano_density: _strict_int(0, 100)
+    master_volume: _strict_int(0, 100)
+
+
+class CalibrationDiagnosticsDto(_StrictModel):
+    room_rt60_sec: _finite(0, 10)
+    delay_ms: _finite(0, 1000)
+    is_bluetooth: StrictBool
+    thd_percent: _finite(0, 100)
+    safe_max_volume: _strict_int(0, 100)
+    speaker_class: SpeakerClass
+    # Mode B (dual) leakage/STI report. Optional so plan-filtered Solo profiles (where these are
+    # stripped to null) round-trip through PREVIEW/PUT; `dual` profiles must carry all of them.
+    leakage_type: LeakageType | None = None
+    estimated_sti_before: FiniteUnitFloat | None = None
+    estimated_sti_after: FiniteUnitFloat | None = None
+    privacy_grade: PrivacyGrade | None = None
+    # Raw input is bounded before dedupe so a huge payload can't be smuggled through.
+    tips: list[CalibrationTipCode] = Field(default_factory=list, max_length=16)
+
+    @field_validator("tips")
+    @classmethod
+    def _dedupe_tips(cls, value: list[str]) -> list[str]:
+        deduped = list(dict.fromkeys(value))
+        if len(deduped) > CALIBRATION_MAX_TIPS:
+            raise ValueError(f"보정 팁은 최대 {CALIBRATION_MAX_TIPS}개까지 허용됩니다.")
+        return deduped
+
+
+class RoomCalibrationProfileDto(_StrictModel):
+    version: Literal[1] = 1
+    mode: CalibrationMode
+    solver_id: CalibrationSolverId
+    calibrated_at: datetime
+    eq_bands: list[RoomEqBandDto] = Field(min_length=6, max_length=6)
+    masker_offsets: RoomMaskerOffsetsDto
+    piano_reverb: PianoReverbScaleDto
+    preference_axes: PreferenceAxesDto
+    recommended: CalibrationRecommendedDto
+    diagnostics: CalibrationDiagnosticsDto
+
+    @model_validator(mode="after")
+    def _enforce_invariants(self) -> "RoomCalibrationProfileDto":
+        # 1) EQ bands must be exactly the canonical center frequencies (any order, no dupes).
+        by_freq: dict[int, RoomEqBandDto] = {}
+        for band in self.eq_bands:
+            freq = band.freq
+            if freq not in ROOM_EQ_FREQS or int(freq) in by_freq:
+                raise ValueError(f"EQ 밴드 주파수는 {list(ROOM_EQ_FREQS)} 각각 정확히 1개여야 합니다.")
+            by_freq[int(freq)] = band
+        ordered = [by_freq[f] for f in ROOM_EQ_FREQS]
+        for f, band in zip(ROOM_EQ_FREQS, ordered):
+            band.freq = float(f)
+
+        # 2) Per-band boost caps.
+        caps = dict(_EQ_GAIN_CAPS)
+        if self.diagnostics.speaker_class == "small_portable":
+            caps.update(_EQ_GAIN_CAPS_SMALL_PORTABLE)
+        for band in ordered:
+            cap = caps.get(int(band.freq))
+            if cap is not None and band.gain_db > cap:
+                raise ValueError(f"{int(band.freq)} Hz 밴드 게인은 {cap} dB 이하여야 합니다.")
+        self.eq_bands = ordered
+
+        # 3) Speaker-safe volume ceilings.
+        diag = self.diagnostics
+        speaker_max = SPEAKER_SAFE_MAX[diag.speaker_class]
+        if diag.safe_max_volume > speaker_max:
+            raise ValueError(f"safe_max_volume은 {diag.speaker_class} 스피커 기준 {speaker_max} 이하여야 합니다.")
+        if self.recommended.master_volume > diag.safe_max_volume:
+            raise ValueError("추천 마스터 볼륨은 safe_max_volume 이하여야 합니다.")
+
+        # 4) Dual-device (Mode B) profiles always carry the full leakage/STI report.
+        if self.mode == "dual" and (
+            diag.leakage_type is None or diag.estimated_sti_before is None or diag.estimated_sti_after is None
+        ):
+            raise ValueError("듀얼 기기(Mode B) 프로필에는 leakage_type 및 STI 진단 값이 필요합니다.")
+
+        # 5) Never trust a client-supplied grade: derive it from the post-calibration STI (or null).
+        if diag.estimated_sti_after is not None:
+            diag.privacy_grade = sti_to_privacy_grade(diag.estimated_sti_after)
+        else:
+            diag.privacy_grade = None
+
+        # 6) Serialized size cap.
+        encoded = json.dumps(self.model_dump(mode="json"), separators=(",", ":")).encode("utf-8")
+        if len(encoded) > CALIBRATION_MAX_BYTES:
+            raise ValueError(f"보정 프로필은 {CALIBRATION_MAX_BYTES}바이트 이하여야 합니다.")
+        return self
+
+
+class RoomCalibrationSaveRequest(_StrictModel):
+    profile: RoomCalibrationProfileDto
+    apply_recommended: StrictBool = False
+    # Live WS session this save completes (if any); a mismatch aborts the other in-flight session.
+    session_id: str | None = Field(default=None, max_length=128)
+
+
+class CalibrationToggleRequest(_StrictModel):
+    enabled: StrictBool

@@ -65,6 +65,18 @@ const DELAY_RESET_STEP = 48; // 3 ms
 
 // ---- Calibration / settling --------------------------------------------------
 const CALIBRATION_FRAMES = Math.ceil(1.5 / FRAME_SEC); // 47
+/**
+ * Earliest calibration completion (0.5 s) when a Room-Calibration delay hint seeded the alignment
+ * AND a GCC-PHAT estimate made during calibration confirmed it (±HINT_AGREE_SAMPLES). Otherwise
+ * the full CALIBRATION_FRAMES run (wrong hint, e.g. AEC latency shift → corrected by GCC).
+ */
+const HINTED_CALIBRATION_FRAMES = Math.ceil(0.5 / FRAME_SEC);
+const HINT_AGREE_SAMPLES = Math.round(0.005 * SR); // ±5 ms
+/**
+ * Accepted delay-hint range (ms, exclusive). Kept local (== biquadMath DELAY_HINT_MAX_MS) so this
+ * module stays import-free for the voice_ai_benchmark transpile.
+ */
+const DELAY_HINT_MAX_MS = 300;
 const VOLUME_SETTLE_FRAMES = Math.ceil(0.5 / FRAME_SEC);
 const FAST_COUPLING_FRAMES = Math.ceil(1.5 / FRAME_SEC);
 
@@ -174,6 +186,15 @@ export class ComplexFft {
 export interface EchoSuppressorOptions {
   /** Override the GCC-PHAT PMR acceptance threshold (benchmark tuning). */
   gccPmrMin?: number;
+  /**
+   * Acoustic delay (ms, 0 < ms < 300) measured by Room Calibration AI. Seeds the alignment and
+   * shortens the initial calibration to 0.5 s. Omitted → behaviour identical to the unhinted path.
+   */
+  initialDelayMs?: number;
+}
+
+function isValidDelayHint(ms: number | null | undefined): ms is number {
+  return typeof ms === "number" && Number.isFinite(ms) && ms > 0 && ms < DELAY_HINT_MAX_MS;
 }
 
 export class EchoSuppressor {
@@ -196,6 +217,8 @@ export class EchoSuppressor {
   private pendingFar: number | null = null;
   private lastPmr = 0;
   private readonly gccPmrMin: number;
+  /** Room-calibration delay hint (ms) or null when unhinted. */
+  private delayHintMs: number | null = null;
 
   // ---- STFT / NLMS ----
   private readonly fft = new ComplexFft(WIN);
@@ -238,6 +261,10 @@ export class EchoSuppressor {
   // ---- calibration / settling ----
   private calibrating = true;
   private calLeft = CALIBRATION_FRAMES;
+  /** Frames elapsed in the current calibration run. */
+  private calElapsed = 0;
+  /** A calibration-time GCC estimate agreed with the seeded delay hint (allows early finish). */
+  private hintConfirmed = false;
   private settleLeft = 0;
   private fastCouplingLeft = FAST_COUPLING_FRAMES;
 
@@ -257,6 +284,9 @@ export class EchoSuppressor {
     this.gccPmrMin = options.gccPmrMin ?? GCC_PMR_MIN;
     for (let n = 0; n < WIN; n++) {
       this.win[n] = Math.sqrt(0.5 - 0.5 * Math.cos((2 * Math.PI * n) / WIN));
+    }
+    if (isValidDelayHint(options.initialDelayMs)) {
+      this.seedDelay(options.initialDelayMs);
     }
     this.result = {
       cleanPcm: this.clean,
@@ -279,6 +309,45 @@ export class EchoSuppressor {
 
   get isCalibrating(): boolean {
     return this.calibrating;
+  }
+
+  /**
+   * Seeds the alignment delay from an external measurement (Room Calibration AI). Valid hints
+   * (0 < ms < 300) set τ / dUsed immediately; GCC-PHAT keeps refining it afterwards. `null` clears
+   * the stored hint (current alignment is kept). Invalid numbers are ignored.
+   */
+  seedDelay(ms: number | null): void {
+    if (ms === null) {
+      this.delayHintMs = null;
+      return;
+    }
+    if (!isValidDelayHint(ms)) return;
+    this.delayHintMs = ms;
+    this.hintConfirmed = false; // a new hint must be re-confirmed before any early finish
+    this.tau = (ms * SR) / 1000;
+    this.hasDelay = true;
+    this.pendingFar = null;
+    const nextD = Math.max(0, Math.round(this.tau) - DELAY_MARGIN);
+    const step = Math.abs(nextD - this.dUsed);
+    if (step === 0) return;
+    // Same lead-band guard as applyDelay(): if the 4-tap subband NLMS already absorbs the new
+    // delay, keep the converged alignment (no reference shift under converged weights).
+    const lead = Math.round(this.tau) - this.dUsed;
+    if (lead >= DELAY_LEAD_MIN && lead <= DELAY_LEAD_MAX) return;
+    this.dUsed = nextD;
+    if (step >= DELAY_RESET_STEP) {
+      // Weights were converged for the old alignment: restart them and re-converge quickly.
+      this.resetAdaptiveFilter();
+      this.fastCouplingLeft = Math.max(this.fastCouplingLeft, FAST_COUPLING_FRAMES);
+      if (!this.calibrating) this.settleLeft = Math.max(this.settleLeft, FAST_COUPLING_FRAMES);
+    }
+  }
+
+  private beginCalibration(): void {
+    this.calibrating = true;
+    this.calLeft = CALIBRATION_FRAMES;
+    this.calElapsed = 0;
+    this.hintConfirmed = false;
   }
 
   /** Full reset (new session). */
@@ -310,19 +379,21 @@ export class EchoSuppressor {
     this.lastExcessDb = 0;
     this.clean.fill(0);
     this.dref.fill(0);
-    this.calibrating = true;
-    this.calLeft = CALIBRATION_FRAMES;
+    this.beginCalibration();
     this.settleLeft = 0;
     this.fastCouplingLeft = FAST_COUPLING_FRAMES;
+    if (this.delayHintMs !== null) {
+      this.seedDelay(this.delayHintMs);
+    }
   }
 
   /**
-   * Re-run the 1.5 s calibration (device change / user request). Delay, NLMS weights, coupling and
-   * floor are kept as priors and only re-converge, so nothing jumps and no boost spike can occur.
+   * Re-run the 1.5 s calibration (≥ 0.5 s once GCC confirms a delay hint) (device change / user request). Delay,
+   * NLMS weights, coupling and floor are kept as priors and only re-converge, so nothing jumps and
+   * no boost spike can occur.
    */
   recalibrate(): void {
-    this.calibrating = true;
-    this.calLeft = CALIBRATION_FRAMES;
+    this.beginCalibration();
     this.fastCouplingLeft = FAST_COUPLING_FRAMES;
     this.pendingFar = null;
     this.resetGcc();
@@ -631,7 +702,9 @@ export class EchoSuppressor {
     const wasCalibrating = this.calibrating;
     if (this.calibrating) {
       this.calLeft--;
-      if (this.calLeft <= 0) {
+      this.calElapsed++;
+      const confirmedEarly = this.hintConfirmed && this.calElapsed >= HINTED_CALIBRATION_FRAMES;
+      if (this.calLeft <= 0 || confirmedEarly) {
         this.finishCalibrationEstimate();
         this.calibrating = false;
       }
@@ -679,7 +752,15 @@ export class EchoSuppressor {
         this.accumulateGcc(mic, T);
         if (this.accFrames >= GCC_MIN_FRAMES_CAL && this.accFrames % GCC_CAL_ESTIMATE_EVERY === 0) {
           const est = this.estimateGcc();
-          if (est) this.applyDelay(est.tau, est.pmr, true);
+          if (est) {
+            if (
+              this.delayHintMs !== null &&
+              Math.abs(est.tau - (this.delayHintMs * SR) / 1000) <= HINT_AGREE_SAMPLES
+            ) {
+              this.hintConfirmed = true;
+            }
+            this.applyDelay(est.tau, est.pmr, true);
+          }
         }
       }
       return;

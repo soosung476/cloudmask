@@ -6,6 +6,15 @@ import QRCode from "qrcode";
 import { Mic, MicOff, Pause, Play, RefreshCw, ShieldCheck, Volume2, Wifi, WifiOff, X } from "lucide-react";
 import { CloudMaskEngine, type EngineFftState, type SensorEngineMode } from "@/audio/CloudMaskEngine";
 import type { PianoNoteEvent } from "@/audio/PianoGenerator";
+// Type-only: the calibrator chunk is loaded with import() only when staff starts a session.
+import type { RoomCalibrator, RoomCalibratorCallbacks } from "@/audio/calibration/RoomCalibrator";
+import type { PreferenceTuneState } from "@/audio/calibration/types";
+import {
+  KioskCalibrationBanner,
+  KioskCalibrationPanelSection,
+  type KioskCalPreviewMode,
+  type RemoteCalBannerState,
+} from "@/components/KioskCalibrationUi";
 import { FftBoostReadout, KioskAtmosphere } from "@/components/KioskLiveDisplays";
 import { LocaleSwitcher } from "@/components/LocaleSwitcher";
 import { api, ApiError, getApiBaseUrl } from "@/lib/api";
@@ -14,11 +23,16 @@ import { DEFAULT_TIMEZONE, findActiveSchedule } from "@/lib/schedule";
 import {
   resolveIsDark,
   SPACE_ORDER,
+  type CalibrationErrorCode,
+  type CalibrationMode,
+  type CalibrationStage,
   type Clinic,
   type EngineAudioState,
   type KioskAudioState,
   type KioskBootstrapPayload,
+  type KioskOutgoingMessage,
   type KioskServerMessage,
+  type PreferenceFeedback,
   type Schedule,
   type ThemeOverride,
   type Zone,
@@ -35,6 +49,19 @@ const LONG_PRESS_MS = 3000;
 const LONG_PRESS_MOVE_TOLERANCE_PX = 24;
 const CORNER_DOUBLE_TAP_MS = 450;
 const PANEL_IDLE_CLOSE_MS = 60000;
+/** Keeps the staff panel open while a standalone calibration runs (well under PANEL_IDLE_CLOSE_MS). */
+const PANEL_CAL_KEEPALIVE_MS = 15000;
+/** How long the remote-session end notice (cancelled / error) stays before auto-dismissing. */
+const CAL_END_NOTICE_MS = 8000;
+const CAL_TOAST_MS = 4000;
+const CAL_DETAIL_MAX = 240;
+/** Kiosk approval banner auto-expires just before the server's 120 s session TTL. */
+const APPROVAL_BANNER_TTL_MS = 115_000;
+
+/** Machine-friendly reason for a calibrator-initiated cancel (not a staff tap). */
+function calibratorCancelDetail(): string {
+  return typeof document !== "undefined" && document.visibilityState === "hidden" ? "kiosk_hidden" : "kiosk_cancelled";
+}
 
 /** The legally/ethically mandatory seal is always shown in Korean, whatever the UI language. */
 const SEAL_KO = getMessages("ko");
@@ -81,6 +108,43 @@ function fftStateToStatus(state: EngineFftState): boolean | null {
   if (state === "active") return true;
   if (state === "starting") return null;
   return false;
+}
+
+/** Remote (/app-initiated) calibration session; object identity doubles as the session token. */
+interface RemoteCalibrationSession {
+  sessionId: string;
+  mode: CalibrationMode;
+  phase: "awaiting_confirm" | "running" | "preview";
+  draftCalibratedAt?: string;
+  /** Server ended the session (or it was committed): never echo status back to the server. */
+  serverAborted?: boolean;
+}
+
+interface CalTuneUi {
+  round: number;
+  maxRounds: number;
+  done: boolean;
+}
+
+const INITIAL_CAL_TUNE: CalTuneUi = { round: 0, maxRounds: 0, done: false };
+
+function tuneUiFrom(state: PreferenceTuneState): CalTuneUi {
+  return { round: state.round, maxRounds: state.maxRounds, done: state.done };
+}
+
+/** RoomCalibrator reports 0..1; the backend relay requires an integer 0..100. */
+function toProgressInt(progress0to1: number): number {
+  const p = Number.isFinite(progress0to1) ? progress0to1 : 0;
+  return Math.round(Math.max(0, Math.min(1, p)) * 100);
+}
+
+/** True when `saved` is the same calibration run as `draft` (or a newer one). */
+function isSameOrNewerCalibration(saved: string | undefined, draft: string | undefined): boolean {
+  if (!saved || !draft) return false;
+  if (saved === draft) return true;
+  const s = Date.parse(saved);
+  const d = Date.parse(draft);
+  return Number.isFinite(s) && Number.isFinite(d) && s >= d;
 }
 
 const DEFAULT_PREVIEW_ZONE: Zone = {
@@ -188,10 +252,42 @@ export default function KioskPage() {
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [panelActivity, setPanelActivity] = useState(0);
 
+  /* ---- Room calibration (remote session or standalone staff-panel run; never both) ---- */
+  const calibratorRef = useRef<RoomCalibrator | null>(null);
+  const remoteSessionRef = useRef<RemoteCalibrationSession | null>(null);
+  const standaloneActiveRef = useRef(false);
+  /** Bumped by every abort / new run so stale async continuations and callbacks bail out. */
+  const calGenRef = useRef(0);
+  /** Socket sender, filled in once useKioskSocket() has run (callbacks below are defined earlier). */
+  const sendRef = useRef<(msg: KioskOutgoingMessage) => boolean>(() => false);
+
+  const [calStage, setCalStage] = useState<CalibrationStage | null>(null);
+  /** 0..100 */
+  const [calProgress, setCalProgress] = useState(0);
+  /** True while the calibrator holds an open microphone stream (drives the honest seal). */
+  const [calMicOpen, setCalMicOpen] = useState(false);
+  const [calPreviewMode, setCalPreviewMode] = useState<KioskCalPreviewMode>("off");
+  const [calError, setCalError] = useState<CalibrationErrorCode | null>(null);
+  const [remoteBanner, setRemoteBanner] = useState<RemoteCalBannerState | null>(null);
+  const [calApproving, setCalApproving] = useState(false);
+  const [standaloneRunning, setStandaloneRunning] = useState(false);
+  const [standaloneStarting, setStandaloneStarting] = useState(false);
+  const [calTune, setCalTune] = useState<CalTuneUi>(INITIAL_CAL_TUNE);
+  const [calApplyRecommended, setCalApplyRecommended] = useState(true);
+  const [calToast, setCalToast] = useState<string | null>(null);
+  /**
+   * True while a paused zone (is_playing === false) is temporarily played so the calibration
+   * Before/After preview is audible. Ref = synchronous truth; state = drives the engine sync effect.
+   */
+  const previewAuditionStartedRef = useRef(false);
+  const [previewAudition, setPreviewAudition] = useState(false);
+  /** Auto-dismiss timer for the remote approval banner (APPROVAL_BANNER_TTL_MS). */
+  const approvalTimerRef = useRef<number | null>(null);
+
   // Latest values for callbacks that must stay referentially stable (socket, timers).
-  const latestRef = useRef({ viewState, zone, audioUnlocked, engineAudioState, fftStatus, isPreviewMode });
+  const latestRef = useRef({ viewState, zone, clinic, audioUnlocked, engineAudioState, fftStatus, isPreviewMode });
   useEffect(() => {
-    latestRef.current = { viewState, zone, audioUnlocked, engineAudioState, fftStatus, isPreviewMode };
+    latestRef.current = { viewState, zone, clinic, audioUnlocked, engineAudioState, fftStatus, isPreviewMode };
   });
 
   const longPressRef = useRef<{ timer: number; x: number; y: number } | null>(null);
@@ -216,7 +312,25 @@ export default function KioskPage() {
       setSensorMode(mode);
       setSensorModeReason(reason ?? null);
     });
+    const calRef = calibratorRef;
+    const sessionRef = remoteSessionRef;
+    const standaloneRef = standaloneActiveRef;
+    const genRef = calGenRef;
+    const auditionRef = previewAuditionStartedRef;
+    const bannerTimerRef = approvalTimerRef;
     return () => {
+      // Unmount: close the calibration mic BEFORE the engine goes away (abort() releases the
+      // stream synchronously; host restore on a disposed engine is a no-op).
+      if (bannerTimerRef.current !== null) window.clearTimeout(bannerTimerRef.current);
+      bannerTimerRef.current = null;
+      auditionRef.current = false;
+      const cal = calRef.current;
+      calRef.current = null;
+      if (sessionRef.current) sessionRef.current.serverAborted = true;
+      sessionRef.current = null;
+      standaloneRef.current = false;
+      genRef.current += 1;
+      if (cal) void cal.abort().catch(() => undefined);
       engine.setAudioStateListener(null);
       engine.setFftStateListener(null);
       engine.setSensorEngineModeListener(null);
@@ -230,6 +344,102 @@ export default function KioskPage() {
     setAudioUnlocked(false);
     setFftStatus(null);
   }, []);
+
+  /* ---------------- room calibration: shared teardown ---------------- */
+
+  const resetCalUi = useCallback(() => {
+    setCalStage(null);
+    setCalProgress(0);
+    setCalMicOpen(false);
+    setCalPreviewMode("off");
+    setCalError(null);
+    setCalApproving(false);
+    setStandaloneRunning(false);
+    setStandaloneStarting(false);
+    setCalTune(INITIAL_CAL_TUNE);
+  }, []);
+
+  const clearApprovalTimer = useCallback(() => {
+    if (approvalTimerRef.current !== null) window.clearTimeout(approvalTimerRef.current);
+    approvalTimerRef.current = null;
+  }, []);
+
+  /**
+   * Draft preview on a paused zone: temporarily play the zone sound (mic sensor OFF) so the
+   * Before/After A/B is audible. No-op when the zone is already playing.
+   */
+  const startPreviewAudition = useCallback(() => {
+    const engine = engineRef.current;
+    const z = latestRef.current.zone;
+    if (!engine || z.is_playing || previewAuditionStartedRef.current) return;
+    previewAuditionStartedRef.current = true;
+    setPreviewAudition(true);
+    void engine
+      .start({
+        spaceMode: z.space_mode,
+        maskingLevel: z.masking_level,
+        pianoDensity: z.piano_density,
+        masterVolume: z.master_volume,
+        fftEnabled: false, // never re-open the mic for the audition
+        isPlaying: true,
+      })
+      .catch(() => undefined);
+  }, []);
+
+  /**
+   * Leaving the draft preview: stop the temporary audition unless the zone is (now) playing.
+   * `zoneIsPlaying` overrides the latest known zone (e.g. the saved STATE_SYNC being applied).
+   */
+  const endPreviewAudition = useCallback((zoneIsPlaying?: boolean) => {
+    if (!previewAuditionStartedRef.current) return;
+    previewAuditionStartedRef.current = false;
+    setPreviewAudition(false);
+    const playing = zoneIsPlaying ?? latestRef.current.zone.is_playing;
+    if (!playing) engineRef.current?.stop();
+  }, []);
+
+  /**
+   * Stops any calibration (remote or standalone) at any stage: mic closed, preview reset to the
+   * saved profile. With `notifyServer`, the active remote session is told it was cancelled here;
+   * otherwise the session is marked server-aborted so the calibrator's own "cancelled" status is
+   * never echoed back.
+   */
+  const abortCalibratorInternal = useCallback(
+    async ({ notifyServer, detail = "kiosk_cancelled" }: { notifyServer: boolean; detail?: string }) => {
+      calGenRef.current += 1;
+      clearApprovalTimer();
+      const cal = calibratorRef.current;
+      const session = remoteSessionRef.current;
+      calibratorRef.current = null;
+      remoteSessionRef.current = null;
+      standaloneActiveRef.current = false;
+      endPreviewAudition();
+      if (session) {
+        if (notifyServer && !session.serverAborted) {
+          sendRef.current({
+            type: "CALIBRATION_STATUS",
+            session_id: session.sessionId,
+            stage: "cancelled",
+            progress: 0,
+            detail,
+          });
+        }
+        session.serverAborted = true;
+      }
+      setRemoteBanner(null);
+      resetCalUi();
+      if (cal) {
+        try {
+          await cal.abort();
+        } catch {
+          // teardown never rejects in practice; the mic is already released synchronously
+        }
+      }
+      // Only reset the preview if no newer session took over meanwhile.
+      if (!calibratorRef.current) engineRef.current?.setCalibrationPreview("off", 0.3);
+    },
+    [clearApprovalTimer, endPreviewAudition, resetCalUi]
+  );
 
   /* ---------------- server state application ---------------- */
 
@@ -286,6 +496,8 @@ export default function KioskPage() {
     writeStorage(LAST_SCHEDULE_KEY, null);
     activeFiringRef.current = null;
     reconciledRef.current = null;
+    // Unpaired / revoked: close any calibration mic immediately (the socket is gone, no echo).
+    void abortCalibratorInternal({ notifyServer: false });
     stopAudio();
     setSocketReplaced(false);
     setDeviceToken(null);
@@ -297,7 +509,7 @@ export default function KioskPage() {
     setSchedules([]);
     showPairing({ code: null, expiresAt: null });
     void registerNewDevice();
-  }, [registerNewDevice, setResetConfirmOpen, setZone, showPairing, stopAudio]);
+  }, [abortCalibratorInternal, registerNewDevice, setResetConfirmOpen, setZone, showPairing, stopAudio]);
 
   const applyBootstrap = useCallback(
     (boot: KioskBootstrapPayload) => {
@@ -308,6 +520,7 @@ export default function KioskPage() {
       // Valid token but no longer paired (e.g. unpaired while we were offline).
       const wasActive = latestRef.current.viewState === "active" && !latestRef.current.isPreviewMode;
       if (wasActive) {
+        void abortCalibratorInternal({ notifyServer: false });
         stopAudio();
         writeStorage(CACHED_BOOTSTRAP_KEY, null);
         writeStorage(LAST_SCHEDULE_KEY, null);
@@ -320,7 +533,7 @@ export default function KioskPage() {
       if (latestRef.current.isPreviewMode) setPairing(info);
       else showPairing(info);
     },
-    [applyPairedState, setZone, showPairing, stopAudio]
+    [abortCalibratorInternal, applyPairedState, setZone, showPairing, stopAudio]
   );
 
   /** One HTTP sync round. Network failures NEVER clear the device token. */
@@ -379,10 +592,154 @@ export default function KioskPage() {
 
   /* ---------------- realtime socket (independent of audio unlock) ---------------- */
 
+  /**
+   * PUT /zones/{id}/calibration with this session's id ends the session quietly on the server and
+   * pushes STATE_SYNC with the saved profile: commit the calibrator (stops its watchdog, disposes
+   * the Worker) and hand the sound over to the saved profile.
+   */
+  const commitRemoteIfSaved = useCallback((z: Zone) => {
+    const session = remoteSessionRef.current;
+    if (!session || session.phase !== "preview" || session.serverAborted) return;
+    const saved = z.calibration_enabled ? z.calibration_profile : null;
+    if (!saved || !isSameOrNewerCalibration(saved.calibrated_at, session.draftCalibratedAt)) return;
+    session.serverAborted = true; // commit() reports "applied": never echo it
+    calGenRef.current += 1;
+    clearApprovalTimer();
+    const cal = calibratorRef.current;
+    calibratorRef.current = null;
+    remoteSessionRef.current = null;
+    const committed = cal ? cal.commit() : null;
+    if (cal && !committed) void cal.abort().catch(() => undefined);
+    engineRef.current?.applyCalibration(saved);
+    // The saved STATE_SYNC decides playback: keep the audition sound only if it switched to playing.
+    endPreviewAudition(z.is_playing);
+    setRemoteBanner(null);
+    resetCalUi();
+  }, [clearApprovalTimer, endPreviewAudition, resetCalUi]);
+
+  /**
+   * Ends a remote session still awaiting staff approval (mic never touched): decline tap or
+   * banner auto-expiry. The cancel status is only sent if the socket can carry it.
+   */
+  const dismissAwaitingSession = useCallback(
+    (detail: "kiosk_declined" | "kiosk_expired") => {
+      const session = remoteSessionRef.current;
+      if (!session || session.phase !== "awaiting_confirm") return;
+      clearApprovalTimer();
+      if (!session.serverAborted) {
+        sendRef.current({
+          type: "CALIBRATION_STATUS",
+          session_id: session.sessionId,
+          stage: "cancelled",
+          progress: 0,
+          detail,
+        });
+      }
+      session.serverAborted = true;
+      remoteSessionRef.current = null;
+      calGenRef.current += 1;
+      setRemoteBanner(null);
+      resetCalUi();
+    },
+    [clearApprovalTimer, resetCalUi]
+  );
+
+  const handleCalibrationMessage = useCallback(
+    (msg: KioskServerMessage) => {
+      const engine = engineRef.current;
+      switch (msg.type) {
+        case "CALIBRATION_START": {
+          if (calibratorRef.current || remoteSessionRef.current || standaloneActiveRef.current) {
+            // A newer request supersedes whatever was running (the server already ended it).
+            void abortCalibratorInternal({ notifyServer: false });
+          }
+          // NEVER open the mic here: staff must approve on the kiosk screen first.
+          const session: RemoteCalibrationSession = {
+            sessionId: msg.session_id,
+            mode: msg.mode,
+            phase: "awaiting_confirm",
+          };
+          remoteSessionRef.current = session;
+          setRemoteBanner({ sessionId: msg.session_id, mode: msg.mode, phase: "awaiting_confirm" });
+          setCalStage("awaiting_mic");
+          setCalProgress(0);
+          setCalError(null);
+          const sent = sendRef.current({
+            type: "CALIBRATION_STATUS",
+            session_id: msg.session_id,
+            stage: "awaiting_mic",
+            progress: 0,
+            detail: "awaiting_staff_confirm",
+          });
+          if (!sent) {
+            // No controller can see or drive this session: drop it before staff could approve.
+            void abortCalibratorInternal({ notifyServer: false });
+            return;
+          }
+          clearApprovalTimer();
+          approvalTimerRef.current = window.setTimeout(() => {
+            approvalTimerRef.current = null;
+            if (remoteSessionRef.current === session) dismissAwaitingSession("kiosk_expired");
+          }, APPROVAL_BANNER_TTL_MS);
+          return;
+        }
+        case "CALIBRATION_START_LEAKAGE": {
+          const session = remoteSessionRef.current;
+          if (!session || session.sessionId !== msg.session_id || session.serverAborted) return;
+          calibratorRef.current?.startLeakageCapture();
+          return;
+        }
+        case "CALIBRATION_PREVIEW": {
+          const session = remoteSessionRef.current;
+          if (!session || session.sessionId !== msg.session_id || session.serverAborted || !engine) return;
+          // A/B only once the draft exists: never touch the sound mid-measurement.
+          if (session.phase !== "preview") return;
+          const cal = calibratorRef.current;
+          if (msg.profile === "bypass") {
+            if (cal && cal.stage === "preview_ab_tuning") cal.preview("bypass"); // also renews the TTL
+            else engine.setCalibrationPreview("bypass", 0.4);
+            setCalPreviewMode("bypass");
+          } else if (msg.profile === "off" || msg.profile === null) {
+            engine.setCalibrationPreview("off", 0.4);
+            setCalPreviewMode("off");
+          } else {
+            // Renew the calibrator's watchdog first, then render the remote's (possibly tuned)
+            // candidate on top — the calibrator's own draft must not win.
+            if (cal && cal.stage === "preview_ab_tuning") cal.preview("calibrated");
+            engine.setCalibrationPreview(msg.profile, 0.4);
+            setCalPreviewMode("calibrated");
+          }
+          return;
+        }
+        case "CALIBRATION_ABORT": {
+          const session = remoteSessionRef.current;
+          if (!session || session.sessionId !== msg.session_id) return;
+          // Mark first so the calibrator's "cancelled" status is not echoed to the server.
+          session.serverAborted = true;
+          void abortCalibratorInternal({ notifyServer: false });
+          return;
+        }
+        default:
+          return;
+      }
+    },
+    [abortCalibratorInternal, clearApprovalTimer, dismissAwaitingSession]
+  );
+
   const onSocketMessage = useCallback(
     (msg: KioskServerMessage) => {
+      if (
+        msg.type === "CALIBRATION_START" ||
+        msg.type === "CALIBRATION_START_LEAKAGE" ||
+        msg.type === "CALIBRATION_PREVIEW" ||
+        msg.type === "CALIBRATION_ABORT"
+      ) {
+        handleCalibrationMessage(msg);
+        return;
+      }
       if (msg.type === "STATE_SYNC" || msg.type === "PAIRING_COMPLETED") {
         setServerOffline(false);
+        if (msg.zone) commitRemoteIfSaved(msg.zone);
         if (msg.zone && msg.clinic) {
           applyPairedState(msg.zone, msg.clinic, Array.isArray(msg.schedules) ? msg.schedules : []);
           return;
@@ -394,7 +751,7 @@ export default function KioskPage() {
         setServerOffline(false);
       }
     },
-    [applyPairedState, reconcileServerZone, setZone]
+    [applyPairedState, commitRemoteIfSaved, handleCalibrationMessage, reconcileServerZone, setZone]
   );
 
   const getHeartbeat = useCallback((): KioskHeartbeatPayload => {
@@ -410,6 +767,7 @@ export default function KioskPage() {
   const {
     connected: wsConnected,
     sendHeartbeatNow,
+    sendMessage,
     reconnect: reconnectSocket,
   } = useKioskSocket({
     deviceToken,
@@ -418,6 +776,17 @@ export default function KioskPage() {
     onReplaced: handleSocketReplaced,
     getHeartbeat,
   });
+  useEffect(() => {
+    sendRef.current = sendMessage;
+  }, [sendMessage]);
+
+  // Socket dropped or taken over (4409): the remote controller can no longer see or stop this
+  // session, so end it now and release the microphone / preview immediately.
+  useEffect(() => {
+    if ((!wsConnected || socketReplaced) && remoteSessionRef.current) {
+      void abortCalibratorInternal({ notifyServer: false });
+    }
+  }, [wsConnected, socketReplaced, abortCalibratorInternal]);
 
   /** Explicit takeover after a 4409: the other tab/device is then the one that pauses. */
   const handleReconnectSocket = useCallback(() => {
@@ -456,6 +825,9 @@ export default function KioskPage() {
 
   /* ---------------- audio engine sync ---------------- */
 
+  // A paused zone temporarily played for the calibration A/B preview: keep it audible (never
+  // stop() it on an unrelated zone update) and keep the mic sensor closed while auditioning.
+  const auditionOnly = previewAudition && !zone.is_playing;
   useEffect(() => {
     const engine = engineRef.current;
     if (!audioUnlocked || !engine) return;
@@ -466,8 +838,8 @@ export default function KioskPage() {
         maskingLevel: zone.masking_level,
         pianoDensity: zone.piano_density,
         masterVolume: zone.master_volume,
-        fftEnabled: zone.fft_enabled,
-        isPlaying: zone.is_playing,
+        fftEnabled: zone.fft_enabled && !auditionOnly,
+        isPlaying: zone.is_playing || auditionOnly,
       })
       .then((res) => {
         // Mic state arrives via setFftStateListener (the permission prompt resolves asynchronously).
@@ -487,7 +859,19 @@ export default function KioskPage() {
     zone.master_volume,
     zone.fft_enabled,
     zone.is_playing,
+    auditionOnly,
   ]);
+
+  // Persisted room calibration → engine. Runs even before audio unlock: the engine stores it as
+  // pending and no-ops identical re-pushes. Restored from the offline cache on reboot like any other
+  // zone field. Held back while a calibration session owns the A/B preview (applyCalibration would
+  // end that preview); re-applied as soon as the preview is released.
+  const savedCalibration = zone.calibration_enabled && zone.calibration_profile ? zone.calibration_profile : null;
+  const calPreviewOwned = calPreviewMode !== "off";
+  useEffect(() => {
+    if (calPreviewOwned) return;
+    engineRef.current?.applyCalibration(savedCalibration);
+  }, [savedCalibration, calPreviewOwned]);
 
   // Push an immediate heartbeat whenever the reported audio status changes.
   const heartbeatSignature = useMemo(() => {
@@ -528,6 +912,363 @@ export default function KioskPage() {
     }
     setEngineAudioState(engine.getAudioState());
   }, []);
+
+  /* ---------------- room calibration: remote session (1-tap staff approval) ---------------- */
+
+  /** Remote session failed before the calibrator could report it (e.g. chunk load failure). */
+  const failRemoteSession = useCallback((session: RemoteCalibrationSession, code: CalibrationErrorCode) => {
+    if (remoteSessionRef.current !== session || session.serverAborted) return;
+    calGenRef.current += 1;
+    sendRef.current({
+      type: "CALIBRATION_STATUS",
+      session_id: session.sessionId,
+      stage: "error",
+      progress: 100,
+      detail: code,
+    });
+    session.serverAborted = true;
+    remoteSessionRef.current = null;
+    calibratorRef.current = null;
+    setCalApproving(false);
+    setCalStage("error");
+    setCalError(code);
+    setCalMicOpen(false);
+    setCalPreviewMode("off");
+    setRemoteBanner((b) => (b && b.sessionId === session.sessionId ? { ...b, phase: "ended" } : b));
+  }, []);
+
+  /** Staff tapped "시작" on the kiosk banner: only now may the microphone open. */
+  const handleCalibrationApprove = useCallback(async () => {
+    const session = remoteSessionRef.current;
+    const engine = engineRef.current;
+    if (!session || session.phase !== "awaiting_confirm" || session.serverAborted || !engine) return;
+    if (calibratorRef.current) return; // defensive: CALIBRATION_START already aborted any run
+    const gen = ++calGenRef.current;
+    const sessionId = session.sessionId;
+    const live = () => calGenRef.current === gen && remoteSessionRef.current === session && !session.serverAborted;
+
+    session.phase = "running";
+    clearApprovalTimer();
+    setCalApproving(true);
+    setCalError(null);
+    setRemoteBanner({ sessionId, mode: session.mode, phase: "running" });
+
+    // Inside the tap gesture: unlock (or resume an OS-suspended) audio so probes and the
+    // post-calibration preview are audible.
+    if (!latestRef.current.audioUnlocked || engine.getAudioState() !== "running") await handleUnlockAudio();
+    if (!live()) return;
+
+    /** No controller is listening any more: never keep capturing / previewing on our own. */
+    const abortUnreachable = () => {
+      if (live()) void abortCalibratorInternal({ notifyServer: false });
+    };
+
+    let RoomCalibratorCtor: typeof RoomCalibrator;
+    try {
+      ({ RoomCalibrator: RoomCalibratorCtor } = await import("@/audio/calibration/RoomCalibrator"));
+    } catch {
+      failRemoteSession(session, "WORKER_FAIL");
+      return;
+    }
+    if (!live()) return;
+
+    let cal: RoomCalibrator | null = null;
+    /** Terminal stage reported by the calibrator (onStatus runs before onError on teardown). */
+    let terminalStage: "cancelled" | "error" | null = null;
+    let lastProgress = 0;
+    /** Progress ticks every 250 ms: skip relaying frames identical to the previous one. */
+    let lastStatusKey = "";
+    const callbacks: RoomCalibratorCallbacks = {
+      onStatus(stage, progress0to1, detail) {
+        if (!live() || calibratorRef.current !== cal) return;
+        const progress = toProgressInt(progress0to1);
+        lastProgress = progress;
+        setCalStage(stage);
+        setCalProgress(progress);
+        setCalMicOpen(Boolean(cal?.isMicActive));
+        if (stage === "cancelled" || stage === "error") {
+          terminalStage = stage;
+          remoteSessionRef.current = null;
+          calibratorRef.current = null;
+          endPreviewAudition();
+          setCalApproving(false);
+          setCalMicOpen(false);
+          setCalPreviewMode("off");
+          setRemoteBanner((b) => (b && b.sessionId === sessionId ? { ...b, phase: "ended" } : b));
+          // "error" is relayed by onError with the machine-readable CalibrationErrorCode.
+          if (stage === "cancelled") {
+            sendRef.current({
+              type: "CALIBRATION_STATUS",
+              session_id: sessionId,
+              stage: "cancelled",
+              progress,
+              detail: calibratorCancelDetail(),
+            });
+            session.serverAborted = true;
+          }
+          return;
+        }
+        const statusKey = `${stage}|${progress}|${detail ?? ""}`;
+        if (stage !== "idle" && statusKey !== lastStatusKey) {
+          lastStatusKey = statusKey;
+          const sent = sendRef.current({
+            type: "CALIBRATION_STATUS",
+            session_id: sessionId,
+            stage,
+            progress,
+            ...(detail ? { detail: detail.slice(0, CAL_DETAIL_MAX) } : {}),
+          });
+          if (!sent) abortUnreachable();
+        }
+      },
+      onDraftReady(profile) {
+        if (!live() || calibratorRef.current !== cal) return;
+        session.phase = "preview";
+        session.draftCalibratedAt = profile.calibrated_at;
+        setCalMicOpen(false);
+        setCalPreviewMode("calibrated");
+        setRemoteBanner((b) => (b && b.sessionId === sessionId ? { ...b, phase: "preview" } : b));
+        const sent = sendRef.current({ type: "CALIBRATION_RESULT", session_id: sessionId, draft_profile: profile });
+        if (!sent) {
+          abortUnreachable();
+          return;
+        }
+        startPreviewAudition();
+      },
+      onTuneUpdate() {
+        // Remote mode: the /app remote drives the A/B preview via CALIBRATION_PREVIEW.
+      },
+      onError(code) {
+        if (calGenRef.current !== gen) return;
+        if (terminalStage === null) {
+          // Non-terminal (e.g. a rejected tuning tap during preview): the session stays alive.
+          if (remoteSessionRef.current !== session || session.serverAborted) return;
+          setCalError(code);
+          return;
+        }
+        setCalError(code);
+        setCalMicOpen(false);
+        if (terminalStage !== "error" || session.serverAborted) return;
+        // Relay the exact CalibrationErrorCode so the remote can show a specific message.
+        sendRef.current({
+          type: "CALIBRATION_STATUS",
+          session_id: sessionId,
+          stage: "error",
+          progress: lastProgress || 100,
+          detail: code,
+        });
+        session.serverAborted = true;
+        if (remoteSessionRef.current === session) remoteSessionRef.current = null;
+      },
+    };
+    cal = new RoomCalibratorCtor(engine, callbacks);
+    calibratorRef.current = cal;
+    setCalApproving(false);
+    try {
+      await cal.start(session.mode, { clinicCategory: latestRef.current.clinic.category });
+    } catch {
+      // Only misuse throws (measurement failures go through onError/onStatus).
+      if (live() && calibratorRef.current === cal) {
+        calibratorRef.current = null;
+        void cal.abort().catch(() => undefined);
+        failRemoteSession(session, "WORKER_FAIL");
+      }
+    }
+  }, [
+    abortCalibratorInternal,
+    clearApprovalTimer,
+    endPreviewAudition,
+    failRemoteSession,
+    handleUnlockAudio,
+    startPreviewAudition,
+  ]);
+
+  /** Staff tapped "취소" on the approval banner: the mic was never touched. */
+  const handleCalibrationDecline = useCallback(() => {
+    dismissAwaitingSession("kiosk_declined");
+  }, [dismissAwaitingSession]);
+
+  /** Staff cancel on the running/preview banner: stop now and tell the remote. */
+  const handleRemoteCalibrationCancel = useCallback(() => {
+    void abortCalibratorInternal({ notifyServer: true, detail: "kiosk_cancelled" });
+  }, [abortCalibratorInternal]);
+
+  const dismissCalibrationNotice = useCallback(() => {
+    setRemoteBanner((b) => (b && b.phase === "ended" ? null : b));
+    if (!calibratorRef.current && !remoteSessionRef.current && !standaloneActiveRef.current) resetCalUi();
+  }, [resetCalUi]);
+
+  useEffect(() => {
+    if (remoteBanner?.phase !== "ended") return;
+    const id = window.setTimeout(dismissCalibrationNotice, CAL_END_NOTICE_MS);
+    return () => window.clearTimeout(id);
+  }, [remoteBanner, dismissCalibrationNotice]);
+
+  /* ---------------- room calibration: standalone (hidden staff panel, Mode A) ---------------- */
+
+  const handleStandaloneStart = useCallback(async () => {
+    if (remoteSessionRef.current || standaloneActiveRef.current) return;
+    const engine = engineRef.current;
+    if (!engine) return;
+    // Kick off the unlock / OS-suspend resume synchronously inside the tap gesture (iPad), before
+    // any await below; it is awaited after the run is set up.
+    const unlocking =
+      !latestRef.current.audioUnlocked || engine.getAudioState() !== "running" ? handleUnlockAudio() : null;
+    if (calibratorRef.current) await abortCalibratorInternal({ notifyServer: false });
+    const gen = ++calGenRef.current;
+    const live = () => calGenRef.current === gen && standaloneActiveRef.current;
+
+    standaloneActiveRef.current = true;
+    setRemoteBanner(null);
+    setStandaloneStarting(true);
+    setStandaloneRunning(false);
+    setCalStage(null);
+    setCalProgress(0);
+    setCalError(null);
+    setCalPreviewMode("off");
+    setCalTune(INITIAL_CAL_TUNE);
+    setCalToast(null);
+
+    const fail = (code: CalibrationErrorCode) => {
+      standaloneActiveRef.current = false;
+      calibratorRef.current = null;
+      setStandaloneStarting(false);
+      setStandaloneRunning(false);
+      setCalMicOpen(false);
+      setCalPreviewMode("off");
+      setCalStage("error");
+      setCalError(code);
+    };
+
+    if (unlocking) await unlocking;
+    if (!live()) return;
+
+    let RoomCalibratorCtor: typeof RoomCalibrator;
+    try {
+      ({ RoomCalibrator: RoomCalibratorCtor } = await import("@/audio/calibration/RoomCalibrator"));
+    } catch {
+      if (live()) fail("WORKER_FAIL");
+      return;
+    }
+    if (!live()) return;
+
+    let cal: RoomCalibrator | null = null;
+    const isCurrent = () => live() && calibratorRef.current === cal;
+    const callbacks: RoomCalibratorCallbacks = {
+      onStatus(stage, progress0to1) {
+        if (!isCurrent()) return;
+        setCalStage(stage);
+        setCalProgress(toProgressInt(progress0to1));
+        setCalMicOpen(Boolean(cal?.isMicActive));
+        if (stage === "cancelled" || stage === "error") {
+          standaloneActiveRef.current = false;
+          calibratorRef.current = null;
+          endPreviewAudition();
+          setStandaloneRunning(false);
+          setCalMicOpen(false);
+          setCalPreviewMode("off");
+        }
+      },
+      onDraftReady(_profile, tuneState) {
+        if (!isCurrent()) return;
+        setCalMicOpen(false);
+        setCalPreviewMode("calibrated");
+        setCalTune(tuneUiFrom(tuneState));
+        startPreviewAudition();
+      },
+      onTuneUpdate(tuneState) {
+        if (!isCurrent()) return;
+        setCalTune(tuneUiFrom(tuneState));
+      },
+      onError(code) {
+        // Terminal onStatus already cleared the active flag; a staff abort bumps the generation.
+        if (calGenRef.current !== gen) return;
+        setCalError(code);
+        setCalMicOpen(false);
+      },
+    };
+    cal = new RoomCalibratorCtor(engine, callbacks);
+    calibratorRef.current = cal;
+    setStandaloneStarting(false);
+    setStandaloneRunning(true);
+    try {
+      await cal.start("single", { clinicCategory: latestRef.current.clinic.category });
+    } catch {
+      if (isCurrent()) {
+        void cal.abort().catch(() => undefined);
+        fail("WORKER_FAIL");
+      }
+    }
+  }, [abortCalibratorInternal, endPreviewAudition, handleUnlockAudio, startPreviewAudition]);
+
+  const handleStandaloneAbort = useCallback(() => {
+    if (!standaloneActiveRef.current) return;
+    void abortCalibratorInternal({ notifyServer: false });
+  }, [abortCalibratorInternal]);
+
+  const handleStandalonePreview = useCallback((which: "calibrated" | "bypass") => {
+    const cal = calibratorRef.current;
+    if (!standaloneActiveRef.current || !cal || cal.stage !== "preview_ab_tuning") return;
+    cal.preview(which);
+    setCalPreviewMode(which);
+  }, []);
+
+  const handleStandaloneFeedback = useCallback((feedback: PreferenceFeedback) => {
+    const cal = calibratorRef.current;
+    if (!standaloneActiveRef.current || !cal) return;
+    cal.applyFeedback(feedback);
+  }, []);
+
+  const handleStandaloneResetTuning = useCallback(() => {
+    const cal = calibratorRef.current;
+    if (!standaloneActiveRef.current || !cal) return;
+    cal.resetTuning();
+  }, []);
+
+  /** Local-only apply: persisted through the cloudmask_kiosk_cached_state effect, not the server. */
+  const handleStandaloneApply = useCallback(() => {
+    const cal = calibratorRef.current;
+    if (!standaloneActiveRef.current || !cal) return;
+    standaloneActiveRef.current = false;
+    calibratorRef.current = null;
+    calGenRef.current += 1; // commit() reports "applied": ignore it
+    const committed = cal.commit();
+    endPreviewAudition();
+    if (!committed) {
+      void abortCalibratorInternal({ notifyServer: false });
+      void cal.abort().catch(() => undefined);
+      return;
+    }
+    const rec = calApplyRecommended ? committed.recommended : null;
+    setZone((prev) => ({
+      ...prev,
+      calibration_enabled: true,
+      calibration_profile: committed,
+      ...(rec
+        ? {
+            space_mode: rec.space_mode,
+            masking_level: rec.masking_level,
+            piano_density: rec.piano_density,
+            master_volume: rec.master_volume,
+          }
+        : {}),
+    }));
+    resetCalUi();
+    setCalToast(t.kiosk.calibration.panelAppliedToast);
+  }, [abortCalibratorInternal, calApplyRecommended, endPreviewAudition, resetCalUi, t]);
+
+  // Keep the staff panel open while a standalone run is in progress (60s idle auto-close).
+  useEffect(() => {
+    if (!controlsOpen || !(standaloneRunning || standaloneStarting)) return;
+    const id = window.setInterval(() => setPanelActivity((n) => n + 1), PANEL_CAL_KEEPALIVE_MS);
+    return () => window.clearInterval(id);
+  }, [controlsOpen, standaloneRunning, standaloneStarting]);
+
+  useEffect(() => {
+    if (!calToast) return;
+    const id = window.setTimeout(() => setCalToast(null), CAL_TOAST_MS);
+    return () => window.clearTimeout(id);
+  }, [calToast]);
 
   /* ---------------- offline-capable local schedule evaluator ---------------- */
 
@@ -710,6 +1451,8 @@ export default function KioskPage() {
   const closePanel = () => {
     setControlsOpen(false);
     setResetConfirmOpen(false);
+    // Never leave a standalone calibration (mic / unapplied preview) running without its controls.
+    if (standaloneActiveRef.current) void abortCalibratorInternal({ notifyServer: false });
   };
 
   const handleLocalTogglePlay = async () => {
@@ -922,23 +1665,66 @@ export default function KioskPage() {
   const audioSuspended =
     audioUnlocked && zone.is_playing && engineAudioState !== null && engineAudioState !== "running";
   const audible = audioUnlocked && zone.is_playing && !audioSuspended;
-  // Honest mic indicator: driven ONLY by whether a microphone stream is actually open, so the seal
-  // can never claim "no recording function" while the mic is live (and vice versa).
-  const micOpen = fftStatus === true;
+  // Honest mic indicator: driven ONLY by whether a microphone stream is actually open (sound
+  // sensor OR the calibration capture), so the seal can never claim "no recording function"
+  // while the mic is live (and vice versa).
+  const sensorMicOpen = fftStatus === true;
+  const micOpen = sensorMicOpen || calMicOpen;
   const fftDenied = zone.fft_enabled && fftStatus === false && audible;
-  // Patient-facing copy stays calm and engine-neutral (no "AI" / "음성 인식" wording).
-  const sealKo = micOpen ? SEAL_KO.privacySealFft : SEAL_KO.privacySealDefault;
+  // What the room actually hears right now: an A/B "before" preview is NOT room-tuned.
+  const isCalibratedDisplay =
+    calPreviewMode === "bypass"
+      ? false
+      : calPreviewMode === "calibrated"
+        ? true
+        : Boolean(zone.calibration_enabled && zone.calibration_profile);
+  // Patient-facing copy stays calm and engine-neutral (no "AI" / "측정" / grade wording).
+  const sealKo = isCalibratedDisplay
+    ? micOpen
+      ? SEAL_KO.privacySealCalibratedFft
+      : SEAL_KO.privacySealCalibrated
+    : micOpen
+      ? SEAL_KO.privacySealFft
+      : SEAL_KO.privacySealDefault;
   // Technical engine status: hidden staff panel only.
   const sensorModeLabel = !zone.fft_enabled
     ? null
-    : sensorMode === "ai" && micOpen
+    : sensorMode === "ai" && sensorMicOpen
       ? panel.sensorModeAi
-      : sensorMode === "fft-fallback" && micOpen
+      : sensorMode === "fft-fallback" && sensorMicOpen
         ? panel.sensorModeFallback
-        : micOpen
+        : sensorMicOpen
           ? panel.sensorModePreparing
           : null;
-  const sealSecondary = locale === "ko" ? null : micOpen ? a.sealSecondaryFft : a.sealSecondary;
+  const sealSecondary =
+    locale === "ko"
+      ? null
+      : isCalibratedDisplay
+        ? micOpen
+          ? a.sealSecondaryCalibratedFft
+          : a.sealSecondaryCalibrated
+        : micOpen
+          ? a.sealSecondaryFft
+          : a.sealSecondary;
+  const calCopy = t.kiosk.calibration;
+  const zoneCalibrated = Boolean(zone.calibration_enabled && zone.calibration_profile);
+  const calibrationBanner = remoteBanner ? (
+    <KioskCalibrationBanner
+      state={remoteBanner}
+      stage={calStage}
+      progress={calProgress}
+      errorCode={calError}
+      busy={calApproving}
+      micOpen={calMicOpen}
+      copy={calCopy}
+      cancelLabel={calCopy.bannerCancel}
+      dismissLabel={panel.close}
+      onApprove={() => void handleCalibrationApprove()}
+      onDecline={handleCalibrationDecline}
+      onCancel={handleRemoteCalibrationCancel}
+      onDismiss={dismissCalibrationNotice}
+    />
+  ) : null;
   // Don't repeat the mandatory seal when the clinic notice is just the default seal text.
   const customNotice = isDistinctNotice(clinic.custom_notice) ? clinic.custom_notice.trim() : null;
   const sliderClass = isDark ? "cm-slider-dark" : "cm-slider";
@@ -965,6 +1751,7 @@ export default function KioskPage() {
       </div>
       <div className="surface-grain pointer-events-none absolute inset-0" />
       {replacedBanner}
+      {calibrationBanner}
 
       <div className="relative z-10 flex h-full flex-col justify-between p-6 sm:p-10">
         <header className="flex items-start justify-between gap-4">
@@ -1030,7 +1817,7 @@ export default function KioskPage() {
               <span>MASK {zone.masking_level}%</span>
               <span aria-hidden="true">·</span>
               <span>PIANO {zone.piano_density}%</span>
-              {micOpen && audible && (
+              {sensorMicOpen && audible && (
                 <>
                   <span aria-hidden="true">·</span>
                   <FftBoostReadout fftBus={fftBus} />
@@ -1237,6 +2024,32 @@ export default function KioskPage() {
                 {zone.fft_enabled ? t.common.on : t.common.off}
               </button>
             </div>
+
+            <KioskCalibrationPanelSection
+              copy={calCopy}
+              feedbackLabels={t.admin.calibration.feedback}
+              isCalibrated={zoneCalibrated}
+              remoteActive={remoteBanner !== null && remoteBanner.phase !== "ended"}
+              running={standaloneRunning}
+              starting={standaloneStarting}
+              stage={remoteBanner ? null : calStage}
+              progress={calProgress}
+              errorCode={calError}
+              previewMode={calPreviewMode}
+              tuneRound={calTune.round}
+              tuneMaxRounds={calTune.maxRounds}
+              tuneDone={calTune.done}
+              applyRecommended={calApplyRecommended}
+              toast={calToast}
+              offline={offline}
+              onStart={() => void handleStandaloneStart()}
+              onAbort={handleStandaloneAbort}
+              onPreview={handleStandalonePreview}
+              onFeedback={handleStandaloneFeedback}
+              onResetTuning={handleStandaloneResetTuning}
+              onApplyRecommendedChange={setCalApplyRecommended}
+              onApply={handleStandaloneApply}
+            />
 
             <div className="flex items-center justify-between gap-3 text-xs">
               <span className="opacity-75">{panel.language}</span>

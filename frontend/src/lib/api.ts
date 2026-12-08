@@ -1,6 +1,7 @@
 import type {
   AuthResponse,
   BillingCycle,
+  CalibrationSavePayload,
   Clinic,
   KioskBootstrapPayload,
   KioskRegisterResponse,
@@ -261,6 +262,32 @@ export const api = {
       token,
       body: JSON.stringify({ is_playing: isPlaying }),
     });
+  },
+
+  /* ---------- room calibration (docs/ROOM_CALIBRATION_AI_DESIGN.md §6.4) ---------- */
+  /** Commit a profile (previous one is kept as backup) and enable it; server broadcasts STATE_SYNC. */
+  saveCalibration(token: string, zoneId: string, body: CalibrationSavePayload) {
+    return request<Zone>(`/api/v1/zones/${zoneId}/calibration`, {
+      method: "PUT",
+      token,
+      body: JSON.stringify(body),
+    });
+  },
+  /** One-tap ON/OFF of the saved profile (enabling without a profile is rejected by the server). */
+  toggleCalibration(token: string, zoneId: string, enabled: boolean) {
+    return request<Zone>(`/api/v1/zones/${zoneId}/calibration/toggle`, {
+      method: "PATCH",
+      token,
+      body: JSON.stringify({ enabled }),
+    });
+  },
+  /** Swap the current profile with the stored backup. */
+  rollbackCalibration(token: string, zoneId: string) {
+    return request<Zone>(`/api/v1/zones/${zoneId}/calibration/rollback`, { method: "POST", token });
+  },
+  /** Delete the profile (back to stock presets) and disable calibration. */
+  resetCalibration(token: string, zoneId: string) {
+    return request<Zone>(`/api/v1/zones/${zoneId}/calibration`, { method: "DELETE", token });
   },
 
   /* ---------- kiosks ---------- */

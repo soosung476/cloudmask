@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getWsBaseUrl } from "./api";
-import type { KioskHeartbeatMessage, KioskServerMessage } from "./types";
+import type { KioskHeartbeatMessage, KioskOutgoingMessage, KioskServerMessage } from "./types";
 
 /** Reconnect delays: 1s → 2s → 5s → 15s (then stays at 15s). */
 export const RECONNECT_DELAYS_MS = [1000, 2000, 5000, 15000] as const;
@@ -233,6 +233,21 @@ export function useKioskSocket({ deviceToken, onMessage, onRevoked, onReplaced, 
     }
   }, []);
 
+  /**
+   * Send a kiosk → server message (e.g. CALIBRATION_STATUS / CALIBRATION_RESULT). Returns `true`
+   * only when the frame was handed to an open socket; callers must not assume delivery otherwise.
+   */
+  const sendMessage = useCallback((payload: KioskOutgoingMessage): boolean => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      ws.send(JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
   const connected = Boolean(deviceToken) && connection.token === deviceToken && connection.open;
-  return { connected, sendHeartbeatNow, reconnect };
+  return { connected, sendHeartbeatNow, sendMessage, reconnect };
 }

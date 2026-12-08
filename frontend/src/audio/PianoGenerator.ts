@@ -422,23 +422,48 @@ export function buildSpaceReverbIR(
   return ir;
 }
 
-const contextReverbCache = new WeakMap<BaseAudioContext, Map<SpaceMode, AudioBuffer>>();
+const contextReverbCache = new WeakMap<BaseAudioContext, Map<string, AudioBuffer>>();
 
-/** Returns the cached per-mode synthetic room IR for this context (built lazily once). */
-export function getSpaceReverbIR(ctx: BaseAudioContext, mode: SpaceMode): AudioBuffer {
+/** Room-calibration RT60 scale bounds (docs/ROOM_CALIBRATION_AI_DESIGN.md §5.2). */
+const ROOM_RT60_SCALE_MIN = 0.55;
+const ROOM_RT60_SCALE_MAX = 1.0;
+const ROOM_WET_SCALE_MIN = 0.45;
+const ROOM_WET_SCALE_MAX = 1.0;
+
+function clampFinite(v: number, lo: number, hi: number, fallback: number): number {
+  const x = Number.isFinite(v) ? v : fallback;
+  return x < lo ? lo : x > hi ? hi : x;
+}
+
+/** Quantizes an RT60 scale to 0.05 steps inside [0.55, 1.0] (bounded IR cache size). */
+function quantizeRt60Scale(rt60Scale: number): number {
+  return Math.round(clampFinite(rt60Scale, ROOM_RT60_SCALE_MIN, ROOM_RT60_SCALE_MAX, 1.0) * 20) / 20;
+}
+
+function reverbKey(mode: SpaceMode, q: number): string {
+  return `${mode}:${q.toFixed(2)}`;
+}
+
+/**
+ * Returns the cached per-mode synthetic room IR for this context (built lazily once per
+ * mode × quantized RT60 scale). `rt60Scale` defaults to 1.0 → stock IR.
+ */
+export function getSpaceReverbIR(ctx: BaseAudioContext, mode: SpaceMode, rt60Scale = 1.0): AudioBuffer {
+  const q = quantizeRt60Scale(rt60Scale);
+  const key = reverbKey(mode, q);
   let perCtx = contextReverbCache.get(ctx);
   if (!perCtx) {
     perCtx = new Map();
     contextReverbCache.set(ctx, perCtx);
   }
-  let ir = perCtx.get(mode);
+  let ir = perCtx.get(key);
   if (!ir) {
     const cfg = HARMONIC_CONFIGS[mode];
-    ir = buildSpaceReverbIR(ctx, cfg.rt60, {
+    ir = buildSpaceReverbIR(ctx, cfg.rt60 * q, {
       damping: cfg.reverbDamping,
       preDelaySec: cfg.preDelaySec,
     });
-    perCtx.set(mode, ir);
+    perCtx.set(key, ir);
   }
   return ir;
 }
@@ -516,7 +541,8 @@ export function triggerGrandPianoSampleVoice(
 }
 
 interface ReverbSlot {
-  mode: SpaceMode;
+  /** `${mode}:${quantizedRt60Scale}` — same key → no-op, different key → crossfade. */
+  key: string;
   convolver: ConvolverNode;
   gain: GainNode;
 }
@@ -625,6 +651,14 @@ export class PianoGenerator {
   private wetGain: GainNode;
   private reverbSend: GainNode;
   private reverbSlot: ReverbSlot | null = null;
+  /**
+   * Superseded reverb slots still fading out (disconnected on timer or dispose). At most one:
+   * a matching fading slot is promoted back instead of allocating a new ConvolverNode.
+   */
+  private fadingReverbSlots: Array<{ slot: ReverbSlot; timer: number }> = [];
+  /** Room Calibration AI piano reverb scales (1.0 = stock). */
+  private roomWetScale = 1.0;
+  private roomRt60Scale = 1.0;
   private echoDelay: DelayNode;
   private echoFeedback: GainNode;
   private echoFilter: BiquadFilterNode;
@@ -886,6 +920,17 @@ export class PianoGenerator {
     param.setTargetAtTime(target, now, Math.max(0.08, rampSec / 3));
   }
 
+  /**
+   * Room Calibration AI: scales the reverb wet mix (∈ [0.45, 1.0]) and the synthetic room RT60
+   * (∈ [0.55, 1.0], 0.05-quantized IR cache) for reverberant rooms. Non-finite input → 1.0 (stock).
+   */
+  setRoomReverbScale(wetScale: number, rt60Scale: number, rampSeconds = 0.8): void {
+    if (this.disposed) return;
+    this.roomWetScale = clampFinite(wetScale, ROOM_WET_SCALE_MIN, ROOM_WET_SCALE_MAX, 1.0);
+    this.roomRt60Scale = clampFinite(rt60Scale, ROOM_RT60_SCALE_MIN, ROOM_RT60_SCALE_MAX, 1.0);
+    this.applySpaceRouting(this.mode, Number.isFinite(rampSeconds) ? Math.max(0, rampSeconds) : 0.8);
+  }
+
   /** Current masker-follow trim in dB (see setMaskerFollowDb). */
   getMaskerFollowDb(): number {
     return this.maskerFollowDb;
@@ -913,6 +958,11 @@ export class PianoGenerator {
       nodes.push(this.reverbSlot.convolver, this.reverbSlot.gain);
       this.reverbSlot = null;
     }
+    for (const { slot, timer } of this.fadingReverbSlots) {
+      window.clearTimeout(timer);
+      nodes.push(slot.convolver, slot.gain);
+    }
+    this.fadingReverbSlots = [];
     for (const node of nodes) {
       try {
         node.disconnect();
@@ -931,55 +981,87 @@ export class PianoGenerator {
     const cfg = HARMONIC_CONFIGS[mode];
     const now = this.ctx.currentTime;
     const tc = Math.max(0.05, ramp / 3);
-    this.wetGain.gain.setTargetAtTime(cfg.wetMix, now, tc);
-    this.dryGain.gain.setTargetAtTime(1 - cfg.wetMix * 0.4, now, tc);
+    const effectiveWet = cfg.wetMix * this.roomWetScale;
+    this.wetGain.gain.setTargetAtTime(effectiveWet, now, tc);
+    this.dryGain.gain.setTargetAtTime(1 - effectiveWet * 0.4, now, tc);
     this.echoFeedback.gain.setTargetAtTime(cfg.echoFeedback, now, tc);
     this.echoDelay.delayTime.setTargetAtTime(cfg.echoTimeSec, now, tc);
     this.switchReverb(mode, Math.max(0.3, ramp));
   }
 
   /**
-   * Crossfades to a fresh ConvolverNode carrying the cached per-mode IR. Swapping `buffer` on a live
-   * convolver glitches, so the old slot keeps ringing while fading out and is then disconnected.
+   * Crossfades to a fresh ConvolverNode carrying the cached per-mode (× room RT60 scale) IR.
+   * Swapping `buffer` on a live convolver glitches, so the old slot keeps ringing while fading out
+   * and is then disconnected. Rapid A/B toggling reuses a still-fading slot with the requested key
+   * (no new ConvolverNode), and at most one slot is ever fading at a time.
    */
   private switchReverb(mode: SpaceMode, rampSec: number): void {
-    if (this.disposed || this.reverbSlot?.mode === mode) return;
+    const q = quantizeRt60Scale(this.roomRt60Scale);
+    const key = reverbKey(mode, q);
+    if (this.disposed || this.reverbSlot?.key === key) return;
     const now = this.ctx.currentTime;
+    const tc = rampSec / 3;
 
-    const convolver = this.ctx.createConvolver();
-    convolver.buffer = getSpaceReverbIR(this.ctx, mode);
-    const gain = this.ctx.createGain();
-    const firstSlot = this.reverbSlot === null;
-    gain.gain.setValueAtTime(firstSlot ? 1 : 0, now);
-    this.reverbSend.connect(convolver);
-    convolver.connect(gain);
-    gain.connect(this.wetGain);
+    let next: ReverbSlot;
+    const revivedIdx = this.fadingReverbSlots.findIndex((f) => f.slot.key === key);
+    if (revivedIdx >= 0) {
+      // Promote the fading slot back: cancel its cleanup and ramp it up from its current level.
+      const [revived] = this.fadingReverbSlots.splice(revivedIdx, 1);
+      window.clearTimeout(revived.timer);
+      next = revived.slot;
+      next.gain.gain.cancelScheduledValues(now);
+      next.gain.gain.setValueAtTime(next.gain.gain.value, now);
+      next.gain.gain.setTargetAtTime(1, now, tc);
+    } else {
+      const convolver = this.ctx.createConvolver();
+      convolver.buffer = getSpaceReverbIR(this.ctx, mode, q);
+      const gain = this.ctx.createGain();
+      const firstSlot = this.reverbSlot === null;
+      gain.gain.setValueAtTime(firstSlot ? 1 : 0, now);
+      this.reverbSend.connect(convolver);
+      convolver.connect(gain);
+      gain.connect(this.wetGain);
+      next = { key, convolver, gain };
+      // Smooth crossfade between room characters (exponential approach is robust to rapid
+      // re-switching, unlike value curves which throw when overlapping in-flight automation)
+      if (!firstSlot) gain.gain.setTargetAtTime(1, now, tc);
+    }
 
     const old = this.reverbSlot;
-    this.reverbSlot = { mode, convolver, gain };
+    this.reverbSlot = next;
     if (!old) return;
 
-    // Smooth crossfade between room characters (exponential approach is robust to rapid re-switching,
-    // unlike value curves which throw when overlapping in-flight automation)
-    const tc = rampSec / 3;
-    gain.gain.setTargetAtTime(1, now, tc);
     old.gain.gain.cancelScheduledValues(now);
     old.gain.gain.setValueAtTime(old.gain.gain.value, now);
     old.gain.gain.setTargetAtTime(0, now, tc);
 
-    window.setTimeout(() => {
-      try {
-        this.reverbSend.disconnect(old.convolver);
-      } catch {
-        // Already disconnected
-      }
-      try {
-        old.convolver.disconnect();
-        old.gain.disconnect();
-      } catch {
-        // Already disconnected
-      }
+    // Cap concurrent fading slots to 1: drop the oldest immediately.
+    while (this.fadingReverbSlots.length >= 1) {
+      const oldest = this.fadingReverbSlots.shift()!;
+      window.clearTimeout(oldest.timer);
+      this.disconnectReverbSlot(oldest.slot);
+    }
+    const timer = window.setTimeout(() => {
+      const idx = this.fadingReverbSlots.findIndex((f) => f.slot === old);
+      if (idx < 0) return; // promoted back or already dropped
+      this.fadingReverbSlots.splice(idx, 1);
+      this.disconnectReverbSlot(old);
     }, rampSec * 1000 * 2 + 250);
+    this.fadingReverbSlots.push({ slot: old, timer });
+  }
+
+  private disconnectReverbSlot(slot: ReverbSlot): void {
+    try {
+      this.reverbSend.disconnect(slot.convolver);
+    } catch {
+      // Already disconnected
+    }
+    try {
+      slot.convolver.disconnect();
+      slot.gain.disconnect();
+    } catch {
+      // Already disconnected
+    }
   }
 
   private pickNextChordIndex(cfg: HarmonicSpaceConfig): number {

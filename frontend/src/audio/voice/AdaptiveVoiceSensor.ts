@@ -15,6 +15,7 @@
  * microphone permission never falls back: the sensor simply stays "off".
  */
 
+import { DELAY_HINT_MAX_MS } from "../biquadMath";
 import { LocalFftSensor } from "../LocalFftSensor";
 import type { MainToWorkerMessage, MainToWorkletMessage, SensorEngineMode, WorkerToMainMessage } from "./types";
 
@@ -142,6 +143,8 @@ export class AdaptiveVoiceSensor {
   /** Mic track lifecycle listeners (removed on stop / fallback handoff). */
   private trackListeners: { track: MediaStreamTrack; ended: () => void; unmute: () => void } | null = null;
   private disposed = false;
+  /** Room-calibration acoustic delay hint (ms, 0 < ms < 300) or null. */
+  private delayHintMs: number | null = null;
 
   constructor(
     ctx: AudioContext,
@@ -195,6 +198,19 @@ export class AdaptiveVoiceSensor {
     if (this.ai) {
       this.calibrating = true;
       this.postWorker(this.ai.worker, { type: "RECALIBRATE" });
+    }
+  }
+
+  /**
+   * Room Calibration AI measured acoustic delay (ms). Seeds the echo suppressor's alignment so
+   * Bluetooth speakers can finish calibration in 0.5 s (once GCC-PHAT confirms the hint) instead
+   * of 1.5 s. Invalid / out-of-range (≥ DELAY_HINT_MAX_MS) → null (cleared).
+   */
+  setDelayHint(ms: number | null): void {
+    this.delayHintMs =
+      typeof ms === "number" && Number.isFinite(ms) && ms > 0 && ms < DELAY_HINT_MAX_MS ? ms : null;
+    if (this.ai) {
+      this.postWorker(this.ai.worker, { type: "DELAY_HINT", delayMs: this.delayHintMs });
     }
   }
 
@@ -368,6 +384,7 @@ export class AdaptiveVoiceSensor {
       modelUrl: MODEL_URL,
       wasmBaseUrl: WASM_BASE_URL,
       sampleRate: ctx.sampleRate,
+      delayHintMs: this.delayHintMs ?? undefined,
     };
     worker.postMessage(init, [channel.port2]);
 

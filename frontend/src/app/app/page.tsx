@@ -10,9 +10,12 @@ import { format, useMessages } from "@/lib/i18n";
 import { saveSession, updateSessionToken, useAdminSession, useHydrated } from "@/lib/session";
 import type {
   AuthSession,
+  CalibrationSavePayload,
   Clinic,
   DeviceStatusMessage,
   PaymentLog,
+  RemoteCalibrationCommand,
+  RemoteCalibrationServerMessage,
   SpaceMode,
   Subscription,
   Zone,
@@ -22,6 +25,11 @@ import { RemoteCommandError, RemoteTransportError, useRemoteSocket } from "@/lib
 import { AuthScreen } from "./_components/AuthScreen";
 import { BillingTab } from "./_components/BillingTab";
 import { BrandingTab } from "./_components/BrandingTab";
+import {
+  CalibrationWizard,
+  type CalibrationListener,
+  type CalibrationWizardView,
+} from "./_components/CalibrationWizard";
 import { RemoteTab, type PatchMode } from "./_components/RemoteTab";
 import { SchedulesTab } from "./_components/SchedulesTab";
 import { errorMessage, type ShowToast, type ToastTone } from "./_components/shared";
@@ -209,6 +217,13 @@ interface ToastState {
   tone: ToastTone;
 }
 
+interface CalibrationTarget {
+  zoneId: string;
+  initialView: CalibrationWizardView;
+  /** Bumped on every open so re-opening always mounts a fresh wizard. */
+  seq: number;
+}
+
 /* ------------------------------------------------------------------ */
 /* Dashboard                                                           */
 /* ------------------------------------------------------------------ */
@@ -235,6 +250,7 @@ function Dashboard({
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
+  const [calibrationTarget, setCalibrationTarget] = useState<CalibrationTarget | null>(null);
 
   // Latest token/messages for long-lived callbacks (timers, socket handlers).
   const tokenRef = useRef(token);
@@ -363,7 +379,36 @@ function Dashboard({
 
   /* ---------------- realtime socket ---------------- */
 
-  const { connected, sendZoneCommand } = useRemoteSocket({
+  /** Calibration frames fan out to the open CalibrationWizard (which filters by session_id). */
+  const calibrationListenersRef = useRef(new Set<CalibrationListener>());
+  const sendCalibrationRef = useRef<(cmd: RemoteCalibrationCommand) => boolean>(() => false);
+
+  const subscribeCalibration = useCallback((listener: CalibrationListener) => {
+    const listeners = calibrationListenersRef.current;
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  }, []);
+
+  const handleCalibrationMessage = useCallback((msg: RemoteCalibrationServerMessage) => {
+    let claimed = false;
+    for (const l of [...calibrationListenersRef.current]) {
+      if (l.onMessage(msg)) claimed = true;
+    }
+    // A start reply nobody owns (wizard closed mid-request, or it reopened on another zone):
+    // CALIBRATION_STARTED only ever goes to the initiating socket, so release the kiosk mic.
+    if (!claimed && msg.type === "CALIBRATION_STARTED") {
+      sendCalibrationRef.current({ type: "CALIBRATION_ABORT", zone_id: msg.zone_id, session_id: msg.session_id });
+    }
+  }, []);
+
+  const handleCalibrationError = useCallback((err: RemoteCommandError) => {
+    // Never routed to onCommandError: a calibration refusal is not a zone-patch rollback.
+    for (const l of [...calibrationListenersRef.current]) l.onError(err);
+  }, []);
+
+  const { connected, sendZoneCommand, startCalibration, sendCalibrationCommand } = useRemoteSocket({
     token,
     onZoneSync: (zone) => mergeServerZones([zone]),
     onDeviceStatus: handleDeviceStatus,
@@ -371,10 +416,16 @@ function Dashboard({
       showToast(format(tRef.current.admin.remote.rolledBack, { detail: err.message }), "error");
       void fetchZones();
     },
+    onCalibrationMessage: handleCalibrationMessage,
+    onCalibrationError: handleCalibrationError,
     onUnauthorized: () => {
       void recoverAuth();
     },
   });
+
+  useEffect(() => {
+    sendCalibrationRef.current = sendCalibrationCommand;
+  }, [sendCalibrationCommand]);
 
   /* ---------------- initial workspace load ---------------- */
 
@@ -654,7 +705,92 @@ function Dashboard({
     [mergeServerZones, showToast]
   );
 
+  /* ---------------- room calibration (REST) ---------------- */
+
+  const handleToggleCalibration = useCallback(
+    async (zone: Zone, enabled: boolean): Promise<void> => {
+      const cal = tRef.current.admin.calibration;
+      try {
+        const updated = await api.toggleCalibration(tokenRef.current, zone.id, enabled);
+        mergeServerZones([updated]);
+        showToast(updated.calibration_enabled ? cal.toastEnabled : cal.toastDisabled);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) return;
+        showToast(errorMessage(err, cal.errorGeneric), "error");
+      }
+    },
+    [mergeServerZones, showToast]
+  );
+
+  const handleSaveCalibration = useCallback(
+    async (zoneId: string, payload: CalibrationSavePayload): Promise<boolean> => {
+      const cal = tRef.current.admin.calibration;
+      try {
+        const updated = await api.saveCalibration(tokenRef.current, zoneId, payload);
+        mergeServerZones([updated]);
+        showToast(cal.toastSaved);
+        return true;
+      } catch (err) {
+        if (!(err instanceof ApiError && err.status === 401)) {
+          showToast(errorMessage(err, cal.errorGeneric), "error");
+        }
+        return false;
+      }
+    },
+    [mergeServerZones, showToast]
+  );
+
+  const handleRollbackCalibration = useCallback(
+    async (zoneId: string): Promise<boolean> => {
+      const cal = tRef.current.admin.calibration;
+      try {
+        const updated = await api.rollbackCalibration(tokenRef.current, zoneId);
+        mergeServerZones([updated]);
+        showToast(cal.toastRolledBack);
+        return true;
+      } catch (err) {
+        if (!(err instanceof ApiError && err.status === 401)) {
+          showToast(errorMessage(err, cal.errorGeneric), "error");
+        }
+        return false;
+      }
+    },
+    [mergeServerZones, showToast]
+  );
+
+  const handleResetCalibration = useCallback(
+    async (zoneId: string): Promise<boolean> => {
+      const cal = tRef.current.admin.calibration;
+      try {
+        const updated = await api.resetCalibration(tokenRef.current, zoneId);
+        mergeServerZones([updated]);
+        showToast(cal.toastReset);
+        return true;
+      } catch (err) {
+        if (!(err instanceof ApiError && err.status === 401)) {
+          showToast(errorMessage(err, cal.errorGeneric), "error");
+        }
+        return false;
+      }
+    },
+    [mergeServerZones, showToast]
+  );
+
+  const calibrationSeqRef = useRef(0);
+  const openCalibration = useCallback((zoneId: string, initialView: CalibrationWizardView) => {
+    calibrationSeqRef.current += 1;
+    setCalibrationTarget({ zoneId, initialView, seq: calibrationSeqRef.current });
+  }, []);
+  const closeCalibration = useCallback(() => setCalibrationTarget(null), []);
+  const goBilling = useCallback(() => setTab("billing"), []);
+
   /* ---------------- render ---------------- */
+
+  // Always resolve the latest zone object (STATE_SYNC / DEVICE_STATUS keep it fresh); a deleted
+  // zone simply unmounts the wizard, whose cleanup aborts any live session.
+  const calibrationZone = calibrationTarget
+    ? zones.find((z) => z.id === calibrationTarget.zoneId) ?? null
+    : null;
 
   const h = t.admin.header;
   const banner = t.admin.banner;
@@ -828,6 +964,9 @@ function Dashboard({
                 onUnpair={handleUnpair}
                 onDelete={handleDelete}
                 onCreate={handleCreate}
+                onToggleCalibration={handleToggleCalibration}
+                onOpenCalibration={openCalibration}
+                onGoBilling={goBilling}
               />
             </div>
             <div role="tabpanel" id="panel-schedules" aria-labelledby="tab-schedules" hidden={tab !== "schedules"}>
@@ -867,6 +1006,25 @@ function Dashboard({
           </>
         )}
       </main>
+
+      {calibrationTarget && calibrationZone && (
+        <CalibrationWizard
+          key={`${calibrationTarget.zoneId}:${calibrationTarget.seq}`}
+          t={t}
+          zone={calibrationZone}
+          subscription={subscription}
+          initialView={calibrationTarget.initialView}
+          connected={connected}
+          startCalibration={startCalibration}
+          sendCalibrationCommand={sendCalibrationCommand}
+          subscribeCalibration={subscribeCalibration}
+          onSave={handleSaveCalibration}
+          onRollback={handleRollbackCalibration}
+          onReset={handleResetCalibration}
+          onClose={closeCalibration}
+          onGoBilling={goBilling}
+        />
+      )}
     </div>
   );
 }

@@ -4,6 +4,7 @@ Passing an effective `tier` applies plan gating to kiosk-facing payloads: featur
 clinic is not entitled to (FFT, schedules, custom branding) are stripped/ignored.
 """
 
+import copy
 from datetime import timedelta
 
 from sqlalchemy import select
@@ -50,6 +51,34 @@ def serialize_schedule(schedule: Schedule) -> ScheduleOut:
     )
 
 
+# Clinic-only (Mode B / detailed STI report) diagnostics hidden from tiers without `dual`.
+_DUAL_ONLY_DIAGNOSTICS: dict[str, object] = {
+    "leakage_type": None,
+    "estimated_sti_before": None,
+    "estimated_sti_after": None,
+    "privacy_grade": None,
+}
+
+
+def filter_calibration_profile(profile: dict | None, tier: str | None) -> dict | None:
+    """Plan-gate a stored calibration profile without mutating it.
+
+    Tiers lacking `room_calibration_dual` keep every DSP-relevant field (EQ, masker offsets,
+    piano reverb, preference axes, recommended, basic diagnostics) so kiosk playback is
+    identical; only the detailed leakage/STI report is stripped.
+    """
+    if profile is None:
+        return None
+    filtered = copy.deepcopy(profile)
+    if tier is None or get_plan_config(tier).room_calibration_dual:
+        return filtered
+    diagnostics = filtered.get("diagnostics")
+    if isinstance(diagnostics, dict):
+        diagnostics.update(_DUAL_ONLY_DIAGNOSTICS)
+        diagnostics["tips"] = []
+    return filtered
+
+
 def visible_schedules(zone: Zone, tier: str | None = None) -> list[ScheduleOut]:
     if tier is not None and not get_plan_config(tier).schedules:
         return []
@@ -93,6 +122,9 @@ def serialize_zone(zone: Zone, tier: str | None = None) -> ZoneOut:
         kiosk_fft_active=bool(live.fft_active) if live else False,
         schedules=visible_schedules(zone, tier),
         updated_at=as_utc(zone.updated_at),
+        calibration_enabled=bool(zone.calibration_enabled),
+        calibration_profile=filter_calibration_profile(zone.calibration_profile, tier),
+        has_calibration_backup=zone.calibration_backup is not None,
     )
 
 

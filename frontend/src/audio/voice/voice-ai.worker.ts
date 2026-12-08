@@ -255,6 +255,8 @@ const MAX_QUEUE = 4;
 
 function startWorker(scope: DedicatedWorkerGlobalScope): void {
   let pipeline: VoiceAiPipeline | null = null;
+  /** Latest room-calibration delay hint (survives an INIT that is still loading the detector). */
+  let delayHintMs: number | null = null;
   let framePort: MessagePort | null = null;
   const queue: Float32Array[] = [];
   /** The running pump loop (shutdown awaits it so no frame is mid-flight during dispose). */
@@ -398,9 +400,11 @@ function startWorker(scope: DedicatedWorkerGlobalScope): void {
 
   const handleInit = async (msg: Extract<MainToWorkerMessage, { type: "INIT" }>) => {
     if (stopped) return;
+    if (msg.delayHintMs !== undefined) delayHintMs = msg.delayHintMs;
     if (pipeline) {
       // Duplicate INIT after READY: keep the warm pipeline, adopt the newest frame port.
       initGen++;
+      if (msg.delayHintMs !== undefined) pipeline.echo.seedDelay(msg.delayHintMs);
       attachPort(msg.port);
       post({ type: "READY", detectorId: pipeline.detector.id, initMs: 0 });
       return;
@@ -439,7 +443,7 @@ function startWorker(scope: DedicatedWorkerGlobalScope): void {
       }
       return;
     }
-    pipeline = new VoiceAiPipeline(detector);
+    pipeline = new VoiceAiPipeline(detector, { echo: { initialDelayMs: delayHintMs ?? undefined } });
     attachPort(msg.port);
     post({ type: "READY", detectorId: detector.id, initMs: nowMs() - t0 });
   };
@@ -453,6 +457,10 @@ function startWorker(scope: DedicatedWorkerGlobalScope): void {
         break;
       case "RECALIBRATE":
         pipeline?.recalibrate();
+        break;
+      case "DELAY_HINT":
+        delayHintMs = msg.delayMs;
+        pipeline?.echo.seedDelay(msg.delayMs);
         break;
       case "VOLUME_CHANGE":
         pipeline?.notifyVolumeChange();

@@ -14,6 +14,7 @@ backend/uploads/*
 frontend/node_modules/
 frontend/.next/
 frontend/out/
+frontend/tests/e2e_artifacts/
 
 # Env & OS
 .env

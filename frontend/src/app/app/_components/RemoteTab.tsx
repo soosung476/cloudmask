@@ -2,14 +2,20 @@
 
 import { memo, useState } from "react";
 import Link from "next/link";
-import { Link2, Lock, Mic, MicOff, Pause, Play, Plus, Trash2, Unlink } from "lucide-react";
+import { AudioLines, FileText, Link2, Lock, Mic, MicOff, Pause, Play, Plus, RotateCcw, Trash2, Unlink } from "lucide-react";
 import { format } from "@/lib/i18n";
 import { SPACE_ORDER, type SpaceMode, type Subscription, type ThemeOverride, type Zone, type ZonePatch } from "@/lib/types";
+import type { CalibrationWizardView } from "./CalibrationWizard";
 import { hasFeature, INPUT_CLASS, LABEL_CLASS, SELECT_CLASS, type T } from "./shared";
 
 export type PatchMode = "throttle" | "immediate";
 
 interface RemoteTabProps {
+  /** One-tap ON/OFF of the saved Room Calibration profile (resolves once the server answered). */
+  onToggleCalibration: (zone: Zone, enabled: boolean) => Promise<void>;
+  /** Opens the calibration modal for a zone (fresh wizard or the saved report). */
+  onOpenCalibration: (zoneId: string, view: CalibrationWizardView) => void;
+  onGoBilling: () => void;
   t: T;
   zones: Zone[];
   subscription: Subscription | null;
@@ -35,6 +41,9 @@ export function RemoteTab({
   onUnpair,
   onDelete,
   onCreate,
+  onToggleCalibration,
+  onOpenCalibration,
+  onGoBilling,
 }: RemoteTabProps) {
   const r = t.admin.remote;
   const [pairTargetZoneId, setPairTargetZoneId] = useState("");
@@ -48,6 +57,7 @@ export function RemoteTab({
     : (zones.find((z) => !z.paired) ?? zones[0])?.id ?? "";
   const playingCount = zones.filter((z) => z.is_playing).length;
   const fftAllowed = hasFeature(subscription, "local_fft");
+  const calibrationAllowed = hasFeature(subscription, "room_calibration_basic");
   const maxZones = subscription?.max_zones ?? 1;
 
   const handlePair = async (e: React.FormEvent) => {
@@ -180,9 +190,13 @@ export function RemoteTab({
             zone={z}
             canDelete={zones.length > 1}
             fftAllowed={fftAllowed}
+            calibrationAllowed={calibrationAllowed}
             onPatch={onPatch}
             onUnpair={onUnpair}
             onDelete={onDelete}
+            onToggleCalibration={onToggleCalibration}
+            onOpenCalibration={onOpenCalibration}
+            onGoBilling={onGoBilling}
           />
         ))}
       </div>
@@ -243,17 +257,25 @@ const ZoneCard = memo(function ZoneCard({
   zone: z,
   canDelete,
   fftAllowed,
+  calibrationAllowed,
   onPatch,
   onUnpair,
   onDelete,
+  onToggleCalibration,
+  onOpenCalibration,
+  onGoBilling,
 }: {
   t: T;
   zone: Zone;
   canDelete: boolean;
   fftAllowed: boolean;
+  calibrationAllowed: boolean;
   onPatch: RemoteTabProps["onPatch"];
   onUnpair: RemoteTabProps["onUnpair"];
   onDelete: RemoteTabProps["onDelete"];
+  onToggleCalibration: RemoteTabProps["onToggleCalibration"];
+  onOpenCalibration: RemoteTabProps["onOpenCalibration"];
+  onGoBilling: RemoteTabProps["onGoBilling"];
 }) {
   const r = t.admin.remote;
   const sliderLabels = { masking_level: r.masking, piano_density: r.piano, master_volume: r.volume };
@@ -457,6 +479,156 @@ const ZoneCard = memo(function ZoneCard({
           </span>
         </div>
       </div>
+
+      <CalibrationRow
+        t={t}
+        zone={z}
+        allowed={calibrationAllowed}
+        onToggle={onToggleCalibration}
+        onOpen={onOpenCalibration}
+        onGoBilling={onGoBilling}
+      />
     </section>
   );
 });
+
+/** Room Calibration status, 1-tap ON/OFF, start/recalibrate and report entry for one zone. */
+function CalibrationRow({
+  t,
+  zone: z,
+  allowed,
+  onToggle,
+  onOpen,
+  onGoBilling,
+}: {
+  t: T;
+  zone: Zone;
+  allowed: boolean;
+  onToggle: RemoteTabProps["onToggleCalibration"];
+  onOpen: RemoteTabProps["onOpenCalibration"];
+  onGoBilling: RemoteTabProps["onGoBilling"];
+}) {
+  const r = t.admin.remote;
+  const cal = t.admin.calibration;
+  const [busy, setBusy] = useState(false);
+  const profile = z.calibration_profile ?? null;
+  const enabled = Boolean(z.calibration_enabled);
+  const kioskReady = z.paired && z.device_online;
+  const grade = profile?.diagnostics.privacy_grade ?? null;
+
+  let badgeText: string;
+  let badgeTone: string;
+  if (!profile) {
+    badgeText = cal.badgeNone;
+    badgeTone = "bg-[#EFECE5] text-[var(--ink-secondary)]";
+  } else if (enabled) {
+    badgeText = grade !== null ? format(cal.badgeAppliedWithGrade, { grade }) : cal.badgeApplied;
+    badgeTone = "bg-[#2E7D5B]/10 text-[#2E7D5B]";
+  } else {
+    badgeText = cal.badgePaused;
+    badgeTone = "bg-[#C28D49]/12 text-[#9E6B4D]";
+  }
+
+  const handleToggle = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await onToggle(z, !enabled);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const startLabel = profile ? cal.recalibrateBtn : cal.startBtn;
+  const pillBtn =
+    "inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-60 sm:min-h-8";
+
+  return (
+    <div className="mt-4 border-t border-[var(--border-hairline)] pt-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span
+          data-testid="zone-calibration-badge"
+          className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-medium ${badgeTone}`}
+        >
+          <AudioLines className="h-3 w-3" aria-hidden="true" />
+          {badgeText}
+        </span>
+        {profile && (
+          <button
+            type="button"
+            data-testid="zone-calibration-toggle"
+            aria-pressed={Boolean(z.calibration_enabled)}
+            aria-label={`${cal.toggleLabel} · ${z.name}`}
+            disabled={busy}
+            onClick={() => void handleToggle()}
+            className={`${pillBtn} border ${
+              enabled
+                ? "border-[#264653] bg-[#264653] text-white"
+                : "border-[var(--border-hairline)] bg-white text-[var(--ink-secondary)]"
+            }`}
+          >
+            {cal.toggleLabel} {enabled ? t.common.on : t.common.off}
+          </button>
+        )}
+      </div>
+
+      <div className="mt-2.5 flex flex-wrap items-center gap-2">
+        {!allowed ? (
+          <button
+            type="button"
+            data-testid="zone-calibration-start"
+            disabled
+            className={`${pillBtn} border border-[var(--border-hairline)] bg-white text-[var(--ink-secondary)]`}
+          >
+            <RotateCcw className="h-3 w-3" aria-hidden="true" />
+            {startLabel}
+            <span className="ml-1 inline-flex items-center gap-0.5 rounded-full bg-[#EFECE5] px-1.5 py-0.5 text-[10px] text-[var(--ink-secondary)]">
+              <Lock className="h-2.5 w-2.5" aria-hidden="true" />
+              {r.planLocked}
+            </span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            data-testid="zone-calibration-start"
+            disabled={!kioskReady}
+            aria-describedby={!kioskReady ? `zone-${z.id}-calibration-hint` : undefined}
+            onClick={() => onOpen(z.id, "wizard")}
+            className={`${pillBtn} bg-[#1A1E21] text-[#F6F4EF] hover:bg-[#2F363B]`}
+          >
+            <RotateCcw className="h-3 w-3" aria-hidden="true" />
+            {startLabel}
+          </button>
+        )}
+        {profile && (
+          <button
+            type="button"
+            data-testid="zone-calibration-report"
+            onClick={() => onOpen(z.id, "report")}
+            className={`${pillBtn} border border-[var(--border-hairline)] bg-white text-[var(--ink-primary)] hover:bg-[#ECE8DF]`}
+          >
+            <FileText className="h-3 w-3" aria-hidden="true" />
+            {cal.reportBtn}
+          </button>
+        )}
+      </div>
+
+      {!allowed ? (
+        <p className="mt-2 flex flex-wrap items-center gap-x-2 text-[10px] text-[var(--ink-muted)]">
+          <span>{cal.expiredLockHint}</span>
+          <button
+            type="button"
+            onClick={onGoBilling}
+            className="inline-flex min-h-11 cursor-pointer items-center font-semibold text-[#264653] underline underline-offset-4 sm:min-h-0"
+          >
+            {cal.planUpgradeLink}
+          </button>
+        </p>
+      ) : !kioskReady ? (
+        <p id={`zone-${z.id}-calibration-hint`} className="mt-2 text-[10px] text-[var(--ink-muted)]">
+          {cal.kioskOfflineHint}
+        </p>
+      ) : null}
+    </div>
+  );
+}

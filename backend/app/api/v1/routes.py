@@ -1,10 +1,14 @@
+import copy
+import json
 import logging
 import secrets
 from datetime import timedelta
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Header, HTTPException, Request, Response, UploadFile, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -48,6 +52,7 @@ from app.models.entities import Clinic, KioskDevice, PaymentLog, Schedule, Subsc
 from app.schemas.dto import (
     AuthResponse,
     BulkPlaybackRequest,
+    CalibrationToggleRequest,
     ClinicOut,
     ClinicUpdate,
     KioskBootstrapResponse,
@@ -57,6 +62,7 @@ from app.schemas.dto import (
     LoginRequest,
     PaymentLogOut,
     PlanChangeRequest,
+    RoomCalibrationSaveRequest,
     ScheduleCreate,
     ScheduleOut,
     ScheduleUpdate,
@@ -628,6 +634,180 @@ async def update_zone(
     return serialize_zone(zone, tier)
 
 
+# ── Room Calibration AI ───────────────────────────────────────────────────────
+
+
+def _require_calibration_basic(tier: str) -> None:
+    if not get_plan_config(tier).room_calibration_basic:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="공간 맞춤 보정은 유료 플랜(Solo/Clinic)에서 지원됩니다.",
+        )
+
+
+CALIBRATION_BODY_MAX_BYTES = 65536
+
+
+def _body_too_large() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+        detail=f"요청 본문은 {CALIBRATION_BODY_MAX_BYTES}바이트 이하여야 합니다.",
+    )
+
+
+async def calibration_save_body(request: Request) -> RoomCalibrationSaveRequest:
+    """Read the raw body with a hard byte cap *before* any JSON/Pydantic parsing.
+
+    The route declares no body parameter, so FastAPI never buffers/parses it on its own; this
+    dependency streams it (rejecting by Content-Length up front, and by actual bytes for chunked
+    uploads) and only then validates.
+    """
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > CALIBRATION_BODY_MAX_BYTES:
+                raise _body_too_large()
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="잘못된 Content-Length입니다.")
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > CALIBRATION_BODY_MAX_BYTES:
+            raise _body_too_large()
+    try:
+        data = json.loads(bytes(body))
+    except (ValueError, RecursionError) as exc:
+        raise RequestValidationError(
+            [{"type": "json_invalid", "loc": ("body",), "msg": "JSON decode error", "input": None}]
+        ) from exc
+    try:
+        return RoomCalibrationSaveRequest.model_validate(data)
+    except ValidationError as exc:
+        raise RequestValidationError(
+            [{**err, "loc": ("body", *err.get("loc", ()))} for err in exc.errors(include_url=False)]
+        ) from exc
+
+
+_CALIBRATION_SAVE_OPENAPI = {
+    "requestBody": {
+        "required": True,
+        "description": f"RoomCalibrationSaveRequest (≤ {CALIBRATION_BODY_MAX_BYTES} bytes)",
+        "content": {"application/json": {"schema": {"type": "object"}}},
+    }
+}
+
+
+@router.put("/zones/{zone_id}/calibration", response_model=ZoneOut, openapi_extra=_CALIBRATION_SAVE_OPENAPI)
+async def save_zone_calibration(
+    zone_id: str,
+    clinic: Clinic = Depends(get_current_clinic),
+    payload: RoomCalibrationSaveRequest = Depends(calibration_save_body),
+    db: AsyncSession = Depends(get_db),
+) -> ZoneOut:
+    zone = await _require_zone(db, zone_id, clinic.id)
+    tier = _tier(clinic)
+    _require_calibration_basic(tier)
+    if payload.profile.mode == "dual" and not get_plan_config(tier).room_calibration_dual:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="듀얼 기기 벽 투과 실측(Mode B)은 Clinic 플랜에서 지원됩니다.",
+        )
+
+    if zone.calibration_profile is not None:
+        zone.calibration_backup = copy.deepcopy(zone.calibration_profile)
+    zone.calibration_profile = payload.profile.model_dump(mode="json")
+    zone.calibration_enabled = True
+    if payload.apply_recommended:
+        rec = payload.profile.recommended
+        zone.space_mode = rec.space_mode
+        zone.masking_level = rec.masking_level
+        zone.piano_density = rec.piano_density
+        zone.master_volume = rec.master_volume
+    await db.commit()
+
+    await ws_manager.sweep_expired_calibrations()
+    active = ws_manager.get_calibration(zone.id)
+    if active is not None:
+        if payload.session_id and secrets.compare_digest(payload.session_id, active.session_id):
+            # Same flow completing: end quietly; STATE_SYNC below delivers the committed profile.
+            ws_manager.cancel_calibration(zone.id, active.session_id)
+        else:
+            # A different in-flight measurement (e.g. another phone): stop the kiosk cleanly.
+            await ws_manager.abort_zone_calibration(zone.id, reason="applied")
+
+    zone = await _require_zone(db, zone_id, clinic.id)
+    await broadcast_zone(clinic, zone, tier)
+    return serialize_zone(zone, tier)
+
+
+@router.patch("/zones/{zone_id}/calibration/toggle", response_model=ZoneOut)
+async def toggle_zone_calibration(
+    zone_id: str,
+    payload: CalibrationToggleRequest,
+    clinic: Clinic = Depends(get_current_clinic),
+    db: AsyncSession = Depends(get_db),
+) -> ZoneOut:
+    zone = await _require_zone(db, zone_id, clinic.id)
+    tier = _tier(clinic)
+    if payload.enabled is True and zone.calibration_profile is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="저장된 공간 맞춤 보정 프로필이 없습니다.",
+        )
+    zone.calibration_enabled = payload.enabled
+    await db.commit()
+
+    zone = await _require_zone(db, zone_id, clinic.id)
+    await broadcast_zone(clinic, zone, tier)
+    return serialize_zone(zone, tier)
+
+
+@router.post("/zones/{zone_id}/calibration/rollback", response_model=ZoneOut)
+async def rollback_zone_calibration(
+    zone_id: str,
+    clinic: Clinic = Depends(get_current_clinic),
+    db: AsyncSession = Depends(get_db),
+) -> ZoneOut:
+    zone = await _require_zone(db, zone_id, clinic.id)
+    tier = _tier(clinic)
+    _require_calibration_basic(tier)
+    if zone.calibration_backup is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="복원할 이전 보정 프로필이 없습니다.",
+        )
+    previous = copy.deepcopy(zone.calibration_backup)
+    current = copy.deepcopy(zone.calibration_profile)
+    zone.calibration_profile = previous
+    zone.calibration_backup = current
+    zone.calibration_enabled = True
+    await db.commit()
+
+    zone = await _require_zone(db, zone_id, clinic.id)
+    await broadcast_zone(clinic, zone, tier)
+    return serialize_zone(zone, tier)
+
+
+@router.delete("/zones/{zone_id}/calibration", response_model=ZoneOut)
+async def reset_zone_calibration(
+    zone_id: str,
+    clinic: Clinic = Depends(get_current_clinic),
+    db: AsyncSession = Depends(get_db),
+) -> ZoneOut:
+    zone = await _require_zone(db, zone_id, clinic.id)
+    tier = _tier(clinic)
+    zone.calibration_enabled = False
+    zone.calibration_profile = None
+    zone.calibration_backup = None
+    await db.commit()
+    await ws_manager.sweep_expired_calibrations()
+    await ws_manager.abort_zone_calibration(zone.id, reason="calibration_deleted")
+
+    zone = await _require_zone(db, zone_id, clinic.id)
+    await broadcast_zone(clinic, zone, tier)
+    return serialize_zone(zone, tier)
+
+
 @router.delete("/zones/{zone_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_zone(
     zone_id: str,
@@ -646,6 +826,7 @@ async def delete_zone(
 
     await db.delete(zone)
     await db.commit()
+    await ws_manager.abort_zone_calibration(zone_id, reason="zone_deleted")
     if revoked_device_id:
         await ws_manager.notify_unpaired(revoked_device_id, clinic.id, zone_id)
 
@@ -800,6 +981,8 @@ async def pair_kiosk(
         await db.rollback()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="다른 요청이 먼저 처리되었습니다. 다시 시도해 주세요.")
 
+    # Re-pairing invalidates any measurement running on the previous tablet.
+    await ws_manager.abort_zone_calibration(zone.id, reason="device_repaired")
     if old_device_id:
         await ws_manager.notify_unpaired(old_device_id, clinic.id, zone.id)
 

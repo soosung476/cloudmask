@@ -1,4 +1,6 @@
 import logging
+import secrets
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -14,6 +16,9 @@ WS_CLOSE_UNAUTHORIZED = 4401
 WS_CLOSE_UNPAIRED = WS_CLOSE_UNAUTHORIZED
 WS_CLOSE_REPLACED = 4409
 
+# Room Calibration AI (docs/ROOM_CALIBRATION_AI_DESIGN.md §6.5): sliding idle TTL per session.
+CALIBRATION_TTL_SECONDS = 120.0
+
 
 @dataclass
 class KioskLiveState:
@@ -24,6 +29,21 @@ class KioskLiveState:
     is_playing: bool | None = None
 
 
+@dataclass(eq=False)
+class CalibrationSession:
+    """One in-flight room calibration (max 1 per zone). Lives only in memory."""
+
+    session_id: str
+    clinic_id: str
+    zone_id: str
+    device_id: str
+    remote_ws: WebSocket
+    mode: str  # "single" | "dual"
+    expires_at: float  # time.monotonic() deadline
+    stage: str = "awaiting_mic"  # last stage reported by the kiosk (or commanded by the server)
+    probe_sent: bool = False  # Mode B: CALIBRATION_PLAY_PROBE already delivered for this leakage round
+
+
 class ConnectionManager:
     """In-memory WebSocket broker coordinating waiting-room kiosks and clinic remote controllers."""
 
@@ -31,11 +51,14 @@ class ConnectionManager:
         self.kiosk_sockets: dict[str, WebSocket] = {}
         self.kiosk_state: dict[str, KioskLiveState] = {}
         self.remote_sockets: dict[str, set[WebSocket]] = defaultdict(set)
+        # zone_id -> active calibration session (at most one per zone).
+        self.calibration_sessions: dict[str, CalibrationSession] = {}
 
     def reset(self) -> None:
         self.kiosk_sockets.clear()
         self.kiosk_state.clear()
         self.remote_sockets.clear()
+        self.calibration_sessions.clear()
 
     @staticmethod
     async def _safe_close(ws: WebSocket, code: int, reason: str = "") -> None:
@@ -132,6 +155,10 @@ class ConnectionManager:
             if self.kiosk_sockets.get(device_id) is ws:
                 self.kiosk_sockets.pop(device_id, None)
                 self.kiosk_state.pop(device_id, None)
+                # The kiosk's own disconnect handler won't see this socket as current any more,
+                # so end its calibrations here; only remotes can still be told.
+                for session in self.cancel_calibrations_for_device(device_id):
+                    await self.announce_calibration_cancelled(session, "kiosk_offline", notify_kiosk=False)
             return False
 
     async def close_kiosk(self, device_id: str, code: int = WS_CLOSE_UNPAIRED, reason: str = "") -> None:
@@ -162,6 +189,128 @@ class ConnectionManager:
                 dead.append(ws)
         for ws in dead:
             self.disconnect_remote(clinic_id, ws)
+
+    # ── Room calibration sessions ─────────────────────────────────────────
+
+    def prune_expired_calibrations(self, now: float | None = None) -> list[CalibrationSession]:
+        """Lazily drop sessions whose monotonic TTL elapsed. Returns the removed sessions."""
+        now = time.monotonic() if now is None else now
+        expired = [s for s in self.calibration_sessions.values() if s.expires_at <= now]
+        for session in expired:
+            self.calibration_sessions.pop(session.zone_id, None)
+        return expired
+
+    async def sweep_expired_calibrations(self, now: float | None = None) -> list[CalibrationSession]:
+        """Prune expired sessions and announce them (kiosk releases its mic, remotes update UI)."""
+        expired = self.prune_expired_calibrations(now)
+        for session in expired:
+            await self.announce_calibration_cancelled(session, reason="expired")
+        return expired
+
+    def start_calibration(
+        self,
+        clinic_id: str,
+        zone_id: str,
+        device_id: str,
+        remote_ws: WebSocket,
+        mode: str,
+        ttl: float = CALIBRATION_TTL_SECONDS,
+    ) -> tuple[CalibrationSession, CalibrationSession | None]:
+        """Create a fresh session for `zone_id`, returning `(new, superseded_or_None)`."""
+        self.prune_expired_calibrations()
+        previous = self.calibration_sessions.pop(zone_id, None)
+        session = CalibrationSession(
+            session_id=secrets.token_urlsafe(24),
+            clinic_id=clinic_id,
+            zone_id=zone_id,
+            device_id=device_id,
+            remote_ws=remote_ws,
+            mode=mode,
+            expires_at=time.monotonic() + ttl,
+        )
+        self.calibration_sessions[zone_id] = session
+        return session, previous
+
+    def get_calibration(
+        self, zone_id: str | None, session_id: str | None = None, now: float | None = None
+    ) -> CalibrationSession | None:
+        self.prune_expired_calibrations(now)
+        if not zone_id:
+            return None
+        session = self.calibration_sessions.get(zone_id)
+        if session is None:
+            return None
+        if session_id is not None and not secrets.compare_digest(str(session_id), session.session_id):
+            return None
+        return session
+
+    def touch_calibration(self, zone_id: str, session_id: str, ttl: float = CALIBRATION_TTL_SECONDS) -> bool:
+        session = self.get_calibration(zone_id, session_id)
+        if session is None:
+            return False
+        session.expires_at = time.monotonic() + ttl
+        return True
+
+    def cancel_calibration(self, zone_id: str, session_id: str | None = None) -> CalibrationSession | None:
+        session = self.calibration_sessions.get(zone_id)
+        if session is None:
+            return None
+        if session_id is not None and session.session_id != session_id:
+            return None
+        return self.calibration_sessions.pop(zone_id, None)
+
+    def cancel_calibrations_for_device(self, device_id: str) -> list[CalibrationSession]:
+        removed = [s for s in self.calibration_sessions.values() if s.device_id == device_id]
+        for session in removed:
+            self.calibration_sessions.pop(session.zone_id, None)
+        return removed
+
+    def cancel_calibrations_for_remote(self, remote_ws: WebSocket) -> list[CalibrationSession]:
+        removed = [s for s in self.calibration_sessions.values() if s.remote_ws is remote_ws]
+        for session in removed:
+            self.calibration_sessions.pop(session.zone_id, None)
+        return removed
+
+    async def announce_calibration_cancelled(
+        self,
+        session: CalibrationSession,
+        reason: str,
+        notify_kiosk: bool = True,
+        notify_remotes: bool = True,
+    ) -> None:
+        """Tell the kiosk to stop measuring (release the mic) and remotes that the session ended."""
+        if notify_kiosk:
+            await self.send_to_kiosk(
+                session.device_id,
+                {
+                    "type": "CALIBRATION_ABORT",
+                    "zone_id": session.zone_id,
+                    "session_id": session.session_id,
+                    "reason": reason,
+                },
+            )
+        if notify_remotes:
+            await self.broadcast_to_remotes(
+                session.clinic_id,
+                {
+                    "type": "CALIBRATION_CANCELLED",
+                    "zone_id": session.zone_id,
+                    "session_id": session.session_id,
+                    "reason": reason,
+                },
+            )
+
+    async def abort_zone_calibration(
+        self,
+        zone_id: str,
+        reason: str,
+        notify_kiosk: bool = True,
+        notify_remotes: bool = True,
+    ) -> CalibrationSession | None:
+        session = self.cancel_calibration(zone_id)
+        if session is not None:
+            await self.announce_calibration_cancelled(session, reason, notify_kiosk, notify_remotes)
+        return session
 
     # ── Domain events ─────────────────────────────────────────────────────
 
@@ -228,6 +377,8 @@ class ConnectionManager:
                 "fft_active": False,
             },
         )
+        # The kiosk socket is already closed, so only remotes are told the session ended.
+        await self.abort_zone_calibration(zone_id, reason="unpaired", notify_kiosk=False)
 
 
 ws_manager = ConnectionManager()

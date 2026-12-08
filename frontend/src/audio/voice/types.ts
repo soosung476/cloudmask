@@ -146,8 +146,18 @@ export type MainToWorkletMessage = { type: "INIT_PORT"; port: MessagePort } | { 
 
 /** Main → Worker. */
 export type MainToWorkerMessage =
-  | { type: "INIT"; port: MessagePort; modelUrl: string; wasmBaseUrl: string; sampleRate: number }
+  | {
+      type: "INIT";
+      port: MessagePort;
+      modelUrl: string;
+      wasmBaseUrl: string;
+      sampleRate: number;
+      /** Room-calibration acoustic delay hint (ms) seeding the echo alignment. */
+      delayHintMs?: number;
+    }
   | { type: "RECALIBRATE" }
+  /** Room-calibration delay hint update (`null` clears it). */
+  | { type: "DELAY_HINT"; delayMs: number | null }
   | { type: "VOLUME_CHANGE" }
   | { type: "STOP" };
 

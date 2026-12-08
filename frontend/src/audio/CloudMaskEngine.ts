@@ -1,4 +1,14 @@
 import type { SpaceMode } from "@/lib/types";
+import {
+  ROOM_EQ_FREQS,
+  ROOM_EQ_QS,
+  roomNormTrimFor,
+  type RoomEqBand,
+  type RoomMaskerOffsets,
+} from "./biquadMath";
+// Type-only: the calibration modules are loaded on demand and must never enter the kiosk bundle here.
+// The engine only needs the DSP-relevant fields, so it accepts the (possibly plan-filtered) wire shape.
+import type { WireCalibrationProfile } from "./calibration/types";
 import { computeSliderFollowDb, PianoGenerator, type PianoNoteEvent } from "./PianoGenerator";
 import { SpaceMasker } from "./SpaceMasker";
 import { AdaptiveVoiceSensor, type SensorEngineMode } from "./voice/AdaptiveVoiceSensor";
@@ -79,9 +89,79 @@ const PIANO_FOLLOW_MAX_DB = 4;
 /** Follow ramp for adaptive boost changes: τ = 0.25s, matching SpaceMasker.setAdaptiveBoostDb(). */
 const ADAPTIVE_FOLLOW_RAMP_SEC = 0.75;
 
+/**
+ * 6-band room-correction peaking EQ bounds (docs/ROOM_CALIBRATION_AI_DESIGN.md §5.1).
+ * ROOM_EQ_FREQS / ROOM_EQ_QS come from biquadMath (shared with the solver). These caps mirror
+ * the solver's sanitizer exactly so engine and solver render/evaluate the same EQ.
+ */
+const ROOM_EQ_MIN_DB = -6.0;
+const ROOM_EQ_MAX_DB = 3.5;
+/** Anti-harshness lift caps: 2kHz ≤ +2.0dB, 3.2kHz ≤ +1.5dB. */
+const ROOM_EQ_2000_MAX_DB = 2.0;
+const ROOM_EQ_3200_MAX_DB = 1.5;
+/** Small portable speakers: no 200Hz lift, 360Hz ≤ +1.5dB. */
+const ROOM_EQ_SMALL_360_MAX_DB = 1.5;
+
+/** Fade-to-silence wait before calibration probes start (M4). */
+const CAL_SILENCE_DBFS = -70;
+const CAL_SILENCE_POLL_MS = 50;
+const CAL_SILENCE_MAX_WAIT_MS = 2000;
+/** M8: probes always play at ≥ this master volume, even when the kiosk is muted / very quiet. */
+const CAL_MIN_MASTER_VOLUME = 55;
+
+/** Profile band gain matching `freq` (±5%), clamped and finite (0dB when absent/invalid). */
+function roomEqBandGainDb(profile: WireCalibrationProfile | null, freq: number): number {
+  if (!profile || !Array.isArray(profile.eq_bands)) return 0;
+  const band = profile.eq_bands.find(
+    (b) => b && Number.isFinite(b.freq) && Math.abs(b.freq - freq) <= freq * 0.05
+  );
+  const g = band && Number.isFinite(band.gain_db) ? band.gain_db : 0;
+  const small = profile.diagnostics?.speaker_class === "small_portable";
+  let hi = ROOM_EQ_MAX_DB;
+  if (freq === 2000) hi = ROOM_EQ_2000_MAX_DB;
+  if (freq === 3200) hi = ROOM_EQ_3200_MAX_DB;
+  if (small && freq === 200) hi = 0;
+  if (small && freq === 360) hi = ROOM_EQ_SMALL_360_MAX_DB;
+  return Math.max(ROOM_EQ_MIN_DB, Math.min(hi, g));
+}
+
+/** Canonical key of everything in a profile that drives the engine DSP / echo suppressor. */
+function calibrationDspKey(profile: WireCalibrationProfile | null): string {
+  if (!profile) return "null";
+  const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  const bands = Array.isArray(profile.eq_bands) ? profile.eq_bands : [];
+  const o = profile.masker_offsets;
+  return JSON.stringify({
+    eq: bands.map((b) => (b ? [num(b.freq), num(b.q), num(b.gain_db)] : null)),
+    off: o
+      ? [num(o.ceiling_hz_delta), num(o.tilt_db_delta), num(o.body_peak_db_delta), num(o.texture_rel_db_delta)]
+      : null,
+    rev: profile.piano_reverb
+      ? [num(profile.piano_reverb.wet_scale), num(profile.piano_reverb.rt60_scale)]
+      : null,
+    delay: num(profile.diagnostics?.delay_ms),
+    spk: profile.diagnostics?.speaker_class ?? null,
+  });
+}
+
 export class CloudMaskEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  /** Room Calibration chain: roomBus → roomEq[0..5] → roomNormTrim → masterGain. */
+  private roomBus: GainNode | null = null;
+  private roomEq: BiquadFilterNode[] = [];
+  private roomNormTrim: GainNode | null = null;
+  private savedCalibration: WireCalibrationProfile | null = null;
+  private previewCalibration: "off" | "bypass" | WireCalibrationProfile = "off";
+  private calibrationSuspendSnapshot: { wasPlaying: boolean } | null = null;
+  /**
+   * True between suspendForCalibration() and resumeAfterCalibration(): the calibrator owns the
+   * output. State changes are recorded but never start masker / piano / mic nor touch masterGain.
+   */
+  private calibrationHold = false;
+  /** Monotonic calibration lease counter (C3): a stale teardown can never restore a newer session. */
+  private calibrationLeaseToken = 0;
+  private activeCalibrationLease: number | null = null;
   private headroom: GainNode | null = null;
   private limiter: DynamicsCompressorNode | null = null;
   private ceilingTrim: GainNode | null = null;
@@ -161,6 +241,25 @@ export class CloudMaskEngine {
       this.referenceAnalyser.minDecibels = -120;
       this.referenceAnalyser.maxDecibels = 0;
 
+      this.roomBus = ctx.createGain();
+      this.roomBus.gain.value = 1;
+      this.roomEq = ROOM_EQ_FREQS.map((freq, i) => {
+        const f = ctx.createBiquadFilter();
+        f.type = "peaking";
+        f.frequency.value = freq;
+        f.Q.value = ROOM_EQ_QS[i];
+        f.gain.value = 0;
+        return f;
+      });
+      this.roomNormTrim = ctx.createGain();
+      this.roomNormTrim.gain.value = 1;
+
+      this.roomBus.connect(this.roomEq[0]);
+      for (let i = 0; i < this.roomEq.length - 1; i++) {
+        this.roomEq[i].connect(this.roomEq[i + 1]);
+      }
+      this.roomEq[this.roomEq.length - 1].connect(this.roomNormTrim);
+      this.roomNormTrim.connect(this.masterGain);
       this.masterGain.connect(this.headroom);
       this.headroom.connect(this.limiter);
       this.limiter.connect(this.ceilingTrim);
@@ -168,8 +267,8 @@ export class CloudMaskEngine {
       this.ceilingTrim.connect(this.referenceAnalyser);
       this.analyser.connect(ctx.destination);
 
-      this.masker = new SpaceMasker(ctx, this.masterGain);
-      this.piano = new PianoGenerator(ctx, this.masterGain, (ev) => {
+      this.masker = new SpaceMasker(ctx, this.roomBus);
+      this.piano = new PianoGenerator(ctx, this.roomBus, (ev) => {
         this.onNoteCallback?.(ev);
       });
       this.updatePianoMaskerFollow(0);
@@ -189,6 +288,10 @@ export class CloudMaskEngine {
           onEngineModeChange: (mode, reason) => this.sensorEngineModeListener?.(mode, reason),
         }
       );
+
+      // Calibration applied before the context existed takes effect now (near-instant).
+      this.syncCalibrationDsp(0.05);
+      this.fftSensor.setDelayHint(this.savedCalibration?.diagnostics?.delay_ms ?? null);
 
       ctx.addEventListener("statechange", this.handleContextStateChange);
       this.installLifecycleListeners();
@@ -243,6 +346,13 @@ export class CloudMaskEngine {
    */
   async start(initial?: Partial<EngineStateSnapshot>): Promise<void> {
     if (this.disposed) return;
+    if (this.calibrationHold) {
+      // Record the intent only; resumeAfterCalibration() starts playback with the latest state.
+      if (initial) this.state = { ...this.state, ...initial };
+      this.state.isPlaying = false;
+      if (this.calibrationSuspendSnapshot) this.calibrationSuspendSnapshot.wasPlaying = true;
+      return;
+    }
     if (initial) {
       this.state = { ...this.state, ...initial };
     }
@@ -274,6 +384,8 @@ export class CloudMaskEngine {
     this.piano?.setMode(this.state.spaceMode, 0.4);
     this.piano?.setDensity(this.state.pianoDensity);
     this.piano?.start();
+    // start(initial) may carry a new space mode: keep roomNormTrim on that mode's masker chain.
+    if (this.getEffectiveCalibration() !== null) this.syncCalibrationDsp(0.4);
 
     if (this.state.fftEnabled) {
       this.startFftInBackground();
@@ -383,8 +495,10 @@ export class CloudMaskEngine {
    * FluidR3_GM piano buffers, whether generative ambience is currently playing or paused.
    */
   async playManualNote(midi: number, velocity = 0.74): Promise<void> {
+    if (this.calibrationHold || this.disposed) return;
     const ctx = this.ensureContext();
     await this.tryResume();
+    if (this.calibrationHold || this.disposed) return; // calibration began while resuming
     if (this.masterGain && !this.state.isPlaying) {
       const targetGain = this.volumeToGain(Math.max(this.state.masterVolume, 55));
       this.masterGain.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.02);
@@ -399,17 +513,34 @@ export class CloudMaskEngine {
    * Pass `{ releaseWakeLock: true }` to let the screen sleep. dispose() always releases it.
    */
   stop(options?: { releaseWakeLock?: boolean }): void {
-    this.state.isPlaying = false;
-    this.startToken++;
-    this.masker?.stop();
-    this.piano?.stop();
-    this.stopFft();
+    // During calibration a stop cancels the pending "resume playback" intent.
+    if (this.calibrationHold && this.calibrationSuspendSnapshot) {
+      this.calibrationSuspendSnapshot.wasPlaying = false;
+    }
+    this.haltPlayback();
     if (options?.releaseWakeLock ?? false) {
       this.releaseWakeLock();
     }
   }
 
+  /** Stops masker, piano and mic sensor without touching the calibration snapshot. */
+  private haltPlayback(): void {
+    this.state.isPlaying = false;
+    this.startToken++;
+    this.masker?.stop();
+    this.piano?.stop();
+    this.stopFft();
+  }
+
   async applyState(patch: Partial<EngineStateSnapshot>): Promise<ApplyStateResult> {
+    if (this.calibrationHold) {
+      // Calibrator owns the output: record the latest state only (applied on resume).
+      this.state = { ...this.state, ...patch, isPlaying: false };
+      if (patch.isPlaying !== undefined && this.calibrationSuspendSnapshot) {
+        this.calibrationSuspendSnapshot.wasPlaying = patch.isPlaying;
+      }
+      return this.result();
+    }
     const prev = { ...this.state };
     this.state = { ...this.state, ...patch };
 
@@ -432,6 +563,8 @@ export class CloudMaskEngine {
     if (patch.spaceMode && patch.spaceMode !== prev.spaceMode) {
       this.masker?.setMode(patch.spaceMode, 1.3);
       this.piano?.setMode(patch.spaceMode, 1.3);
+      // roomNormTrim is relative to the active mode's masker chain → re-derive it.
+      if (this.getEffectiveCalibration() !== null) this.syncCalibrationDsp(1.3);
     }
     if (patch.maskingLevel !== undefined) {
       this.masker?.setLevel(patch.maskingLevel, 0.35);
@@ -460,6 +593,174 @@ export class CloudMaskEngine {
     }
 
     return this.result();
+  }
+
+  // -------------------------------------------------------------------------------------
+  // Room Calibration AI (docs/ROOM_CALIBRATION_AI_DESIGN.md §4.7, §5.1, §5.2)
+  // -------------------------------------------------------------------------------------
+
+  /** Calibration currently rendered: preview (A/B) wins over the saved profile; "bypass" → none. */
+  getEffectiveCalibration(): WireCalibrationProfile | null {
+    if (this.previewCalibration === "bypass") return null;
+    if (this.previewCalibration !== "off") return this.previewCalibration;
+    return this.savedCalibration;
+  }
+
+  /**
+   * Applies (or clears with `null`) the persisted room calibration profile with click-free ramps,
+   * ends any preview, seeds the echo suppressor delay hint and re-calibrates an active mic sensor
+   * (the speaker–room coupling just changed).
+   */
+  applyCalibration(profile: WireCalibrationProfile | null, rampSeconds = 0.6): void {
+    if (this.disposed) return;
+    // Identical re-push (e.g. WebSocket resync) with no preview active: nothing to re-render, and
+    // the mic sensor's echo/floor calibration must not be thrown away.
+    if (
+      this.previewCalibration === "off" &&
+      calibrationDspKey(profile) === calibrationDspKey(this.savedCalibration)
+    ) {
+      this.savedCalibration = profile;
+      return;
+    }
+    this.savedCalibration = profile;
+    this.previewCalibration = "off";
+    this.syncCalibrationDsp(rampSeconds);
+    this.fftSensor?.setDelayHint(profile?.diagnostics?.delay_ms ?? null);
+    if (this.fftSensor?.isActive) this.fftSensor.recalibrate();
+  }
+
+  /**
+   * Before/After preview: "off" renders the saved profile, "bypass" renders stock presets, a
+   * profile object renders that candidate. Never persisted; click-free.
+   */
+  setCalibrationPreview(mode: "off" | "bypass" | WireCalibrationProfile, rampSeconds = 0.4): void {
+    if (this.disposed) return;
+    this.previewCalibration = mode;
+    this.syncCalibrationDsp(rampSeconds);
+  }
+
+  private syncCalibrationDsp(rampSeconds: number): void {
+    const effective = this.getEffectiveCalibration();
+    const ctx = this.ctx;
+    if (!ctx || !this.roomNormTrim || this.roomEq.length !== ROOM_EQ_FREQS.length) return;
+    const ramp = Number.isFinite(rampSeconds) ? Math.max(0, rampSeconds) : 0.6;
+    const now = ctx.currentTime;
+    const tc = Math.max(0.02, ramp / 3);
+
+    const bands: RoomEqBand[] = ROOM_EQ_FREQS.map((freq, i) => ({
+      freq,
+      q: ROOM_EQ_QS[i],
+      gain_db: roomEqBandGainDb(effective, freq),
+    }));
+    bands.forEach((b, i) => this.roomEq[i].gain.setTargetAtTime(b.gain_db, now, tc));
+
+    const offsets: RoomMaskerOffsets | null = effective?.masker_offsets ?? null;
+    // Identical (bounded, bed-chain relative) trim to the solver's computeMaskerBandProfileDb.
+    const trim = effective ? roomNormTrimFor(bands, ctx.sampleRate, this.state.spaceMode, offsets) : 1.0;
+    this.roomNormTrim.gain.setTargetAtTime(trim, now, tc);
+
+    this.masker?.setRoomOffsets(offsets, ramp);
+    this.piano?.setRoomReverbScale(
+      effective?.piano_reverb?.wet_scale ?? 1.0,
+      effective?.piano_reverb?.rt60_scale ?? 1.0,
+      Math.max(0.4, ramp)
+    );
+  }
+
+  /**
+   * Silences masker, piano and mic sensor (Wake Lock kept / re-acquired) so the calibrator can
+   * play its probes, and only returns once the masker / piano tails have decayed below −70dBFS
+   * (max 2s). Probes must be connected to the returned `destination` (masterGain): they pass the
+   * master volume, headroom and limiter but bypass the room EQ. `referenceTap` is the post-limiter
+   * ceilingTrim (same tap as AdaptiveVoiceSensor), so the reference carries the limiter lookahead
+   * and the measured delay is purely acoustic. While suspended, applyState() / start() / stop()
+   * only record state (see `calibrationHold`).
+   *
+   * M8: a muted / very quiet kiosk would make the probes inaudible, so masterGain is held at
+   * `max(masterVolume, CAL_MIN_MASTER_VOLUME)` for the session and that calibration volume is
+   * returned; `this.state.masterVolume` is never modified, so resume restores the clinic's volume.
+   *
+   * C3: every call issues a new lease token; resumeAfterCalibration(token) ignores stale tokens.
+   */
+  async suspendForCalibration(): Promise<{
+    ctx: AudioContext;
+    destination: AudioNode;
+    referenceTap: AudioNode;
+    masterVolume: number;
+    leaseToken: number;
+  }> {
+    if (this.disposed) throw new Error("CloudMaskEngine disposed");
+    const leaseToken = ++this.calibrationLeaseToken;
+    this.activeCalibrationLease = leaseToken;
+    const wasPlaying = this.state.isPlaying;
+    if (!this.calibrationSuspendSnapshot) {
+      this.calibrationSuspendSnapshot = { wasPlaying };
+    }
+    this.haltPlayback();
+    this.calibrationHold = true;
+    const ctx = this.ensureContext();
+    void this.requestWakeLock();
+    await this.tryResume();
+    if (this.disposed) throw new Error("CloudMaskEngine disposed");
+    const master = this.masterGain!;
+    const calVol = Math.max(this.state.masterVolume, CAL_MIN_MASTER_VOLUME);
+    this.rampGain(master.gain, this.volumeToGain(calVol), 0.05);
+    if (wasPlaying) await this.waitForOutputSilence();
+    if (this.disposed) throw new Error("CloudMaskEngine disposed");
+    return { ctx, destination: master, referenceTap: this.ceilingTrim!, masterVolume: calVol, leaseToken };
+  }
+
+  /**
+   * Restores playback captured by suspendForCalibration(), using the latest recorded state.
+   * With a `leaseToken`, a restore from a superseded session (stale teardown) is ignored.
+   */
+  async resumeAfterCalibration(leaseToken?: number): Promise<void> {
+    if (leaseToken !== undefined && leaseToken !== this.activeCalibrationLease) return;
+    this.activeCalibrationLease = null;
+    const snap = this.calibrationSuspendSnapshot;
+    this.calibrationSuspendSnapshot = null;
+    this.calibrationHold = false;
+    if (!snap || this.disposed) return;
+    // fftEnabled is NOT restored from the snapshot: a toggle received during calibration wins.
+    if (this.masterGain) this.rampGain(this.masterGain.gain, this.volumeToGain(this.state.masterVolume), 0.15);
+    // The space mode may have changed during calibration → keep roomNormTrim on its chain.
+    if (this.getEffectiveCalibration() !== null) this.syncCalibrationDsp(0.4);
+    if (snap.wasPlaying && !this.disposed) {
+      await this.start(this.state);
+    }
+  }
+
+  /** Click-free retarget of an AudioParam from its current (possibly ramping) value. */
+  private rampGain(param: AudioParam, target: number, timeConstant: number): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const held = param as AudioParam & { cancelAndHoldAtTime?: (t: number) => AudioParam };
+    if (typeof held.cancelAndHoldAtTime === "function") {
+      held.cancelAndHoldAtTime(now);
+    } else {
+      const current = param.value;
+      param.cancelScheduledValues(now);
+      param.setValueAtTime(current, now);
+    }
+    param.setTargetAtTime(target, now, timeConstant);
+  }
+
+  /** Polls the output analyser until its RMS is below CAL_SILENCE_DBFS (or the wait times out). */
+  private async waitForOutputSilence(): Promise<void> {
+    const analyser = this.analyser;
+    if (!analyser) return;
+    const buf = new Float32Array(analyser.fftSize);
+    const threshold = Math.pow(10, CAL_SILENCE_DBFS / 20);
+    const deadline = performance.now() + CAL_SILENCE_MAX_WAIT_MS;
+    while (!this.disposed && this.calibrationHold && performance.now() < deadline) {
+      if (!this.ctx || this.ctx.state !== "running") return; // no output is being rendered
+      analyser.getFloatTimeDomainData(buf);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+      if (Math.sqrt(sum / buf.length) < threshold) return;
+      await new Promise<void>((resolve) => window.setTimeout(resolve, CAL_SILENCE_POLL_MS));
+    }
   }
 
   private result(): ApplyStateResult {
@@ -620,6 +921,19 @@ export class CloudMaskEngine {
     this.masker = null;
     this.piano?.dispose();
     this.piano = null;
+    for (const node of [this.roomBus, ...this.roomEq, this.roomNormTrim]) {
+      try {
+        node?.disconnect();
+      } catch {
+        // Already disconnected
+      }
+    }
+    this.roomBus = null;
+    this.roomEq = [];
+    this.roomNormTrim = null;
+    this.calibrationSuspendSnapshot = null;
+    this.calibrationHold = false;
+    this.activeCalibrationLease = null;
     this.adaptiveBoostDb = 0;
     if (this.ctx) {
       this.ctx.removeEventListener("statechange", this.handleContextStateChange);

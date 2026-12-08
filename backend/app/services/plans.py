@@ -20,6 +20,8 @@ class PlanConfig:
     custom_branding: bool
     schedules: bool
     local_fft: bool
+    room_calibration_basic: bool
+    room_calibration_dual: bool
 
 
 PLAN_CONFIGS: dict[str, PlanConfig] = {
@@ -31,6 +33,8 @@ PLAN_CONFIGS: dict[str, PlanConfig] = {
         custom_branding=True,
         schedules=True,
         local_fft=True,
+        room_calibration_basic=True,
+        room_calibration_dual=True,
     ),
     "solo": PlanConfig(
         tier="solo",
@@ -40,6 +44,8 @@ PLAN_CONFIGS: dict[str, PlanConfig] = {
         custom_branding=False,
         schedules=False,
         local_fft=False,
+        room_calibration_basic=True,
+        room_calibration_dual=False,
     ),
     "clinic": PlanConfig(
         tier="clinic",
@@ -49,6 +55,8 @@ PLAN_CONFIGS: dict[str, PlanConfig] = {
         custom_branding=True,
         schedules=True,
         local_fft=True,
+        room_calibration_basic=True,
+        room_calibration_dual=True,
     ),
     # Lapsed trial / unpaid subscription: existing single-zone masking keeps working,
     # but no premium features and no new zones beyond one.
@@ -60,6 +68,8 @@ PLAN_CONFIGS: dict[str, PlanConfig] = {
         custom_branding=False,
         schedules=False,
         local_fft=False,
+        room_calibration_basic=False,
+        room_calibration_dual=False,
     ),
 }
 
@@ -86,6 +96,8 @@ def get_feature_flags(tier: str) -> dict[str, bool]:
         "schedules": cfg.schedules,
         "local_fft": cfg.local_fft,
         "multi_zone": cfg.max_zones > 1,
+        "room_calibration_basic": cfg.room_calibration_basic,
+        "room_calibration_dual": cfg.room_calibration_dual,
     }
 
 

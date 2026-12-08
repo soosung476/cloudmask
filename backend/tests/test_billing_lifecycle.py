@@ -43,7 +43,14 @@ def test_new_account_is_on_full_feature_trial(client, api):
     assert sub["status"] == "trialing"
     assert sub["has_billing_key"] is False
     assert sub["cancel_at_period_end"] is False
-    assert sub["features"] == {"custom_branding": True, "schedules": True, "local_fft": True, "multi_zone": True}
+    assert sub["features"] == {
+        "custom_branding": True,
+        "schedules": True,
+        "local_fft": True,
+        "multi_zone": True,
+        "room_calibration_basic": True,
+        "room_calibration_dual": True,
+    }
 
 
 def test_trial_expiry_blocks_premium_features(client, api):

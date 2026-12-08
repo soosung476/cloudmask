@@ -23,6 +23,7 @@ from app.api.serializers import broadcast_zone
 from app.core.database import AsyncSessionLocal
 from app.models.entities import Clinic, Schedule, Zone, utcnow
 from app.services.plans import as_utc, effective_tier, get_plan_config
+from app.ws.manager import ws_manager
 
 logger = logging.getLogger("cloudmask.scheduler")
 
@@ -149,6 +150,7 @@ async def run_scheduler_loop(interval_seconds: float) -> None:
     """Evaluate schedules forever (until cancelled). Errors are logged, never fatal."""
     while True:
         try:
+            await ws_manager.sweep_expired_calibrations()
             await evaluate_due_schedules()
         except asyncio.CancelledError:
             raise

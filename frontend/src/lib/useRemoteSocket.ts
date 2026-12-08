@@ -4,8 +4,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { getWsBaseUrl } from "./api";
 import { backoffDelay, WS_CLOSE_UNAUTHORIZED } from "./useKioskSocket";
 import type {
+  CalibrationMode,
+  CalibrationStartCommand,
+  CalibrationStartedMessage,
   CommandUpdateZoneMessage,
   DeviceStatusMessage,
+  RemoteCalibrationCommand,
+  RemoteCalibrationServerMessage,
   RemoteServerMessage,
   Zone,
   ZonePatch,
@@ -13,15 +18,35 @@ import type {
 
 export const COMMAND_TIMEOUT_MS = 8000;
 
+/**
+ * COMMAND_ERROR codes produced by the Room Calibration relay (backend/app/main.py). An
+ * *uncorrelated* error with one of these codes belongs to a calibration flow, never to a zone
+ * patch, so it must not reach the zone "rolled back" handler.
+ */
+export const CALIBRATION_ERROR_CODES: ReadonlySet<string> = new Set([
+  "session_not_found",
+  "invalid_session_id",
+  "invalid_mode",
+  "invalid_stage",
+  "kiosk_offline",
+  "superseded",
+  "plan_forbidden",
+  "validation_error",
+  "message_too_large",
+]);
+
 /** Rejection reason for a command that the server explicitly refused (COMMAND_ERROR). */
 export class RemoteCommandError extends Error {
   code?: string;
   zoneId?: string;
-  constructor(detail: string, code?: string, zoneId?: string) {
+  /** Calibration session the error refers to, when the server echoed one (stale-error filtering). */
+  sessionId?: string | null;
+  constructor(detail: string, code?: string, zoneId?: string, sessionId?: string | null) {
     super(detail);
     this.name = "RemoteCommandError";
     this.code = code;
     this.zoneId = zoneId;
+    this.sessionId = sessionId ?? null;
   }
 }
 
@@ -33,12 +58,15 @@ export class RemoteTransportError extends Error {
   }
 }
 
-interface PendingCommand {
+/** An in-flight request awaiting its `request_id`-correlated server reply. */
+type PendingCommand = {
   zoneId: string;
-  resolve: (zone: Zone) => void;
   reject: (err: Error) => void;
   timer: number;
-}
+} & (
+  | { kind: "zone"; resolve: (zone: Zone) => void }
+  | { kind: "calibration_start"; resolve: (msg: CalibrationStartedMessage) => void }
+);
 
 interface UseRemoteSocketOptions {
   /** Admin access token; `null` disables the socket. A new token reconnects immediately. */
@@ -46,8 +74,22 @@ interface UseRemoteSocketOptions {
   /** A zone snapshot pushed by the server (STATE_SYNC broadcast or another admin's change). */
   onZoneSync: (zone: Zone) => void;
   onDeviceStatus: (msg: DeviceStatusMessage) => void;
-  /** Uncorrelated COMMAND_ERROR (no matching request_id). */
+  /**
+   * Uncorrelated COMMAND_ERROR (no matching request_id). Calibration-specific codes are routed to
+   * `onCalibrationError` instead when that handler is provided.
+   */
   onCommandError?: (err: RemoteCommandError) => void;
+  /**
+   * Every Room Calibration server message: CALIBRATION_STARTED (also resolves `startCalibration`),
+   * CALIBRATION_STATUS, CALIBRATION_PLAY_PROBE, CALIBRATION_RESULT and CALIBRATION_CANCELLED.
+   * Broadcasts reach every admin socket of the clinic, so callers must filter by `session_id`.
+   */
+  onCalibrationMessage?: (msg: RemoteCalibrationServerMessage) => void;
+  /**
+   * Uncorrelated COMMAND_ERROR carrying a calibration code (see `CALIBRATION_ERROR_CODES`), e.g. a
+   * rejected CALIBRATION_LEAKAGE_READY / PREVIEW. Falls back to `onCommandError` when not set.
+   */
+  onCalibrationError?: (err: RemoteCommandError) => void;
   /** Socket rejected with 4401: caller should refresh the access token (which re-runs the hook). */
   onUnauthorized: () => void;
 }
@@ -62,12 +104,18 @@ function newRequestId(): string {
  * `sendZoneCommand()` resolves with the server-confirmed zone on COMMAND_ACK and rejects with
  * RemoteCommandError on COMMAND_ERROR (caller rolls back), or RemoteTransportError on
  * timeout/disconnect (caller may fall back to REST).
+ *
+ * Room Calibration rides the same socket: `startCalibration()` is correlated the same way
+ * (CALIBRATION_STARTED / COMMAND_ERROR by `request_id`), the follow-up commands are fire-and-forget
+ * via `sendCalibrationCommand()`, and all session broadcasts arrive through `onCalibrationMessage`.
  */
 export function useRemoteSocket({
   token,
   onZoneSync,
   onDeviceStatus,
   onCommandError,
+  onCalibrationMessage,
+  onCalibrationError,
   onUnauthorized,
 }: UseRemoteSocketOptions) {
   const [connection, setConnection] = useState<{ token: string | null; open: boolean }>({
@@ -76,10 +124,24 @@ export function useRemoteSocket({
   });
   const wsRef = useRef<WebSocket | null>(null);
   const pendingRef = useRef(new Map<string, PendingCommand>());
-  const handlersRef = useRef({ onZoneSync, onDeviceStatus, onCommandError, onUnauthorized });
+  const handlersRef = useRef({
+    onZoneSync,
+    onDeviceStatus,
+    onCommandError,
+    onCalibrationMessage,
+    onCalibrationError,
+    onUnauthorized,
+  });
 
   useEffect(() => {
-    handlersRef.current = { onZoneSync, onDeviceStatus, onCommandError, onUnauthorized };
+    handlersRef.current = {
+      onZoneSync,
+      onDeviceStatus,
+      onCommandError,
+      onCalibrationMessage,
+      onCalibrationError,
+      onUnauthorized,
+    };
   });
 
   useEffect(() => {
@@ -115,7 +177,7 @@ export function useRemoteSocket({
       switch (msg.type) {
         case "COMMAND_ACK": {
           const p = msg.request_id ? pending.get(msg.request_id) : undefined;
-          if (p && msg.request_id) {
+          if (p && p.kind === "zone" && msg.request_id) {
             window.clearTimeout(p.timer);
             pending.delete(msg.request_id);
             p.resolve(msg.zone);
@@ -125,17 +187,44 @@ export function useRemoteSocket({
           break;
         }
         case "COMMAND_ERROR": {
-          const err = new RemoteCommandError(msg.detail || "명령을 처리하지 못했습니다.", msg.code, msg.zone_id);
+          const err = new RemoteCommandError(
+            msg.detail || "명령을 처리하지 못했습니다.",
+            msg.code,
+            msg.zone_id,
+            msg.session_id,
+          );
           const p = msg.request_id ? pending.get(msg.request_id) : undefined;
           if (p && msg.request_id) {
+            // Correlated (zone command OR startCalibration): settle that promise only — never also
+            // surface it through the uncorrelated handlers.
             window.clearTimeout(p.timer);
             pending.delete(msg.request_id);
             p.reject(err);
+          } else if (msg.code && CALIBRATION_ERROR_CODES.has(msg.code) && h.onCalibrationError) {
+            h.onCalibrationError(err);
           } else {
             h.onCommandError?.(err);
           }
           break;
         }
+        case "CALIBRATION_STARTED": {
+          const p = msg.request_id ? pending.get(msg.request_id) : undefined;
+          if (p && p.kind === "calibration_start" && msg.request_id) {
+            window.clearTimeout(p.timer);
+            pending.delete(msg.request_id);
+            p.resolve(msg);
+          }
+          // Also tell the listener (even without a pending promise, e.g. after a client timeout) so
+          // its session state can never miss a session the server really started.
+          h.onCalibrationMessage?.(msg);
+          break;
+        }
+        case "CALIBRATION_STATUS":
+        case "CALIBRATION_PLAY_PROBE":
+        case "CALIBRATION_RESULT":
+        case "CALIBRATION_CANCELLED":
+          h.onCalibrationMessage?.(msg);
+          break;
         case "DEVICE_STATUS":
           h.onDeviceStatus(msg);
           break;
@@ -239,7 +328,7 @@ export function useRemoteSocket({
         pending.delete(requestId);
         reject(new RemoteTransportError("서버 응답 시간이 초과되었습니다."));
       }, COMMAND_TIMEOUT_MS);
-      pending.set(requestId, { zoneId, resolve, reject, timer });
+      pending.set(requestId, { kind: "zone", zoneId, resolve, reject, timer });
       try {
         ws.send(
           JSON.stringify({
@@ -257,6 +346,59 @@ export function useRemoteSocket({
     });
   }, []);
 
+  /**
+   * Starts a calibration session on the zone's paired kiosk. Resolves with the server's
+   * CALIBRATION_STARTED (carries the `session_id`), rejects with RemoteCommandError when refused
+   * (plan_forbidden / kiosk_offline / superseded / …) and RemoteTransportError when the socket is
+   * down, drops, or the server does not answer in time. The same message is also delivered to
+   * `onCalibrationMessage`.
+   */
+  const startCalibration = useCallback((zoneId: string, mode: CalibrationMode): Promise<CalibrationStartedMessage> => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new RemoteTransportError("실시간 연결이 없습니다."));
+    }
+    const requestId = newRequestId();
+    const pending = pendingRef.current;
+    return new Promise<CalibrationStartedMessage>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        pending.delete(requestId);
+        reject(new RemoteTransportError("서버 응답 시간이 초과되었습니다."));
+      }, COMMAND_TIMEOUT_MS);
+      pending.set(requestId, { kind: "calibration_start", zoneId, resolve, reject, timer });
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "CALIBRATION_START",
+            zone_id: zoneId,
+            mode,
+            request_id: requestId,
+          } satisfies CalibrationStartCommand)
+        );
+      } catch {
+        window.clearTimeout(timer);
+        pending.delete(requestId);
+        reject(new RemoteTransportError("명령을 전송하지 못했습니다."));
+      }
+    });
+  }, []);
+
+  /**
+   * Fire-and-forget calibration command (LEAKAGE_READY / PREVIEW / ABORT; prefer `startCalibration`
+   * for START). Returns `false` when the socket is not open or the frame could not be sent. Server
+   * refusals arrive via `onCalibrationError` (or `onCalibrationMessage` for CALIBRATION_CANCELLED).
+   */
+  const sendCalibrationCommand = useCallback((cmd: RemoteCalibrationCommand): boolean => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      ws.send(JSON.stringify(cmd));
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
   const connected = Boolean(token) && connection.token === token && connection.open;
-  return { connected, sendZoneCommand };
+  return { connected, sendZoneCommand, startCalibration, sendCalibrationCommand };
 }

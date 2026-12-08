@@ -107,6 +107,12 @@ class Zone(Base):
     theme_override: Mapped[str] = mapped_column(String(16), default="auto", nullable=False)  # auto | light | dark
     fft_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     is_playing: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    # Room Calibration AI (docs/ROOM_CALIBRATION_AI_DESIGN.md §6.1)
+    calibration_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
+    calibration_profile: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    calibration_backup: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
     clinic: Mapped["Clinic"] = relationship(back_populates="zones")
