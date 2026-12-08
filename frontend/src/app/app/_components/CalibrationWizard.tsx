@@ -121,6 +121,8 @@ const FEEDBACK_PAIRS: readonly (readonly [PreferenceFeedback, PreferenceFeedback
 ];
 
 const DEFAULT_MAX_ROUNDS = 3;
+/** C-C5: matches the server's remote-disconnect grace window before it cancels the session. */
+const RESUME_GRACE_MS = 15_000;
 const EQ_MIN_DB = -6;
 const EQ_MAX_DB = 3.5;
 
@@ -177,6 +179,10 @@ function errorCodeMessage(cal: CalMessages, code: string | undefined): string {
     case "session_not_found":
     case "invalid_session_id":
       return cal.cancelReasons.expired;
+    case "not_session_owner":
+      return cal.errorNotSessionOwner;
+    case "rate_limited":
+      return cal.errorRateLimited;
     default:
       return cal.errorGeneric;
   }
@@ -312,8 +318,18 @@ export function CalibrationWizard({
   /** The physically solved draft (wire form) the tuner composes every preview from. */
   const baseDraftRef = useRef<ZoneCalibrationProfile | null>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
+  /** C-C5: pending give-up timer while the remote socket is down during a live session. */
+  const resumeGraceTimerRef = useRef<number | null>(null);
+  const onGraceExpiredRef = useRef<() => void>(() => undefined);
 
   /* ---------------- low-level session helpers ---------------- */
+
+  const clearResumeGrace = useCallback(() => {
+    if (resumeGraceTimerRef.current !== null) {
+      window.clearTimeout(resumeGraceTimerRef.current);
+      resumeGraceTimerRef.current = null;
+    }
+  }, []);
 
   const disposePlayer = useCallback(() => {
     playerGenRef.current += 1;
@@ -328,8 +344,9 @@ export function CalibrationWizard({
     sessionIdRef.current = null;
     startingRef.current = false;
     setSessionLive(false);
+    clearResumeGrace();
     disposePlayer();
-  }, [disposePlayer]);
+  }, [clearResumeGrace, disposePlayer]);
 
   /** Cancel the live session on the kiosk (mic closes immediately) and forget it. */
   const abortSession = useCallback(() => {
@@ -649,6 +666,24 @@ export function CalibrationWizard({
         enterReview(msg.draft_profile);
         return true;
       }
+      case "CALIBRATION_RESUMED": {
+        // C-C5: the server re-attached this phone to its live session after a WS reconnect.
+        if (msg.session_id !== sessionIdRef.current) return false;
+        clearResumeGrace();
+        setNotice(null);
+        if (msg.phase === "measuring") {
+          if (phaseRef.current !== "review" && msg.stage !== "idle") setStage(msg.stage);
+        } else if (msg.phase === "tuning") {
+          if (phaseRef.current !== "review" && msg.draft_profile) {
+            // The RESULT frame was lost while offline: enter review with the server's draft.
+            enterReview(msg.draft_profile);
+          } else if (phaseRef.current === "review" && tuned) {
+            // Resync any preview/tuning tap made while briefly disconnected.
+            sendPreview(previewSide === "before" ? "bypass" : tuned);
+          }
+        }
+        return true;
+      }
       case "CALIBRATION_CANCELLED": {
         if (msg.session_id !== sessionIdRef.current) return false;
         const text = lookup(cal.cancelReasons, msg.reason, cal.cancelReasons.generic);
@@ -673,7 +708,11 @@ export function CalibrationWizard({
     if (err.sessionId && err.sessionId !== sid) return;
     const code = err.code;
     const sessionGone =
-      code === "session_not_found" || code === "invalid_session_id" || code === "kiosk_offline" || code === "superseded";
+      code === "session_not_found" ||
+      code === "invalid_session_id" ||
+      code === "kiosk_offline" ||
+      code === "superseded" ||
+      code === "not_session_owner";
     const text = errorCodeMessage(cal, code);
     if (!sessionGone) {
       setNotice(text);
@@ -703,11 +742,14 @@ export function CalibrationWizard({
 
   /* ---------------- remote socket drop ---------------- */
 
-  // The server cancels this phone's session as soon as its socket drops (remote_disconnected), so
-  // the wizard must not keep showing a live measurement. A received draft stays saveable.
+  // C-C5: the server keeps this phone's session alive for a short grace window after its socket
+  // drops (Mode B Wi-Fi handover while walking into the room, a brief screen lock). We keep the
+  // session locally, show a notice, and send CALIBRATION_RESUME as soon as the socket is back.
+  // Only if the grace window elapses offline do we give up (a received draft stays saveable).
   const onDisconnectedRef = useRef<() => void>(() => undefined);
+  const onReconnectedRef = useRef<() => void>(() => undefined);
   useEffect(() => {
-    onDisconnectedRef.current = () => {
+    const giveUp = () => {
       if (!sessionIdRef.current) return;
       const text = cal.cancelReasons.remote_disconnected;
       if (phaseRef.current === "review") {
@@ -717,10 +759,38 @@ export function CalibrationWizard({
         fail(text);
       }
     };
+    onDisconnectedRef.current = () => {
+      if (!sessionIdRef.current) return;
+      const p = phaseRef.current;
+      if (p !== "running" && p !== "review") {
+        giveUp();
+        return;
+      }
+      setNotice(cal.cancelReasons.remote_disconnected);
+      if (resumeGraceTimerRef.current === null) {
+        resumeGraceTimerRef.current = window.setTimeout(() => {
+          resumeGraceTimerRef.current = null;
+          onGraceExpiredRef.current();
+        }, RESUME_GRACE_MS);
+      }
+    };
+    onGraceExpiredRef.current = giveUp;
+    onReconnectedRef.current = () => {
+      const sid = sessionIdRef.current;
+      const p = phaseRef.current;
+      if (!sid || (p !== "running" && p !== "review")) return;
+      // Keep the grace timer running until CALIBRATION_RESUMED confirms the session survived.
+      sendCalibrationCommand({ type: "CALIBRATION_RESUME", zone_id: zoneId, session_id: sid });
+    };
   });
+  const prevConnectedRef = useRef(connected);
   useEffect(() => {
+    const was = prevConnectedRef.current;
+    prevConnectedRef.current = connected;
     if (!connected) onDisconnectedRef.current();
+    else if (!was) onReconnectedRef.current();
   }, [connected]);
+  useEffect(() => clearResumeGrace, [clearResumeGrace]);
 
   // Mode B: warm the probe-player chunk while the admin walks into the counseling room.
   useEffect(() => {

@@ -392,6 +392,7 @@ export class CalibrationWorkerSession {
       const measurement: RoomMeasurement = buildRoomMeasurement({
         mode,
         ambient,
+        // Scalar ESS features incl. C-H2 drrDb / nearField (computed before the RIR was wiped).
         ess,
         leakageSnrDb: mode === "dual" ? this.leakageSnrDb : null,
         referenceMasterVolume: Number.isFinite(referenceMasterVolume) ? referenceMasterVolume : 65,

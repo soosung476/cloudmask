@@ -37,7 +37,7 @@ from app.api.serializers import (  # re-exported for backwards compatibility
 )
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.ratelimit import enforce_rate_limit, rate_limit
+from app.core.ratelimit import enforce_rate_limit, rate_limit, rate_limiter
 from app.core.security import (
     create_access_token,
     create_refresh_token,
@@ -391,12 +391,32 @@ async def auth_me(
     }
 
 
+WS_TICKET_RATE_LIMIT = 30
+WS_TICKET_RATE_WINDOW_SECONDS = 60
+
+
+def _enforce_fixed_rate_limit(key: str, limit: int, window_seconds: float) -> None:
+    """Like `enforce_rate_limit`, but with a fixed (non-settings) limit/window."""
+    if not settings.rate_limit_enabled:
+        return
+    allowed, retry_after = rate_limiter.hit(key, limit, window_seconds)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.",
+            headers={"Retry-After": str(int(retry_after) + 1)},
+        )
+
+
 @router.post("/auth/ws-ticket", response_model=WsTicketResponse)
 async def issue_ws_ticket(
     user: User = Depends(get_current_user),
     clinic: Clinic = Depends(get_current_clinic),
 ) -> WsTicketResponse:
     """30 s single-use ticket for `/ws/remote?ticket=…` so the long-lived JWT never sits in a URL."""
+    # P-H5: per-user cap so one account cannot flood the bounded global ticket store
+    # and evict other clinics' pending tickets.
+    _enforce_fixed_rate_limit(f"ws_ticket:{user.id}", WS_TICKET_RATE_LIMIT, WS_TICKET_RATE_WINDOW_SECONDS)
     ticket = ws_manager.issue_ws_ticket(user.id, clinic.id)
     return WsTicketResponse(ticket=ticket, expires_in=int(WS_TICKET_TTL_SECONDS))
 
@@ -993,6 +1013,9 @@ async def pair_kiosk(
     clinic: Clinic = Depends(get_current_clinic),
     db: AsyncSession = Depends(get_db),
 ) -> ZoneOut:
+    # P-H4: per-clinic bucket on top of the per-IP dependency so rotating source IPs
+    # cannot brute-force the 6-digit pairing code space against one clinic.
+    enforce_rate_limit(f"kiosk_pair_clinic:{clinic.id}", "rate_limit_pair")
     zone = await _require_zone(db, payload.zone_id, clinic.id, "연결할 존을 찾을 수 없습니다.")
 
     dev_res = await db.execute(

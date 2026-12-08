@@ -7,6 +7,7 @@
  *   T8     420 ms Bluetooth delay (0–500 ms GCC-PHAT range): delay tracking, hint, detection
  *   T9     BoostController units: hangover without floor, boostCap, stuck-boost safety reset
  *   T10    "ai-degraded" (NLMS bypass + 2 dB cap)
+ *   T11    reverberant waiting room (RT60 0.85 s, 96 ms echo tail): RT60-adaptive NLMS (8 taps)
  *
  * Runs the REAL production pipeline — `VoiceAiPipeline` from voice-ai.worker.ts
  * (EchoSuppressor → Gate 0 → SileroVadDetector(silero_vad_v5.onnx, onnxruntime-web WASM) →
@@ -28,6 +29,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   SR,
+  addReverb,
   airConditioner,
   backgroundNoise,
   chairScrape,
@@ -35,12 +37,15 @@ import {
   dbToAmp,
   dentalDrill,
   doorSlam,
+  gaussian,
   makeReference,
   meanSquare,
   mixInto,
+  mulberry32,
   nearbyTalker,
   powDb,
   roomEcho,
+  scaleInPlace,
   wallTransmit,
 } from "./synth.mjs";
 
@@ -138,6 +143,7 @@ async function loadModules(entry) {
  * Feed (mic, ref) through a fresh VoiceAiPipeline.
  * hooks.beforeFrame(i, pipeline) runs before frame i (e.g. notifyVolumeChange).
  * hooks.pipeline: VoiceAiPipelineOptions (delay hint, degraded mode, boost cap).
+ * hooks.rt60: Room-Calibration RT60 (s) applied right after construction, like the Worker's INIT.
  * hooks.loop: CLOSED LOOP — `mic`/`ref` are then the 0 dB-boost base signals: { echo, rest,
  *   delayMs, gainPerDb }. Every frame the speaker output (ref) is scaled by the controller's
  *   current boost and the acoustic echo of each sample by the boost that was playing when that
@@ -147,6 +153,7 @@ async function runPipeline(mic, ref, hooks = {}) {
   const detector = new SileroVadDetector();
   await detector.init({ modelUrl: "/ml/silero_vad_v5.onnx", modelBytes, wasmBinary });
   const pipe = new mod.VoiceAiPipeline(detector, hooks.pipeline);
+  if (hooks.rt60 !== undefined) pipe.setRt60(hooks.rt60);
   const loop = hooks.loop;
   const nFrames = Math.floor(Math.min(mic.length, ref.length) / FRAME);
   const frameGain = loop ? new Float32Array(nFrames) : null;
@@ -197,6 +204,7 @@ async function runPipeline(mic, ref, hooks = {}) {
     procTimes.push(res.procMs);
   }
   if (pipe.consecutiveInferErrors > 0) throw new Error("inference errors during run");
+  tr.nlmsTaps = pipe.echo.nlmsTaps;
   await pipe.dispose();
   return tr;
 }
@@ -209,10 +217,56 @@ const MASKER_DB = -22; // reference RMS (dBFS)
 const ECHO_GAIN_DB = -10; // speaker → mic room attenuation
 const BG_DB = -64;
 
-function selfOutput(mode, seconds, seed, { delayMs, jitterMs = 0, refGain = null }) {
+/**
+ * Reverberant waiting-room echo (T11): direct path at `delayMs` + early reflections + a Gaussian
+ * diffuse tail with an RT60 exponential envelope (−60 dB / rt60), cosine-faded to zero at
+ * `tailMs`. The diffuse energy is `wetDb` relative to direct + early (beyond the critical
+ * distance), so a large share of the echo lies beyond the default 32 ms NLMS span. The total echo
+ * is normalized to ECHO_GAIN_DB below the reference, like roomEcho().
+ */
+function longReverbEcho(ref, { delayMs, rt60, tailMs = 96, wetDb = 0, seed }) {
+  const rand = mulberry32(seed);
+  const len = Math.round((tailMs / 1000) * SR);
+  const h = new Float64Array(len);
+  h[0] = 1;
+  [3.1, 7.4, 11.9, 17.3, 23.8].forEach((ms, k) => {
+    h[Math.round((ms / 1000) * SR)] += [0.45, 0.35, 0.3, 0.22, 0.18][k] * (rand() < 0.5 ? -1 : 1);
+  });
+  let dryE = 0;
+  for (let i = 0; i < len; i++) dryE += h[i] * h[i];
+  const d = new Float64Array(len);
+  const start = Math.round(0.002 * SR);
+  const fade = Math.round(0.008 * SR);
+  let wetE = 0;
+  for (let i = start; i < len; i++) {
+    const t = i / SR;
+    const env = Math.pow(10, (-3 * t) / rt60); // amplitude: −60 dB at t = rt60
+    const f = i >= len - fade ? 0.5 + 0.5 * Math.cos((Math.PI * (i - (len - fade))) / fade) : 1;
+    d[i] = gaussian(rand) * env * f;
+    wetE += d[i] * d[i];
+  }
+  const wg = Math.sqrt((dryE * Math.pow(10, wetDb / 10)) / wetE);
+  for (let i = 0; i < len; i++) h[i] += wg * d[i];
+  const n = ref.length;
+  const dly = Math.round((delayMs / 1000) * SR);
+  const echo = new Float32Array(n);
+  for (let i = dly; i < n; i++) {
+    const base = i - dly;
+    const jMax = Math.min(len - 1, base);
+    let s = 0;
+    for (let j = 0; j <= jMax; j++) s += h[j] * ref[base - j];
+    echo[i] = s;
+  }
+  return scaleInPlace(echo, Math.sqrt(meanSquare(ref) / Math.max(meanSquare(echo), 1e-20)) * dbToAmp(ECHO_GAIN_DB));
+}
+
+function selfOutput(mode, seconds, seed, { delayMs, jitterMs = 0, refGain = null, longRt60 = null }) {
   const ref = makeReference(mode, seconds, seed, MASKER_DB);
   if (refGain) for (let i = 0; i < ref.length; i++) ref[i] *= refGain(i);
-  const echo = roomEcho(ref, { delayMs, jitterMs, gainDb: ECHO_GAIN_DB, seed: seed + 11 });
+  const echo =
+    longRt60 !== null
+      ? longReverbEcho(ref, { delayMs, rt60: longRt60, seed: seed + 11 })
+      : roomEcho(ref, { delayMs, jitterMs, gainDb: ECHO_GAIN_DB, seed: seed + 11 });
   const mic = Float32Array.from(echo);
   mixInto(mic, backgroundNoise(mic.length, seed + 23, BG_DB));
   return { ref, echo, mic };
@@ -727,6 +781,62 @@ async function T10(speech) {
 }
 
 // ---------------------------------------------------------------------------
+// T11 — reverberant waiting room (RT60 0.85 s): RT60-adaptive NLMS tail (V-H1)
+// ---------------------------------------------------------------------------
+
+async function T11(speech) {
+  const RT60 = 0.85;
+  const eo = { delayMs: 20, longRt60: RT60 };
+  const parts = [];
+
+  // (a) RT60 → tap mapping (pure EchoSuppressor, no detector).
+  const { EchoSuppressor } = await import(pathToFileURL(path.join(BUILD_DIR, "echoSuppressor.mjs")).href);
+  const es = new EchoSuppressor();
+  const seq = [];
+  seq.push(es.nlmsTaps); // default
+  for (const v of [undefined, NaN, 0.6, undefined, 0.3, 0.75, 0.55, 0.549, RT60]) {
+    es.setRt60(v);
+    seq.push(es.nlmsTaps);
+  }
+  const expected = [4, 4, 4, 6, 6, 4, 8, 6, 4, 8];
+  const mapOk = seq.every((t, i) => t === expected[i]);
+  parts.push(`taps default/undef/NaN/0.6/undef/0.3/0.75/0.55/0.549/0.85 = ${seq.join("/")}${mapOk ? "" : ` (expected ${expected.join("/")})`}`);
+
+  // (b) Silence in the reverberant room: default 4 taps vs setRt60(0.85) → 8 taps (64 ms).
+  const seconds = 40;
+  const { ref, mic } = selfOutput("cloud", seconds, 1100, eo);
+  const tail10 = (tr) => meanOf(tr.erle, Math.max(0, tr.n - Math.ceil(10 / FRAME_SEC)));
+  const tr4 = await runPipeline(mic, ref);
+  const tr8 = await runPipeline(mic, ref, { rt60: RT60 });
+  const erle4 = tail10(tr4);
+  const erle8 = tail10(tr8);
+  const mx4 = maxOf(tr4.boost);
+  const mx8 = maxOf(tr8.boost);
+  parts.push(
+    `silent 4 taps (${tr4.nlmsTaps}): ERLE ${f2(erle4)} dB, max ${f2(mx4)} dB${activeSegments(tr4, 3)}`,
+    `silent setRt60(${RT60}) → ${tr8.nlmsTaps} taps: ERLE ${f2(erle8)} dB, max ${f2(mx8)} dB${activeSegments(tr8, 3)}`
+  );
+
+  // (c) Nearby talker in the same reverberant room, SNR +6 dB, 8 taps.
+  const talkerFx = (s) => addReverb(nearbyTalker(s), RT60, -8);
+  const r = await speechScene(speech, talkerFx, 6, "blue_sky", 1101, eo, { rt60: RT60 });
+  parts.push(
+    `speech (${r.tr.nlmsTaps} taps): TPR ${pct(r.tpr)} (raw VAD ${pct(r.vadTpr)}, ${r.pos} speech frames), peak ${f2(r.peak)} dB, ` +
+      `γ² speech/none ${f2(r.cohSpeech)}/${f2(r.cohNoSpeech)}, ERLE ${f2(r.erle)} dB`
+  );
+
+  record(
+    "T11",
+    `reverberant waiting room RT60 ${RT60} s (96 ms tail): RT60-adaptive NLMS 4 → 8 taps`,
+    mapOk && tr8.nlmsTaps === 8 && r.tr.nlmsTaps === 8 && erle8 > erle4 && erle8 >= 6 && mx8 <= 0.2 &&
+      r.tpr >= 0.9 && r.peak >= 2.0,
+    `taps ${tr8.nlmsTaps} (= 8), ERLE ${f2(erle8)} dB vs ${f2(erle4)} dB @4 taps (> 4-tap, ≥ 6), silent max ${mx8.toFixed(3)} dB (≤ 0.2), ` +
+      `speech TPR ${pct(r.tpr)} (≥ 90%), peak ${f2(r.peak)} dB (≥ 2.0)`,
+    parts.join(" | ")
+  );
+}
+
+// ---------------------------------------------------------------------------
 // 6. Main
 // ---------------------------------------------------------------------------
 
@@ -757,6 +867,7 @@ async function main() {
   if (run("T8")) await T8(speech);
   if (run("T9")) await T9();
   if (run("T10")) await T10(speech);
+  if (run("T11")) await T11(speech);
 
   const meanInfer = inferTimes.reduce((a, b) => a + b, 0) / Math.max(1, inferTimes.length);
   const p95Infer = percentile(inferTimes, 0.95);

@@ -54,7 +54,7 @@ export interface AdaptiveVoiceSensorOptions {
 }
 
 /** Versioned so the service worker / HTTP cache never serve a stale processor after an update. */
-const WORKLET_URL = "/worklets/voice-capture.worklet.js?v=2";
+const WORKLET_URL = "/worklets/voice-capture.worklet.js?v=3";
 const WORKLET_NAME = "cloudmask-voice-capture";
 const MODEL_URL = "/ml/silero_vad_v5.onnx";
 /**

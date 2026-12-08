@@ -12,7 +12,8 @@
  *     non-speech frames with an audible reference. Accepted only when the peak-to-mean ratio (PMR)
  *     is high; small moves are smoothed, large moves (Bluetooth reconnect) need two agreeing windows.
  *  3. 256-pt STFT (√Hann analysis + synthesis = Hann, 50 % overlap, 128-sample hop, 129 bins):
- *     per-bin 4-tap complex NLMS on the delay-aligned reference as a two-filter (MDF-style) pair:
+ *     per-bin 4-tap (32 ms; 6 / 8 taps = 48 / 64 ms in reverberant rooms via setRt60()) complex
+ *     NLMS on the delay-aligned reference as a two-filter (MDF-style) pair:
  *     a protected foreground frozen during double-talk and a background that always adapts at a
  *     low step size and is copied over when its residual is clearly lower. Double-talk freezing is
  *     overridden per bin by the mic–ref magnitude-squared coherence γ²_mr (echo-dominant bins keep
@@ -63,9 +64,9 @@ const DELAY_AGREE_SAMPLES = 48; // 3 ms
 /** Align the reference this many samples early so jitter never makes the echo non-causal. */
 const DELAY_MARGIN = 96; // 6 ms
 /**
- * After calibration the alignment only moves when the echo leaves the band the 4-tap (≈ 32 ms)
- * subband NLMS absorbs by itself: lead = τ − dUsed must stay in [LEAD_MIN, LEAD_MAX]. Small
- * re-alignments would shift the reference under converged weights (sub-hop phase error → residual
+ * After calibration the alignment only moves when the echo leaves the band the ≥ 4-tap (≥ 32 ms)
+ * subband NLMS absorbs by itself (activeTaps ≥ 4 always, so the band also holds for 6 / 8 taps):
+ * lead = τ − dUsed must stay in [LEAD_MIN, LEAD_MAX]. Small re-alignments would shift the reference under converged weights (sub-hop phase error → residual
  * jump → DTD freeze → stuck excess), so BT jitter of ±3 ms (±48 samples) never triggers one.
  */
 const DELAY_LEAD_MIN = 32; // 2 ms: about to become non-causal
@@ -90,7 +91,22 @@ const VOLUME_SETTLE_FRAMES = Math.ceil(0.5 / FRAME_SEC);
 const FAST_COUPLING_FRAMES = Math.ceil(1.5 / FRAME_SEC);
 
 // ---- NLMS / suppression --------------------------------------------------------
-const NLMS_TAPS = 4;
+/**
+ * Reference-history / weight storage: 8 taps × 8 ms hop = 64 ms echo tail (V-H1). Only
+ * `activeTaps` of them are used: 4 (32 ms, default — no extra CPU in normal rooms), 6 (48 ms) or
+ * 8 (64 ms) chosen from the Room-Calibration RT60 by setRt60(). The history ring always advances
+ * over all MAX_NLMS_TAPS slots, so newly activated tail taps immediately see valid spectra.
+ */
+const MAX_NLMS_TAPS = 8;
+const DEFAULT_NLMS_TAPS = 4;
+/** RT60 (s) at/above which the NLMS tail grows to 6 taps (48 ms) / 8 taps (64 ms). */
+const RT60_TAPS6_SEC = 0.55;
+const RT60_TAPS8_SEC = 0.75;
+/**
+ * γ²_mr is maxed over the first 4 taps only: it exists to absorb the ≤ 12 ms alignment lead
+ * (DELAY_LEAD_MAX), not the reverb tail, and a max over more taps would bias it upwards.
+ */
+const COH_TAPS = 4;
 const NLMS_MU = 0.25;
 const NLMS_MU_FAST = 0.5;
 /**
@@ -215,6 +231,13 @@ function isValidDelayHint(ms: number | null | undefined): ms is number {
   return typeof ms === "number" && Number.isFinite(ms) && ms > 0 && ms < DELAY_HINT_MAX_MS;
 }
 
+/** NLMS tail length (taps of 8 ms) for a finite RT60 (s). */
+function tapsForRt60(rt60Sec: number): number {
+  if (rt60Sec >= RT60_TAPS8_SEC) return 8;
+  if (rt60Sec >= RT60_TAPS6_SEC) return 6;
+  return DEFAULT_NLMS_TAPS;
+}
+
 export class EchoSuppressor {
   // ---- reference timeline ----
   private readonly refRing = new Float32Array(REF_RING);
@@ -248,15 +271,21 @@ export class EchoSuppressor {
   private readonly ola = new Float64Array(HOP);
   private readonly mRe = new Float64Array(BINS);
   private readonly mIm = new Float64Array(BINS);
-  /** Reference spectral history, tap-major: [tap * BINS + k], tap 0 = newest. */
-  private readonly hRe = new Float64Array(NLMS_TAPS * BINS);
-  private readonly hIm = new Float64Array(NLMS_TAPS * BINS);
+  /**
+   * Reference spectral history ring over MAX_NLMS_TAPS slots: tap l lives in slot
+   * (hHead + l) % MAX_NLMS_TAPS, i.e. [slot * BINS + k], tap 0 = newest.
+   */
+  private readonly hRe = new Float64Array(MAX_NLMS_TAPS * BINS);
+  private readonly hIm = new Float64Array(MAX_NLMS_TAPS * BINS);
   private hHead = 0;
-  private readonly wRe = new Float64Array(NLMS_TAPS * BINS);
-  private readonly wIm = new Float64Array(NLMS_TAPS * BINS);
-  /** Background (always-adapting) path weights. */
-  private readonly bRe = new Float64Array(NLMS_TAPS * BINS);
-  private readonly bIm = new Float64Array(NLMS_TAPS * BINS);
+  /** Foreground weights, tap-major [l * BINS + k]; taps ≥ activeTaps are kept at zero. */
+  private readonly wRe = new Float64Array(MAX_NLMS_TAPS * BINS);
+  private readonly wIm = new Float64Array(MAX_NLMS_TAPS * BINS);
+  /** Background (always-adapting) path weights (same layout as wRe/wIm). */
+  private readonly bRe = new Float64Array(MAX_NLMS_TAPS * BINS);
+  private readonly bIm = new Float64Array(MAX_NLMS_TAPS * BINS);
+  /** Taps in use (4 / 6 / 8 → 32 / 48 / 64 ms), see setRt60(). */
+  private activeTaps = DEFAULT_NLMS_TAPS;
   private readonly efRe = new Float64Array(BINS);
   private readonly efIm = new Float64Array(BINS);
   private readonly ebRe = new Float64Array(BINS);
@@ -273,10 +302,10 @@ export class EchoSuppressor {
   private frozenHops = 0;
   /** EMA auto-spectra |M|², |R_l|² and cross-spectra M·conj(R_l) per tap (γ²_mr, tap-major). */
   private readonly sMM = new Float64Array(BINS);
-  private readonly sRR = new Float64Array(NLMS_TAPS * BINS);
-  private readonly sMRre = new Float64Array(NLMS_TAPS * BINS);
-  private readonly sMRim = new Float64Array(NLMS_TAPS * BINS);
-  /** Per-bin γ²_mr (max over the 4 reference taps → robust to the ≤ 12 ms alignment lead). */
+  private readonly sRR = new Float64Array(COH_TAPS * BINS);
+  private readonly sMRre = new Float64Array(COH_TAPS * BINS);
+  private readonly sMRim = new Float64Array(COH_TAPS * BINS);
+  /** Per-bin γ²_mr (max over the first 4 reference taps → robust to the ≤ 12 ms alignment lead). */
   private readonly coh = new Float64Array(BINS);
   /** Smoothed band powers of the raw mic and the linear residual (ERLE). */
   private erleMic = 0;
@@ -481,6 +510,40 @@ export class EchoSuppressor {
     return this.linearBypass;
   }
 
+  /** Active NLMS taps (4 / 6 / 8 → 32 / 48 / 64 ms echo tail). */
+  get nlmsTaps(): number {
+    return this.activeTaps;
+  }
+
+  /**
+   * Room-Calibration RT60 (s) → NLMS tail length (V-H1): ≥ 0.75 s → 8 taps (64 ms), ≥ 0.55 s →
+   * 6 taps (48 ms), otherwise 4 taps (32 ms). A non-finite value (no measurement yet) keeps the
+   * current length (4 taps unless an RT60 was set before).
+   *
+   * Growing: the history ring already holds valid spectra for the new tail, and its (zero) weights
+   * leave the current echo estimate unchanged, so only a faster re-convergence is requested.
+   * Shrinking: the remaining taps were converged jointly with the dropped tail, so the foreground
+   * restarts and new onsets are blocked while settling (no boost spike), like a realignment.
+   */
+  setRt60(rt60Sec: number | undefined): void {
+    if (typeof rt60Sec !== "number" || !Number.isFinite(rt60Sec)) return;
+    const next = tapsForRt60(rt60Sec);
+    const prev = this.activeTaps;
+    if (next === prev) return;
+    this.activeTaps = next;
+    // Every tap ≥ min(prev, next) starts (or stays) at exactly zero in both paths.
+    const from = Math.min(prev, next) * BINS;
+    this.wRe.fill(0, from);
+    this.wIm.fill(0, from);
+    this.bRe.fill(0, from);
+    this.bIm.fill(0, from);
+    if (next < prev) {
+      this.resetAdaptiveFilter();
+      if (!this.calibrating) this.settleLeft = Math.max(this.settleLeft, FAST_COUPLING_FRAMES);
+    }
+    this.fastCouplingLeft = Math.max(this.fastCouplingLeft, FAST_COUPLING_FRAMES);
+  }
+
   process(mic: Float32Array, ref: Float32Array, ctl: EchoControl): EchoFrameResult {
     const T = this.totalRef;
     let refMs = 0;
@@ -510,6 +573,7 @@ export class EchoSuppressor {
     const mu = this.calibrating || this.fastCouplingLeft > 0 ? NLMS_MU_FAST : NLMS_MU;
     const muB = adaptAll ? mu : NLMS_MU_BG;
     const bypass = this.linearBypass;
+    const taps = this.activeTaps;
 
     let mSum = 0;
     let cohNum = 0;
@@ -539,8 +603,9 @@ export class EchoSuppressor {
       }
       this.fft.transform(this.fRe, this.fIm, false);
 
-      // Advance reference history ring (tap 0 = newest).
-      this.hHead = (this.hHead + NLMS_TAPS - 1) % NLMS_TAPS;
+      // Advance reference history ring (tap 0 = newest). Always over all MAX_NLMS_TAPS slots so
+      // a later setRt60() tail growth sees valid history.
+      this.hHead = (this.hHead + MAX_NLMS_TAPS - 1) % MAX_NLMS_TAPS;
       const head = this.hHead * BINS;
       let refBinMean = 0;
       for (let k = 0; k < BINS; k++) {
@@ -570,8 +635,8 @@ export class EchoSuppressor {
         const mm = this.sMM[k] + COH_SMOOTH * (mr * mr + mi * mi - this.sMM[k]);
         this.sMM[k] = mm;
         let best = 0;
-        for (let l = 0; l < NLMS_TAPS; l++) {
-          const hIdx = ((this.hHead + l) % NLMS_TAPS) * BINS + k;
+        for (let l = 0; l < COH_TAPS; l++) {
+          const hIdx = ((this.hHead + l) % MAX_NLMS_TAPS) * BINS + k;
           const sIdx = l * BINS + k;
           const xr = this.hRe[hIdx];
           const xi = this.hIm[hIdx];
@@ -606,8 +671,8 @@ export class EchoSuppressor {
         let si = 0;
         let br = 0;
         let bi = 0;
-        for (let l = 0; l < NLMS_TAPS; l++) {
-          const hIdx = ((this.hHead + l) % NLMS_TAPS) * BINS + k;
+        for (let l = 0; l < taps; l++) {
+          const hIdx = ((this.hHead + l) % MAX_NLMS_TAPS) * BINS + k;
           const wIdx = l * BINS + k;
           const xr = this.hRe[hIdx];
           const xi = this.hIm[hIdx];
@@ -700,9 +765,9 @@ export class EchoSuppressor {
       // A background that clearly beats the foreground in a bin is copied over (MDF-style).
       for (let k = 1; !bypass && k < BINS - 1; k++) {
         let norm = delta;
-        for (let l = 0; l < NLMS_TAPS; l++) {
-          const hIdx = ((this.hHead + l) % NLMS_TAPS) * BINS + k;
-          norm += this.hRe[hIdx] * this.hRe[hIdx] + this.hIm[hIdx] * this.hIm[hIdx];
+        for (let l = 0; l < taps; l++) {
+          const hIdx = ((this.hHead + l) % MAX_NLMS_TAPS) * BINS + k;
+          norm +=this.hRe[hIdx] * this.hRe[hIdx] + this.hIm[hIdx] * this.hIm[hIdx];
         }
         const gF = freeze && this.coh[k] <= COH_ECHO ? 0 : mu / norm;
         const gB = muB / norm;
@@ -711,8 +776,8 @@ export class EchoSuppressor {
         const ebr = this.ebRe[k];
         const ebi = this.ebIm[k];
         const copy = this.pB[k] < BG_COPY_RATIO * this.pF[k];
-        for (let l = 0; l < NLMS_TAPS; l++) {
-          const hIdx = ((this.hHead + l) % NLMS_TAPS) * BINS + k;
+        for (let l = 0; l < taps; l++) {
+          const hIdx = ((this.hHead + l) % MAX_NLMS_TAPS) * BINS + k;
           const wIdx = l * BINS + k;
           const xr = this.hRe[hIdx];
           const xi = this.hIm[hIdx];

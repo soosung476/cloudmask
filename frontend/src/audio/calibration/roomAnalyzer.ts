@@ -4,7 +4,8 @@
  *  - analyzeAmbientFloor:   20th-percentile 1/3-octave noise floor + stationarity check.
  *  - estimateGccPhatDelay:  band-limited (200Hz–4kHz) GCC-PHAT acoustic delay.
  *  - analyzeEssRir:         dual-ESS alignment + coherent averaging, Farina deconvolution →
- *                           h1 RIR, h2/h3 THD, 1/3-oct H_rel, Lundeby/Schroeder octave RT60.
+ *                           h1 RIR, h2/h3 THD, 1/3-oct H_rel, Lundeby/Schroeder octave RT60,
+ *                           DRR + near-field placement flag (C-H2).
  *  - analyzeLeakageProbe:   Mode B LTASS through-wall 75th-percentile excess SNR (probe window
  *                           located by GCC-PHAT / excess-energy search — no fixed lead-in).
  *                           Optional 2-stage reference (C-C2): TL_b = P_ref(b) − P_rx(b) cancels
@@ -676,6 +677,79 @@ const RT60_NEUTRAL_SEC = 0.45;
 const ESS_MIN_PMR = 15;
 const ESS_MIN_PEAK_DB = -65;
 
+/** DRR direct window half-width after the h1 peak (s) and reverberant-tail end (s), both re. the peak. */
+const DRR_DIRECT_SEC = 0.0025;
+const DRR_TAIL_END_SEC = 0.25;
+/**
+ * Detection limit of a noise-buried reverberant tail: the tail energy is never taken below this
+ * fraction of the tail window's noise energy, so a low-SNR far-field sweep (diffuse tail lost in
+ * the noise while the compact direct sound survives) cannot read as a near-field DRR.
+ */
+const DRR_TAIL_NOISE_FLOOR = 0.1;
+const DRR_MIN_DB = -20;
+const DRR_MAX_DB = 40;
+/**
+ * C-H2 near-field thresholds. Wired path: < 2 ms acoustic + I/O delay ⇒ < ≈ 0.7 m. Any latency
+ * (Bluetooth): DRR > 14 dB ⇒ deep in the direct field (≈ ≤ 0.2 m for a clinic room; a 1–2 m
+ * placement reads ≈ −6…+6 dB, the synthetic benchmark rooms ≈ −5…+1 dB).
+ */
+const NEAR_FIELD_MAX_DELAY_MS = 2.0;
+const NEAR_FIELD_MIN_DRR_DB = 14.0;
+
+/**
+ * Speech-band DRR high-pass (Hz). The ESS band reaches 100 Hz, whose band-limited "direct" impulse
+ * spreads over ~5–10 ms and would cap a broadband DRR at ≈ 17 dB even with zero reverberation; a
+ * 500 Hz 2nd-order Butterworth high-pass keeps > 99.5 % of the direct energy inside ±2.5 ms.
+ */
+const DRR_HIGHPASS_HZ = 500;
+
+/**
+ * Direct-to-reverberant ratio (dB) of the Farina IR `ir` around its linear peak `peak`, measured
+ * in h1 coordinates (h1 = ir[h1Start…h1End), peak at `RIR_PRE_SAMPLES`): direct [h1 0, pre + 2.5 ms),
+ * reverberant [pre + 2.5 ms, min(h1 length, pre + 250 ms)). The IR is first high-passed at 500 Hz;
+ * the deconvolution noise (robust median of the same filtered IR, 120…20 ms before the peak,
+ * outside the harmonic windows) is subtracted from both windows.
+ */
+function directToReverberantDb(
+  ir: Float64Array,
+  peak: number,
+  h1Start: number,
+  h1End: number,
+  exclude: Array<[number, number]>,
+  sr: number
+): number {
+  const noiseFrom = peak - Math.round(0.12 * sr);
+  const noiseTo = peak - Math.round(0.02 * sr);
+  const dEndAbs = Math.min(h1End, peak + Math.round(DRR_DIRECT_SEC * sr));
+  const tEndAbs = Math.min(h1End, peak + Math.round(DRR_TAIL_END_SEC * sr));
+  if (dEndAbs <= h1Start) return DRR_MIN_DB;
+  // Filter from 30 ms before the noise window so the high-pass start-up transient has decayed.
+  const segStart = clamp(noiseFrom - Math.round(0.03 * sr), 0, h1Start);
+  const segEnd = clamp(tEndAbs, segStart, ir.length);
+  const hp = biquadCoefficients({ type: "highpass", freq: DRR_HIGHPASS_HZ, q: BUTTERWORTH2_Q_DB }, sr);
+  const y = biquadFilter(ir.subarray(segStart, segEnd), hp);
+  const rel = (i: number) => i - segStart;
+  const noiseRaw = robustNoisePerSample(
+    y,
+    rel(Math.max(segStart, noiseFrom)),
+    rel(Math.max(segStart, noiseTo)),
+    exclude.map(([lo, hi]): [number, number] => [rel(lo), rel(hi)])
+  );
+  const noise = Number.isFinite(noiseRaw) && noiseRaw > 0 ? noiseRaw : 0;
+  let direct = 0;
+  for (let i = rel(h1Start); i < rel(dEndAbs); i++) direct += y[i] * y[i];
+  let tail = 0;
+  for (let i = rel(dEndAbs); i < rel(tEndAbs); i++) tail += y[i] * y[i];
+  const dLen = dEndAbs - h1Start;
+  const tailLen = Math.max(0, tEndAbs - dEndAbs);
+  if (tailLen < Math.round(0.05 * sr)) return DRR_MIN_DB;
+  const directEx = direct - noise * dLen;
+  if (!(directEx > MIN_POW)) return DRR_MIN_DB;
+  const tailEx = Math.max(tail - noise * tailLen, DRR_TAIL_NOISE_FLOOR * noise * tailLen, MIN_POW);
+  const drr = 10 * Math.log10(directEx / tailEx);
+  return Number.isFinite(drr) ? clamp(drr, DRR_MIN_DB, DRR_MAX_DB) : DRR_MIN_DB;
+}
+
 /**
  * Full Mode A Step A2 analysis of a dual-ESS recording. `micDual` and `refDual` (the played
  * dual-ESS signal as rendered, possibly with leading silence) must share the same time origin;
@@ -831,6 +905,12 @@ export function analyzeEssRir(
 
   const rirPeakDb = 20 * Math.log10(Math.max(1e-10, peakAbs));
   const minSweepPmr = Math.min(pmrs[0], pmrs[1]);
+  const isValid = minSweepPmr >= ESS_MIN_PMR && rirPeakDb > ESS_MIN_PEAK_DB;
+
+  // C-H2: placement reliability (only meaningful for a sweep that passed the quality gate).
+  const drrDb = directToReverberantDb(ir, peak, h1Start, h1Start + h1Len, exclude, sr);
+  const nearField =
+    isValid && ((Number.isFinite(delayMs) && delayMs > 0 && delayMs < NEAR_FIELD_MAX_DELAY_MS) || drrDb > NEAR_FIELD_MIN_DRR_DB);
 
   return {
     delayMs,
@@ -844,8 +924,10 @@ export function analyzeEssRir(
     rirPeakDb,
     rir: Float32Array.from(h1),
     delayPmr: minSweepPmr,
-    isValid: minSweepPmr >= ESS_MIN_PMR && rirPeakDb > ESS_MIN_PEAK_DB,
+    isValid,
     essPassbandDb,
+    drrDb,
+    nearField,
   };
 }
 
@@ -863,6 +945,8 @@ const LEAK_ENERGY_WIN_SLACK_SEC = 1.5;
 const P75_OVER_P20 = 1.5;
 /** Reference bands below this SNR (dB) cannot support a TL estimate (§4.3: < 10 dB → invalid). */
 export const LEAK_REF_MIN_SNR_DB = 10;
+/** Noise-limited through-wall band: P_rx floor as a fraction of the ambient floor (−10 dB). */
+const LEAK_UNDETECTED_RX_FLOOR = 0.1;
 
 const ltassRefCache = new Map<string, Float32Array>();
 function ltassReference(sr: number, durationSec: number = LEAK_PROBE_SEC): Float32Array {
@@ -1106,8 +1190,10 @@ export function analyzeLeakageProbeDetailed(
     refSnrDb[b] = excessSnrDb(pRef, safeAmb[b]);
     if (refSnrDb[b] < LEAK_REF_MIN_SNR_DB) continue;
     refValidBands++;
-    // Transmission below the noise floor only bounds TL from below: floor P_rx at 1 % of the floor.
-    const pRx = Math.max(rxEx[b], 0.01 * safeAmb[b]);
+    // Transmission below the noise floor only bounds TL from below. Floor P_rx at the realistic
+    // p75 detection limit (−10 dB re. the floor): the former −20 dB floor credited undetected
+    // bands with ~10 dB more TL than the measurement can support (overstated insulation).
+    const pRx = Math.max(rxEx[b], LEAK_UNDETECTED_RX_FLOOR * safeAmb[b]);
     tlDb[b] = 10 * Math.log10(pRef / pRx);
     const sLeak = speech[b] * Math.pow(10, -tlDb[b] / 10);
     twoStageSnr[b] = excessSnrDb(sLeak, safeAmb[b]);
@@ -1182,5 +1268,7 @@ export function buildRoomMeasurement(params: BuildRoomMeasurementParams): RoomMe
     ambientIsSteady: ambient.isSteady,
     essPassbandDb: ess.essPassbandDb,
     isValid: ess.isValid,
+    drrDb: ess.drrDb,
+    nearField: ess.nearField,
   };
 }

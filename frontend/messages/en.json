@@ -625,7 +625,8 @@
         "speaker_distortion_volume_capped": "The speaker distorts at high volume, so the safe maximum volume was capped.",
         "high_reverb_piano_tamed": "The room has a long reverb, so the piano reverb was reduced.",
         "bluetooth_delay_detected": "Bluetooth delay was detected. A wired connection gives a more accurate calibration.",
-        "ambient_noise_unsteady": "Background noise was not steady during calibration. Recalibrating at a quiet time is more accurate."
+        "ambient_noise_unsteady": "Background noise was not steady during calibration. Recalibrating at a quiet time is more accurate.",
+        "near_field_placement": "The tablet was very close to the speaker. Placing it at least 1 m away gives a more accurate calibration."
       },
       "saveBtn": "Save this calibration",
       "savingBtn": "Saving...",
@@ -658,6 +659,8 @@
       "errorKioskOffline": "The waiting-room tablet is offline. Check its power and network.",
       "errorPlanForbidden": "This calibration isn't available on your current plan.",
       "errorGeneric": "Couldn't process the calibration request. Please try again shortly.",
+      "errorNotSessionOwner": "This calibration was started by another admin, so it can't be continued from this device.",
+      "errorRateLimited": "Too many requests. Please try again shortly.",
       "closeConfirmWhileRunning": "Calibration is running. Closing now stops it and turns off the tablet's microphone. Close anyway?",
       "closeConfirmUnsavedDraft": "You have an unsaved calibration result. Close without saving?"
     }

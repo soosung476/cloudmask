@@ -165,6 +165,12 @@ export interface AuthSession {
 /** Response of POST /auth/{login,signup,demo,refresh}. */
 export type AuthResponse = AuthSession;
 
+/** Response of POST /auth/ws-ticket: 30 s single-use ticket for `/ws/remote?ticket=…`. */
+export interface WsTicketResponse {
+  ticket: string;
+  expires_in: number;
+}
+
 /** Response of POST /kiosks/register and POST /kiosks/me/refresh-code. */
 export type KioskRegisterResponse = KioskRegisterPayload;
 
@@ -283,11 +289,20 @@ export interface CalibrationAbortCommand {
   request_id?: string;
 }
 
+/** Remote → Server: re-attach to a live session after a WS reconnect (within the server grace window). */
+export interface CalibrationResumeCommand {
+  type: "CALIBRATION_RESUME";
+  zone_id: string;
+  session_id: string;
+  request_id?: string;
+}
+
 export type RemoteCalibrationCommand =
   | CalibrationStartCommand
   | CalibrationLeakageReadyCommand
   | CalibrationPreviewCommand
-  | CalibrationAbortCommand;
+  | CalibrationAbortCommand
+  | CalibrationResumeCommand;
 
 /** Server → Remote: reply to CALIBRATION_START (correlated by `request_id`). */
 export interface CalibrationStartedMessage {
@@ -332,12 +347,25 @@ export interface CalibrationCancelledMessage {
   reason: string;
 }
 
+/** Server → Remote: reply to CALIBRATION_RESUME — the session is still alive and owned by this user. */
+export interface CalibrationResumedMessage {
+  type: "CALIBRATION_RESUMED";
+  request_id?: string | null;
+  zone_id: string;
+  session_id: string;
+  mode: CalibrationMode;
+  stage: CalibrationStage;
+  phase: "measuring" | "tuning";
+  draft_profile?: ZoneCalibrationProfile;
+}
+
 export type RemoteCalibrationServerMessage =
   | CalibrationStartedMessage
   | CalibrationStatusMessage
   | CalibrationPlayProbeMessage
   | CalibrationResultMessage
-  | CalibrationCancelledMessage;
+  | CalibrationCancelledMessage
+  | CalibrationResumedMessage;
 
 export type RemoteServerMessage =
   | CommandAckMessage

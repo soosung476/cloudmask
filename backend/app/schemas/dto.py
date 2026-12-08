@@ -280,6 +280,7 @@ CalibrationTipCode = Literal[
     "high_reverb_piano_tamed",
     "bluetooth_delay_detected",
     "ambient_noise_unsteady",
+    "near_field_placement",
 ]
 
 ROOM_EQ_FREQS: tuple[int, ...] = (200, 360, 650, 1150, 2000, 3200)

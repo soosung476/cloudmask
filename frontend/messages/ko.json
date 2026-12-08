@@ -625,7 +625,8 @@
         "speaker_distortion_volume_capped": "스피커가 큰 소리에서 왜곡되어 안전 최대 볼륨을 제한했어요.",
         "high_reverb_piano_tamed": "공간 울림이 길어 피아노 잔향을 줄여 적용했어요.",
         "bluetooth_delay_detected": "블루투스 지연이 감지되었어요. 유선 연결을 쓰면 더 정확하게 보정됩니다.",
-        "ambient_noise_unsteady": "보정 중 주변 소음이 일정하지 않았어요. 조용한 시간에 다시 보정하면 더 정확합니다."
+        "ambient_noise_unsteady": "보정 중 주변 소음이 일정하지 않았어요. 조용한 시간에 다시 보정하면 더 정확합니다.",
+        "near_field_placement": "태블릿이 스피커에 너무 가까이 있었어요. 스피커에서 1m 이상 떨어뜨려 두면 더 정확하게 보정됩니다."
       },
       "saveBtn": "이 보정 저장",
       "savingBtn": "저장 중...",
@@ -658,6 +659,8 @@
       "errorKioskOffline": "대기실 태블릿이 오프라인입니다. 태블릿 전원과 네트워크를 확인해 주세요.",
       "errorPlanForbidden": "현재 플랜에서는 이 보정을 사용할 수 없습니다.",
       "errorGeneric": "공간 맞춤 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+      "errorNotSessionOwner": "이 보정은 다른 관리자가 시작한 요청이라 이 기기에서 이어갈 수 없습니다.",
+      "errorRateLimited": "요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.",
       "closeConfirmWhileRunning": "보정이 진행 중입니다. 지금 닫으면 보정이 중단되고 태블릿 마이크가 꺼집니다. 닫을까요?",
       "closeConfirmUnsavedDraft": "아직 저장하지 않은 보정 결과가 있습니다. 저장하지 않고 닫을까요?"
     }

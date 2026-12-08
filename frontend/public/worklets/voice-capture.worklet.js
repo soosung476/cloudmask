@@ -3,7 +3,7 @@
  *
  * Dependency-free ES module. Registered as "cloudmask-voice-capture".
  *
- *   input[0]  mic (mono)                     ─┐  identical 8th-order Butterworth LPF (7 kHz,
+ *   input[0]  mic (mono)                     ─┐  identical 8th-order Butterworth LPF (6.2 kHz,
  *                                              │  4 cascaded biquads) — anti-aliasing
  *   input[1]  speaker reference (mono/stereo) ─┘  → shared-phase resampler → 16 kHz
  *   output[0] always 0.0 (connect via GainNode(0) → destination so Safari keeps ticking)
@@ -21,11 +21,15 @@
 
 const TARGET_RATE = 16000;
 const FRAME = 512;
-const LPF_HZ = 7000;
+const LPF_HZ = 6200;
 /**
  * 8th-order Butterworth = 4 cascaded 2nd-order sections with Q_k = 1 / (2·cos(θ_k)),
  * θ_k = (2k−1)·π/16 → 0.5098, 0.6013, 0.9000, 2.5629. ≈ −48 dB/oct above fc, so 8–24 kHz content
  * (mic hiss, masker HF) cannot alias into the 0–8 kHz band the VAD and echo suppressor see.
+ * fc = 6.2 kHz (V-H1): RBJ biquads = bilinear Butterworth pre-warped at fc, so @48 kHz
+ * |H(8 kHz)|² = 1 / (1 + (tan(π·8000/fs) / tan(π·fc/fs))^16) → ≈ −20.6 dB at the 8 kHz output
+ * Nyquist (vs −11.3 dB with the former 7 kHz cutoff; ≈ −21 dB @44.1 kHz) while the 250–5000 Hz
+ * speech / echo-statistics band stays flat (≤ 0.1 dB droop at 5 kHz).
  */
 const LPF_STAGE_QS = [0.5098, 0.6013, 0.9, 2.5629];
 

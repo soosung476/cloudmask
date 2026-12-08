@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getWsBaseUrl } from "./api";
+import { ApiError, getWsBaseUrl, issueWsTicket } from "./api";
 import { backoffDelay, WS_CLOSE_UNAUTHORIZED } from "./useKioskSocket";
 import type {
   CalibrationMode,
@@ -33,6 +33,8 @@ export const CALIBRATION_ERROR_CODES: ReadonlySet<string> = new Set([
   "plan_forbidden",
   "validation_error",
   "message_too_large",
+  "not_session_owner",
+  "rate_limited",
 ]);
 
 /** Rejection reason for a command that the server explicitly refused (COMMAND_ERROR). */
@@ -168,7 +170,7 @@ export function useRemoteSocket({
       attempt += 1;
       reconnectTimer = window.setTimeout(() => {
         reconnectTimer = null;
-        connect();
+        void connect();
       }, delay);
     };
 
@@ -223,6 +225,7 @@ export function useRemoteSocket({
         case "CALIBRATION_PLAY_PROBE":
         case "CALIBRATION_RESULT":
         case "CALIBRATION_CANCELLED":
+        case "CALIBRATION_RESUMED":
           h.onCalibrationMessage?.(msg);
           break;
         case "DEVICE_STATUS":
@@ -237,11 +240,36 @@ export function useRemoteSocket({
       }
     };
 
-    function connect() {
-      if (disposed || stopped) return;
+    // True while a ws-ticket request is in flight, so `online` cannot start a second parallel connect.
+    let connecting = false;
+
+    async function connect() {
+      if (disposed || stopped || connecting || socket) return;
+      // P-H5: exchange the JWT for a 30 s single-use ticket so the long-lived token never sits in a
+      // WebSocket URL (proxy/access logs, browser history).
+      connecting = true;
+      let ticket: string;
+      try {
+        ticket = (await issueWsTicket(token as string)).ticket;
+      } catch (err) {
+        connecting = false;
+        if (disposed || stopped) return;
+        if (err instanceof ApiError && err.status === 401) {
+          // Same as a 4401 close: the access token (and its cookie refresh) is no longer valid.
+          stopped = true;
+          setConnection({ token, open: false });
+          handlersRef.current.onUnauthorized();
+          return;
+        }
+        // Network / 5xx / 429: back off and retry.
+        scheduleReconnect();
+        return;
+      }
+      connecting = false;
+      if (disposed || stopped || socket) return;
       let ws: WebSocket;
       try {
-        ws = new WebSocket(`${getWsBaseUrl()}/ws/remote?token=${encodeURIComponent(token as string)}`);
+        ws = new WebSocket(`${getWsBaseUrl()}/ws/remote?ticket=${encodeURIComponent(ticket)}`);
       } catch {
         scheduleReconnect();
         return;
@@ -282,16 +310,16 @@ export function useRemoteSocket({
     }
 
     const onOnline = () => {
-      if (disposed || stopped || socket) return;
+      if (disposed || stopped || socket || connecting) return;
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
       attempt = 0;
-      connect();
+      void connect();
     };
 
-    connect();
+    void connect();
     window.addEventListener("online", onOnline);
 
     return () => {

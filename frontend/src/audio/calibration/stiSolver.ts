@@ -145,6 +145,7 @@ const ALL_TIPS: readonly CalibrationTipCode[] = [
   "high_reverb_piano_tamed",
   "bluetooth_delay_detected",
   "ambient_noise_unsteady",
+  "near_field_placement",
 ];
 const SOLVER_MODES: readonly SpaceModeKey[] = ["cloud", "canyon", "deep_sea"];
 const ALL_MODES: readonly SpaceModeKey[] = ["cloud", "canyon", "deep_sea", "blue_sky"];
@@ -1753,6 +1754,8 @@ export function buildTips(m: RoomMeasurement, profile: RoomCalibrationProfile): 
   else if (measured || d.estimated_sti_after > 0.28) tips.push("broadband_leakage_partition");
   // Measurement quality first: an unsteady floor means the result should be re-measured.
   if (m.ambientIsSteady === false) tips.push("ambient_noise_unsteady");
+  // C-H2: a near-field placement makes coupling / RT60 / H_rel unrepresentative of the room.
+  if (m.nearField === true) tips.push("near_field_placement");
   // Wall placement only helps a speaker that actually lacks bass (not a THD-only verdict).
   if (m.roomResponseRelDb && hasBassRollOff(m.roomResponseRelDb)) tips.push("small_speaker_wall_placement");
   if (d.thd_percent > THD_LIMIT_PERCENT) tips.push("speaker_distortion_volume_capped");

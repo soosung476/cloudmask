@@ -137,6 +137,14 @@ export class VoiceAiPipeline {
     this.echo.noteRoomProfileChange();
   }
 
+  /**
+   * Room-Calibration RT60 (s) → NLMS echo-tail length (32 / 48 / 64 ms). Non-finite / missing
+   * values keep the current length.
+   */
+  setRt60(rt60Sec?: number): void {
+    this.echo.setRt60(rt60Sec);
+  }
+
   /** "ai-degraded" toggle: bypass the linear NLMS and cap the boost (boostCapDb, default 6.0). */
   setDegraded(degraded: boolean, boostCapDb?: number): void {
     this.echo.setLinearBypass(degraded);
@@ -287,6 +295,11 @@ function startWorker(scope: DedicatedWorkerGlobalScope): void {
   /** Latest SET_DEGRADED (also survives an INIT that is still loading the detector). */
   let degraded = false;
   let boostCapDb: number | undefined;
+  /** Latest finite Room-Calibration RT60 (s) (also survives an INIT still loading the detector). */
+  let rt60Sec: number | undefined;
+  const adoptRt60 = (v: number | undefined) => {
+    if (typeof v === "number" && Number.isFinite(v)) rt60Sec = v;
+  };
   /** Monotonic TELEMETRY sequence (main-thread watchdog). */
   let telemetrySeq = 0;
   let framePort: MessagePort | null = null;
@@ -435,10 +448,12 @@ function startWorker(scope: DedicatedWorkerGlobalScope): void {
   const handleInit = async (msg: Extract<MainToWorkerMessage, { type: "INIT" }>) => {
     if (stopped) return;
     if (msg.delayHintMs !== undefined) delayHintMs = msg.delayHintMs;
+    adoptRt60(msg.rt60Sec);
     if (pipeline) {
       // Duplicate INIT after READY: keep the warm pipeline, adopt the newest frame port.
       initGen++;
       if (msg.delayHintMs !== undefined) pipeline.echo.seedDelay(msg.delayHintMs);
+      pipeline.setRt60(rt60Sec);
       attachPort(msg.port);
       post({ type: "READY", detectorId: pipeline.detector.id, initMs: 0 });
       return;
@@ -482,6 +497,8 @@ function startWorker(scope: DedicatedWorkerGlobalScope): void {
       degraded,
       boostCapDb,
     });
+    // Before the first frame (still calibrating): sizes the echo tail for this room.
+    pipeline.setRt60(rt60Sec);
     attachPort(msg.port);
     post({ type: "READY", detectorId: detector.id, initMs: nowMs() - t0 });
   };
@@ -504,6 +521,8 @@ function startWorker(scope: DedicatedWorkerGlobalScope): void {
         pipeline?.notifyVolumeChange();
         break;
       case "ROOM_PROFILE_CHANGED":
+        adoptRt60(msg.rt60Sec);
+        pipeline?.setRt60(rt60Sec);
         pipeline?.notifyRoomProfileChange();
         break;
       case "SET_DEGRADED":

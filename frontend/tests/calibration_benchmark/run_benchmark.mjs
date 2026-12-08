@@ -2,7 +2,8 @@
 /**
  * CloudMask Room Calibration AI synthetic acoustic benchmark (docs/ROOM_CALIBRATION_AI_DESIGN.md §8, C1–C6)
  * + Track B P0/P1: B1 Mode B 2-stage reference (phone roll-off cancellation), B2 per-axis
- * bidirectional PreferenceTuner, B3 5% THD unification / continuous low-end taper / ESS taper.
+ * bidirectional PreferenceTuner, B3 5% THD unification / continuous low-end taper / ESS taper,
+ * B4 C-H2 near-field placement detection (DRR / delay).
  *
  * Runs the REAL production pipeline — probeGenerator → roomAnalyzer (ambient floor, dual-ESS
  * Farina RIR, Mode B leakage) → DspStiCalibrationSolver → PreferenceTuner — on deterministic
@@ -184,8 +185,11 @@ function measureRoom(speakerPath, seed, opts = {}) {
   const noise = ambientNoise(n, seed + 7, AMBIENT_RMS);
   for (let i = 0; i < n; i++) mic[i] += noise[i];
   const ess = analyzer.analyzeEssRir(toF32(opts.micOverride ? opts.micOverride(n) : mic), toF32(ref), SR);
+  essAudit.push({ tag: opts.tag ?? `seed ${seed}`, delayMs: ess.delayMs, drrDb: ess.drrDb, nearField: ess.nearField, isValid: ess.isValid });
   return { amb, ess };
 }
+/** Every Mode A ESS analysis of this run (B4 audits that far-field rooms never read near-field). */
+const essAudit = [];
 
 /** Mode B: LTASS probe through `leakPath` at `gainDb`, captured in a 7.5s window (`leadSec` lead). */
 function leakageRx(leakPath, gainDb, seed, leadSec = 0.5) {
@@ -1158,6 +1162,71 @@ if (want("B3")) {
   row("B3", "safe_max @5.5/6.0/6.5% THD", `${s55} / ${s60} / ${s65}`);
   row("B3", "g200 cliff −9.9→−10.1 / max step", `${cliff.toFixed(3)} / ${maxStep.toFixed(3)} dB`);
   row("B3", "ESS taper max |ΔH_rel|", `${dRel.toFixed(3)} dB`);
+}
+
+// ---- B4 -------------------------------------------------------------------
+if (want("B4")) {
+  const checks = [];
+  // Far-field rooms recorded so far by the other scenarios (C1–C6, A0, B3, …) — before B4 adds its own.
+  const farAudit = essAudit.filter((e) => e.isValid);
+  /**
+   * Near-field version of a 1.5 m RIR: the direct sound grows by 20·log10(1.5/r) while the
+   * reflections / diffuse tail stay put, i.e. everything after the direct impulse is scaled down.
+   */
+  const nearFieldRir = (rir, reverbDb) => {
+    const h = Float64Array.from(rir);
+    const g = dbToAmp(reverbDb);
+    for (let i = 1; i < h.length; i++) h[i] *= g;
+    return h;
+  };
+  const rir15 = makeRir({ rt60: 0.5, seed: 9401, tailDb: -3 });
+  const rirDry = makeRir({ rt60: 0.3, seed: 9402, tailDb: -6 });
+  const rirNear = nearFieldRir(rir15, -20); // 0.15 m: direct +20 dB re. the 1.5 m placement
+  const path = (rir, delaySec, gain = 1) => (x) => scale(delay(convolve(x, rir), Math.round(delaySec * SR)), gain);
+
+  const normal = measureRoom(path(rir15, 0.01), 9401, { tag: "B4 1.5 m, 10 ms" });
+  const dry = measureRoom(path(rirDry, 0.008), 9402, { tag: "B4 dry 1.5 m, 8 ms" });
+  const lowSnr = measureRoom(path(rir15, 0.01, dbToAmp(-20)), 9403, { tag: "B4 1.5 m, −20 dB SNR" });
+  const nearWired = measureRoom(path(rirNear, 0.15 / 343), 9404, { tag: "B4 0.15 m wired" });
+  const nearBt = measureRoom(path(rirNear, 0.15), 9405, { tag: "B4 0.15 m behind 150 ms BT" });
+
+  const tipsOf = (ess) => solve(buildMeasurement("single", normal.amb, ess, null)).profile.diagnostics;
+  const dN = tipsOf(normal.ess);
+  const dW = tipsOf(nearWired.ess);
+  const dB = tipsOf(nearBt.ess);
+  const fmt = (e) => `delay ${e.delayMs.toFixed(2)} ms, DRR ${e.drrDb.toFixed(1)} dB, nearField ${e.nearField}`;
+
+  checks.push(check("1.5 m room (10 ms): nearField false, DRR < 8 dB, no near_field_placement tip", normal.ess.isValid && !normal.ess.nearField && normal.ess.drrDb < 8 && !dN.tips.includes("near_field_placement"), `${fmt(normal.ess)}; tips ${dN.tips.join(",")}`));
+  checks.push(check("dry 1.5 m room (RT60 0.3 s): nearField false", dry.ess.isValid && !dry.ess.nearField, fmt(dry.ess)));
+  checks.push(check("1.5 m room at −20 dB sweep SNR: nearField false (noise-buried tail floored)", !lowSnr.ess.nearField, `${fmt(lowSnr.ess)}, valid ${lowSnr.ess.isValid}`));
+  checks.push(check("0.15 m wired (0.44 ms): nearField true, DRR > 14 dB, tip emitted", nearWired.ess.isValid && nearWired.ess.nearField && nearWired.ess.drrDb > 14 && dW.tips.includes("near_field_placement"), `${fmt(nearWired.ess)}; tips ${dW.tips.join(",")}`));
+  checks.push(check("0.15 m behind 150 ms BT: nearField true via DRR alone, tip emitted (≤ 3 tips)", nearBt.ess.isValid && nearBt.ess.delayMs > 100 && nearBt.ess.nearField && dB.tips.includes("near_field_placement") && dB.tips.length <= 3, `${fmt(nearBt.ess)}; tips ${dB.tips.join(",")}`));
+  checks.push(check("DRR separation near − far ≥ 10 dB", nearBt.ess.drrDb - normal.ess.drrDb >= 10, `${(nearBt.ess.drrDb - normal.ess.drrDb).toFixed(1)} dB`));
+  checks.push(check("noise-only (invalid) sweep never flags nearField", essAudit.filter((e) => !e.isValid).every((e) => !e.nearField), `${essAudit.filter((e) => !e.isValid).length} invalid sweeps`));
+  const farHits = farAudit.filter((e) => e.nearField);
+  const farMaxDrr = farAudit.length ? Math.max(...farAudit.map((e) => e.drrDb)) : NaN;
+  checks.push(check("all other scenarios' valid far-field sweeps: nearField false", farHits.length === 0, `${farAudit.length} sweeps, max DRR ${Number.isFinite(farMaxDrr) ? farMaxDrr.toFixed(1) : "n/a"} dB${farHits.length ? `; hits ${farHits.map((e) => e.tag).join(",")}` : ""}`));
+  // Measurement-quality tip sits right after the leakage tip / unsteady floor and respects the cap.
+  const mAll = { ...buildMeasurement("single", normal.amb, nearBt.ess, null), ambientIsSteady: false, thdPercent: 8 };
+  const tAll = solve(mAll).profile.diagnostics.tips;
+  const iAmb = tAll.indexOf("ambient_noise_unsteady");
+  const iNear = tAll.indexOf("near_field_placement");
+  checks.push(check("priority: ambient_noise_unsteady < near_field_placement, before THD/BT tips, 3-tip cap", tAll.length <= 3 && iAmb >= 0 && iNear === iAmb + 1 && !tAll.includes("bluetooth_delay_detected"), tAll.join(",")));
+  const mFalse = { ...buildMeasurement("single", normal.amb, normal.ess, null) };
+  delete mFalse.nearField;
+  checks.push(check("legacy measurement without nearField → no tip", !solve(mFalse).profile.diagnostics.tips.includes("near_field_placement"), "nearField undefined"));
+
+  report("B4", "C-H2 near-field placement detection (DRR / delay)", checks, {
+    normal: fmt(normal.ess),
+    dry: fmt(dry.ess),
+    lowSnr: fmt(lowSnr.ess),
+    nearWired: fmt(nearWired.ess),
+    nearBt: fmt(nearBt.ess),
+    farAudit,
+  });
+  row("B4", "DRR 1.5 m / dry / low-SNR", `${normal.ess.drrDb.toFixed(1)} / ${dry.ess.drrDb.toFixed(1)} / ${lowSnr.ess.drrDb.toFixed(1)} dB`);
+  row("B4", "DRR 0.15 m wired / behind BT", `${nearWired.ess.drrDb.toFixed(1)} / ${nearBt.ess.drrDb.toFixed(1)} dB`);
+  row("B4", "far-field audit max DRR", `${Number.isFinite(farMaxDrr) ? farMaxDrr.toFixed(1) : "n/a"} dB over ${farAudit.length} sweeps`);
 }
 
 // ---------------------------------------------------------------------------

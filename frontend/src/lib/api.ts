@@ -12,6 +12,7 @@ import type {
   SpaceMode,
   Subscription,
   ThemeOverride,
+  WsTicketResponse,
   Zone,
   ZonePatch,
 } from "./types";
@@ -203,6 +204,14 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   }
 }
 
+/**
+ * POST /api/v1/auth/ws-ticket → 30 s single-use ticket for `/ws/remote?ticket=…`.
+ * Goes through `request()` so an expired access token is refreshed once via the cookie.
+ */
+export function issueWsTicket(token: string): Promise<WsTicketResponse> {
+  return request<WsTicketResponse>("/api/v1/auth/ws-ticket", { method: "POST", token, timeoutMs: 10_000 });
+}
+
 export const api = {
   /* ---------- auth ---------- */
   signup(payload: { email: string; password: string; name: string; clinic_name: string; category: string }) {
@@ -217,6 +226,10 @@ export const api = {
   /** Exchanges the HttpOnly refresh cookie for a fresh access token (single-flight). */
   refreshAuth() {
     return refreshAccessToken();
+  },
+  /** Short-lived single-use ticket so the JWT never appears in a WebSocket URL. */
+  issueWsTicket(token: string) {
+    return issueWsTicket(token);
   },
   /** Revokes the refresh cookie server-side. Never throws. */
   async logoutAuth(): Promise<void> {

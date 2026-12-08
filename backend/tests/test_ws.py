@@ -289,6 +289,65 @@ def test_ws_ticket_cannot_cross_clinics(client, api, owner):
     assert_ws_rejected(client, f"/ws/remote?ticket={ticket}")
 
 
+def test_ws_ticket_per_user_rate_limit(client, api, owner, monkeypatch):
+    from app.api.v1 import routes
+
+    monkeypatch.setattr(routes, "WS_TICKET_RATE_LIMIT", 3)
+    for _ in range(3):
+        assert client.post(f"{API}/auth/ws-ticket", headers=owner["headers"]).status_code == 200
+    res = client.post(f"{API}/auth/ws-ticket", headers=owner["headers"])
+    assert res.status_code == 429
+    assert int(res.headers["Retry-After"]) >= 1
+
+    # Bucket is per user: another clinic's owner is unaffected.
+    other = api.signup()
+    assert client.post(f"{API}/auth/ws-ticket", headers=other["headers"]).status_code == 200
+
+
+def test_ws_ticket_rate_limit_respects_disabled_flag(client, owner, monkeypatch, override_settings):
+    from app.api.v1 import routes
+
+    monkeypatch.setattr(routes, "WS_TICKET_RATE_LIMIT", 1)
+    override_settings(rate_limit_enabled=False)
+    for _ in range(3):
+        assert client.post(f"{API}/auth/ws-ticket", headers=owner["headers"]).status_code == 200
+
+
+# ── P-H4: per-clinic pairing rate limit ───────────────────────────────────────
+
+
+def test_pair_rate_limited_per_clinic_across_rotating_ips(client, api, owner, override_settings):
+    override_settings(trust_proxy_headers=True, rate_limit_pair=3)
+
+    def pair_from(ip: str, headers: dict, zone_id: str):
+        return client.post(
+            f"{API}/kiosks/pair",
+            headers={**headers, "X-Forwarded-For": ip},
+            json={"pairing_code": "000000", "zone_id": zone_id},
+        )
+
+    # Each attempt uses a fresh source IP, so only the per-clinic bucket can trip.
+    for i in range(3):
+        assert pair_from(f"10.0.0.{i + 1}", owner["headers"], owner["zone_id"]).status_code == 404
+    assert pair_from("10.0.0.99", owner["headers"], owner["zone_id"]).status_code == 429
+
+    # Another clinic keeps its own budget.
+    other = api.signup()
+    other_zone = api.first_zone_id(other["headers"])
+    assert pair_from("10.0.1.1", other["headers"], other_zone).status_code == 404
+
+
+def test_pair_per_clinic_rate_limit_respects_disabled_flag(client, owner, override_settings):
+    override_settings(trust_proxy_headers=True, rate_limit_pair=1, rate_limit_enabled=False)
+    for i in range(3):
+        res = client.post(
+            f"{API}/kiosks/pair",
+            headers={**owner["headers"], "X-Forwarded-For": f"10.0.2.{i + 1}"},
+            json={"pairing_code": "000000", "zone_id": owner["zone_id"]},
+        )
+        assert res.status_code == 404
+
+
 # ── V-M1: HEARTBEAT sensor_mode relay ─────────────────────────────────────────
 
 

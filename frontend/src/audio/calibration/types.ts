@@ -48,7 +48,8 @@ export type CalibrationTipCode =
   | "speaker_distortion_volume_capped"
   | "high_reverb_piano_tamed"
   | "bluetooth_delay_detected"
-  | "ambient_noise_unsteady";
+  | "ambient_noise_unsteady"
+  | "near_field_placement";
 
 export interface PianoReverbScale {
   wet_scale: number;
@@ -155,6 +156,10 @@ export interface RoomMeasurement {
   essPassbandDb?: number;
   /** False when the ESS recording failed its quality gate (delay PMR / RIR level). */
   isValid?: boolean;
+  /** Direct-to-reverberant ratio of h1 (dB, direct ±2.5 ms vs 2.5–250 ms tail, clamped [−20, 40]). */
+  drrDb?: number;
+  /** C-H2: phone/kiosk mic placed in the speaker's near field (measurement not representative). */
+  nearField?: boolean;
 }
 
 export interface CalibrationSolver {
@@ -249,4 +254,15 @@ export interface EssRirAnalysis {
    * response relative to the probe's digital level (0dB = unity wire).
    */
   essPassbandDb: number;
+  /**
+   * Direct-to-reverberant ratio of h1 (dB): direct window [0, pre-roll + 2.5 ms) vs reverberant
+   * tail [pre-roll + 2.5 ms, pre-roll + 250 ms) of the 500 Hz high-passed RIR, noise-floor
+   * compensated, clamped to [−20, 40].
+   */
+  drrDb: number;
+  /**
+   * C-H2 placement reliability: valid sweep AND (delayMs < 2 ms OR drrDb > 14 dB) — the
+   * microphone sits within ≈ 0.7 m (wired) or deep in the direct field (any latency) of the speaker.
+   */
+  nearField: boolean;
 }

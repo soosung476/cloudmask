@@ -311,6 +311,12 @@ const eqOf = (p, f) => p.eq_bands.find((b) => b.freq === f).gain_db;
     check("whole SOLVE_RESULT message JSON < 4 KB", jsonBytes(so) < 4096, `${jsonBytes(so)} B`);
     check("tuneState round 0 / not done", so.tuneState.round === 0 && so.tuneState.done === false);
     check("solveMs finite", Number.isFinite(so.solveMs), `${so.solveMs.toFixed(1)} ms`);
+    const cm = s.currentMeasurement;
+    check(
+      "C-H2: 1.5 m room → measurement.nearField === false, finite drrDb, no near_field_placement tip",
+      cm?.nearField === false && Number.isFinite(cm?.drrDb) && !p.diagnostics.tips.includes("near_field_placement"),
+      `DRR ${cm?.drrDb?.toFixed(1)} dB, tips ${p.diagnostics.tips.join(",")}`
+    );
     console.log(`        SOLVE_RESULT message ${jsonBytes(so)} B · STI ${p.diagnostics.estimated_sti_before} → ${p.diagnostics.estimated_sti_after} (${p.diagnostics.privacy_grade})`);
   }
   check("solve: buffers zeroed", s.areBuffersZeroed());
@@ -334,6 +340,35 @@ const eqOf = (p, f) => p.eq_bands.find((b) => b.freq === f).gain_db;
 
   s.dispose();
   check("dispose: buffers zeroed, no measurement", s.areBuffersZeroed() && s.currentMeasurement === null);
+}
+
+{
+  section("1b. C-H2 near-field placement through the Worker (0.15 m behind 150 ms Bluetooth)");
+  const env = makeSession();
+  const s = env.session;
+  // 0.15 m: same room, direct sound +20 dB re. the 1.5 m placement → reflections / tail −20 dB.
+  const rirNear = Float64Array.from(makeRir({ rt60: 0.5, seed: 303, tailDb: -3 }));
+  for (let i = 1; i < rirNear.length; i++) rirNear[i] *= dbToAmp(-20);
+  const spk = (x) => delay(convolve(x, rirNear), Math.round(0.15 * SR));
+  ambientStage(env, 112);
+  const sw = sweepStage(env, spk, 113).msg;
+  check("near-field sweep valid, Bluetooth delay (> 100 ms)", sw?.type === "SWEEP_RESULT" && sw.isValid === true && sw.delayMs > 100, `${sw?.delayMs?.toFixed(1)} ms, PMR ${sw?.delayPmr?.toFixed(1)}`);
+  s.solve("single", REF_MASTER_VOLUME, "counseling");
+  const so = lastOf(env, "SOLVE_RESULT");
+  const cm = s.currentMeasurement;
+  check(
+    "near-field: measurement.nearField === true via DRR > 14 dB",
+    !!so && cm?.nearField === true && cm.drrDb > 14,
+    `DRR ${cm?.drrDb?.toFixed(1)} dB, ${lastOf(env, "ERROR")?.message ?? ""}`
+  );
+  check(
+    "near-field: near_field_placement tip in SOLVE_RESULT (≤ 3 tips)",
+    !!so && so.profile.diagnostics.tips.includes("near_field_placement") && so.profile.diagnostics.tips.length <= 3,
+    so?.profile.diagnostics.tips.join(",")
+  );
+  check("near-field: profile still valid & clamped", !!so && profileBoundsOk(so.profile));
+  s.dispose();
+  check("near-field: dispose zeroes buffers", s.areBuffersZeroed() && s.currentMeasurement === null);
 }
 
 // ---------------------------------------------------------------------------
