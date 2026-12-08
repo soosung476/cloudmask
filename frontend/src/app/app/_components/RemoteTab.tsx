@@ -297,6 +297,10 @@ const ZoneCard = memo(function ZoneCard({
         audioText = r.audioSuspended;
         audioTone = "text-[#9C422E]";
         break;
+      case "degraded":
+        audioText = r.audioDegraded;
+        audioTone = "text-[#9C422E]";
+        break;
       default:
         audioText = null;
     }

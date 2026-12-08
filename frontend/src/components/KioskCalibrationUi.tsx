@@ -4,15 +4,21 @@
  * Kiosk-side Room Calibration UI (docs/ROOM_CALIBRATION_AI_DESIGN.md §6.5, §7.1).
  *
  *  - KioskCalibrationBanner: the floating, top-centre staff banner for a REMOTE session
- *    (1-tap approval before the mic ever opens → progress → cancel / brief end notice).
+ *    (C-C4: on-site 2-second press-and-hold approval before the mic ever opens — a remote request
+ *    can never open the kiosk mic by itself, whatever the mic permission state → progress →
+ *    cancel / brief end notice).
+ *  - KioskMeasurementOverlay: full-screen notice while the calibration mic is capturing
+ *    ("음향 측정 중 · 마이크 사용 · 저장/전송 없음", progress, 1-tap immediate stop).
  *  - KioskCalibrationPanelSection: the calibration block inside the hidden staff panel
- *    (standalone Mode A run, Before/After, 1-tap A/B feedback, local apply).
+ *    (standalone Mode A run, Before/After, bidirectional 1-tap A/B feedback, local apply).
  *
  * Pure presentation: no audio / calibration code is imported here (type-only imports), so the
  * kiosk bundle never pulls the calibration engine unless staff actually starts a session.
- * The banner is visible in the waiting room → its copy never says "AI", "측정" or shows grades.
+ * The banner never says "AI" or shows grades; the measurement overlay is deliberately explicit
+ * about the open microphone (transparency while it is live).
  * ===================================================================================== */
 
+import { useEffect, useRef, useState } from "react";
 import { Check, Mic, MicOff, RotateCcw, SlidersHorizontal, X } from "lucide-react";
 import type { Messages } from "@/lib/i18n";
 import type { CalibrationErrorCode, CalibrationMode, CalibrationStage, PreferenceFeedback } from "@/lib/types";
@@ -31,14 +37,26 @@ export interface RemoteCalBannerState {
 type CalibrationCopy = Messages["kiosk"]["calibration"];
 type FeedbackCopy = Messages["admin"]["calibration"]["feedback"];
 
-const FEEDBACK_ORDER: readonly PreferenceFeedback[] = [
-  "perfect",
-  "speech_audible",
-  "boomy",
-  "harsh",
-  "piano_calmer",
-  "piano_clearer",
+/** Bidirectional A/B tuning rows: each pair nudges the same axis in opposite directions. */
+const FEEDBACK_PAIRS: readonly (readonly [PreferenceFeedback, PreferenceFeedback])[] = [
+  ["speech_audible", "masking_softer"],
+  ["piano_calmer", "piano_clearer"],
+  ["boomy", "harsh"],
 ];
+
+/** C-C4: remote-request approval needs a deliberate 2 s press-and-hold (no accidental patient tap). */
+export const CALIBRATION_HOLD_MS = 2000;
+
+/**
+ * Stages during which the calibration microphone is capturing (worker phases pilot / ambient /
+ * sweep / leakage_ref / leakage). The full-screen measurement overlay is shown for these.
+ */
+export const CALIBRATION_MEASURING_STAGES: ReadonlySet<CalibrationStage> = new Set<CalibrationStage>([
+  "pilot",
+  "measuring_ambient",
+  "measuring_sweep",
+  "measuring_leakage",
+]);
 
 export function calibrationStageLabel(copy: CalibrationCopy, stage: CalibrationStage | null): string {
   if (!stage || stage === "idle") return "";
@@ -74,6 +92,208 @@ function ProgressBar({ percent, label, tone }: { percent: number; label: string;
   );
 }
 
+/* ================================================================== 2 s hold-to-confirm */
+
+interface HoldToConfirmButtonProps {
+  id: string;
+  label: string;
+  holdingLabel: string;
+  describedBy?: string;
+  disabled: boolean;
+  /** Session identity: if the pending request changes mid-hold, reset instead of approving the new one. */
+  resetKey?: string;
+  onHoldStart?: () => void;
+  onConfirm: () => void;
+}
+
+/**
+ * Press-and-hold button (pointer OR keyboard Space/Enter). Progress fills over CALIBRATION_HOLD_MS;
+ * releasing, leaving focus, losing the session or cancelling the pointer early resets it. A plain
+ * click does nothing.
+ */
+function HoldToConfirmButton({
+  id,
+  label,
+  holdingLabel,
+  describedBy,
+  disabled,
+  resetKey,
+  onHoldStart,
+  onConfirm,
+}: HoldToConfirmButtonProps) {
+  const [holdSession, setHoldSession] = useState<{ startedAt: number; key: string | undefined } | null>(null);
+  const [progress, setProgress] = useState(0);
+  const onConfirmRef = useRef(onConfirm);
+  useEffect(() => {
+    onConfirmRef.current = onConfirm;
+  }, [onConfirm]);
+
+  // Derived active hold: instantly invalidated if the button disables or the session changes.
+  const activeHold = !disabled && holdSession !== null && holdSession.key === resetKey ? holdSession : null;
+  const activeStartedAt = activeHold?.startedAt ?? null;
+
+  useEffect(() => {
+    if (activeStartedAt === null) return;
+    let raf = 0;
+    const step = () => {
+      const p = Math.min(1, (performance.now() - activeStartedAt) / CALIBRATION_HOLD_MS);
+      setProgress(p);
+      if (p >= 1) {
+        setHoldSession(null);
+        setProgress(0);
+        onConfirmRef.current();
+        return;
+      }
+      raf = window.requestAnimationFrame(step);
+    };
+    raf = window.requestAnimationFrame(step);
+    return () => window.cancelAnimationFrame(raf);
+  }, [activeStartedAt]);
+
+  const begin = () => {
+    if (disabled || activeStartedAt !== null) return;
+    setProgress(0);
+    setHoldSession({ startedAt: performance.now(), key: resetKey });
+    onHoldStart?.();
+  };
+  const end = () => {
+    if (holdSession === null) return;
+    setHoldSession(null);
+    setProgress(0);
+  };
+  const holding = activeStartedAt !== null;
+  const percent = holding ? Math.round(progress * 100) : 0;
+
+  return (
+    <button
+      id={id}
+      type="button"
+      disabled={disabled}
+      aria-busy={disabled}
+      aria-describedby={describedBy}
+      data-holding={holding ? "true" : "false"}
+      data-hold-ms={CALIBRATION_HOLD_MS}
+      onPointerDown={(e) => {
+        if (e.pointerType === "mouse" && e.button !== 0) return;
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // capture is best-effort
+        }
+        begin();
+      }}
+      onPointerUp={() => {
+        // Touch browsers trigger transient user activation on pointerup/touchend: retry silent unlock.
+        onHoldStart?.();
+        end();
+      }}
+      onPointerCancel={end}
+      onLostPointerCapture={end}
+      onKeyDown={(e) => {
+        if (e.key !== " " && e.key !== "Enter") return;
+        e.preventDefault();
+        if (!e.repeat) begin();
+      }}
+      onKeyUp={(e) => {
+        if (e.key === " " || e.key === "Enter") end();
+      }}
+      onBlur={end}
+      onContextMenu={(e) => e.preventDefault()}
+      className="relative inline-flex min-h-11 cursor-pointer touch-none items-center gap-1.5 overflow-hidden rounded-full bg-[#1A1E21] px-5 text-xs font-medium text-[#F6F4EF] select-none hover:bg-[#2F363B] disabled:opacity-60"
+    >
+      <span
+        aria-hidden="true"
+        className="absolute inset-y-0 left-0 bg-[#3E7C6B]"
+        style={{ width: `${percent}%` }}
+      />
+      <span className="relative inline-flex items-center gap-1.5">
+        <Mic className="h-3.5 w-3.5" aria-hidden="true" />
+        {holding ? holdingLabel : label}
+      </span>
+      <span
+        role="progressbar"
+        aria-label={label}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={percent}
+        className="sr-only"
+      />
+    </button>
+  );
+}
+
+/* ================================================================== measurement overlay */
+
+export interface KioskMeasurementOverlayProps {
+  copy: CalibrationCopy;
+  stage: CalibrationStage | null;
+  /** 0..100 */
+  progress: number;
+  onStop: () => void;
+}
+
+/**
+ * C-C4: full-screen, top-most notice while the calibration microphone is capturing. Honest about
+ * the live mic, shows progress and offers a single-tap immediate stop.
+ */
+export function KioskMeasurementOverlay({ copy, stage, progress, onStop }: KioskMeasurementOverlayProps) {
+  const percent = clampPercent(progress);
+  const label = calibrationStageLabel(copy, stage) || copy.panelRunning;
+  return (
+    <div
+      id="kiosk-measurement-overlay"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="kiosk-measurement-overlay-title"
+      aria-describedby="kiosk-measurement-overlay-body"
+      data-stage={stage ?? ""}
+      onPointerDown={(e) => e.stopPropagation()}
+      className="absolute inset-0 z-50 flex items-center justify-center bg-[#0F1418]/78 p-6 text-[#F2EFE8] backdrop-blur-md"
+    >
+      <div className="w-full max-w-lg rounded-3xl border border-white/12 bg-[#14191D]/90 p-7 text-center shadow-2xl">
+        <span className="mx-auto inline-flex h-12 w-12 items-center justify-center rounded-full bg-[#C76F5B]/20">
+          <Mic className="h-6 w-6 text-[#F0B4A4]" aria-hidden="true" />
+        </span>
+        <h2 id="kiosk-measurement-overlay-title" className="mt-4 text-lg font-semibold tracking-tight sm:text-xl">
+          {copy.overlayTitle}
+        </h2>
+        <p id="kiosk-measurement-overlay-body" className="mt-2 text-sm leading-relaxed text-[#C5CED4]">
+          {copy.overlayBody}
+        </p>
+        <div className="mt-5 text-left" role="status" aria-live="polite">
+          <div className="mb-1.5 flex items-center justify-between gap-2 text-xs text-[#C5CED4]">
+            <span>{label}</span>
+            <span className="font-mono">{percent}%</span>
+          </div>
+          <div
+            role="progressbar"
+            aria-label={copy.overlayProgress}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={percent}
+            className="h-2 w-full overflow-hidden rounded-full bg-white/15"
+          >
+            <div
+              className="h-full rounded-full bg-[#A9C7D4] transition-[width] duration-300"
+              style={{ width: `${percent}%` }}
+            />
+          </div>
+        </div>
+        <button
+          id="kiosk-measurement-stop"
+          type="button"
+          autoFocus
+          onClick={onStop}
+          className="mt-6 inline-flex min-h-14 w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-[#F4F1EA] text-base font-semibold text-[#14191D] hover:bg-white"
+        >
+          <X className="h-5 w-5" aria-hidden="true" />
+          {copy.overlayStop}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /* ================================================================== remote session banner */
 
 export interface KioskCalibrationBannerProps {
@@ -82,12 +302,15 @@ export interface KioskCalibrationBannerProps {
   /** 0..100 */
   progress: number;
   errorCode: CalibrationErrorCode | null;
-  /** True while the approve tap is unlocking audio / loading the calibrator. */
+  /** True while the approve hold is unlocking audio / loading the calibrator. */
   busy: boolean;
   micOpen: boolean;
   copy: CalibrationCopy;
   cancelLabel: string;
   dismissLabel: string;
+  /** Fired at pointer/key DOWN (inside the user gesture): unlock audio silently, never the mic. */
+  onApproveHoldStart?: () => void;
+  /** Fired only after the full 2 s hold completed. */
   onApprove: () => void;
   onDecline: () => void;
   onCancel: () => void;
@@ -104,6 +327,7 @@ export function KioskCalibrationBanner({
   copy,
   cancelLabel,
   dismissLabel,
+  onApproveHoldStart,
   onApprove,
   onDecline,
   onCancel,
@@ -132,6 +356,9 @@ export function KioskCalibrationBanner({
             </p>
             <p className="mt-0.5 text-[11px] text-[#545D63]">{copy.bannerBody}</p>
             <p className="mt-0.5 font-mono text-[10px] text-[#6F787E]">{modeLabel}</p>
+            <p id="kiosk-calibration-hold-hint" className="mt-1 text-[11px] font-medium text-[#264653]">
+              {copy.bannerHoldHint}
+            </p>
           </div>
           <div className="flex shrink-0 gap-2">
             <button
@@ -143,17 +370,16 @@ export function KioskCalibrationBanner({
             >
               {copy.bannerCancel}
             </button>
-            <button
+            <HoldToConfirmButton
               id="kiosk-calibration-approve"
-              type="button"
-              onClick={onApprove}
+              label={copy.bannerHoldStart}
+              holdingLabel={copy.bannerHolding}
+              describedBy="kiosk-calibration-hold-hint"
               disabled={busy}
-              aria-busy={busy}
-              className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-full bg-[#1A1E21] px-5 text-xs font-medium text-[#F6F4EF] hover:bg-[#2F363B] disabled:opacity-60"
-            >
-              <Mic className="h-3.5 w-3.5" aria-hidden="true" />
-              {copy.bannerStart}
-            </button>
+              resetKey={state.sessionId}
+              onHoldStart={onApproveHoldStart}
+              onConfirm={onApprove}
+            />
           </div>
         </div>
       </div>
@@ -395,18 +621,30 @@ export function KioskCalibrationPanelSection({
                 </span>
               )}
             </div>
-            <div className="grid grid-cols-2 gap-1.5">
-              {FEEDBACK_ORDER.map((fb) => (
-                <button
-                  key={fb}
-                  id={`kiosk-calibration-feedback-${fb}`}
-                  type="button"
-                  onClick={() => onFeedback(fb)}
-                  disabled={tuneDone && fb !== "perfect"}
-                  className="min-h-11 cursor-pointer rounded-lg border border-current/15 px-2 py-1.5 text-[11px] leading-tight transition hover:bg-current/5 disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  {feedbackLabels[fb]}
-                </button>
+            <div className="space-y-1.5">
+              <button
+                id="kiosk-calibration-feedback-perfect"
+                type="button"
+                onClick={() => onFeedback("perfect")}
+                className="min-h-11 w-full cursor-pointer rounded-lg border border-current/25 bg-current/5 px-2 py-1.5 text-[11px] font-medium leading-tight transition hover:bg-current/10"
+              >
+                {feedbackLabels.perfect}
+              </button>
+              {FEEDBACK_PAIRS.map(([left, right]) => (
+                <div key={`${left}-${right}`} role="group" className="grid grid-cols-2 gap-1.5">
+                  {[left, right].map((fb) => (
+                    <button
+                      key={fb}
+                      id={`kiosk-calibration-feedback-${fb}`}
+                      type="button"
+                      onClick={() => onFeedback(fb)}
+                      disabled={tuneDone}
+                      className="min-h-11 cursor-pointer rounded-lg border border-current/15 px-2 py-1.5 text-[11px] leading-tight transition hover:bg-current/5 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      {feedbackLabels[fb]}
+                    </button>
+                  ))}
+                </div>
               ))}
             </div>
             <button

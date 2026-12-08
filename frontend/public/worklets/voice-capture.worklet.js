@@ -12,6 +12,11 @@
  * Worker over the MessagePort received in an "INIT_PORT" message, as a Transferable. The internal
  * accumulation buffers are zeroed immediately after each packet (zero-recording guarantee: no raw
  * audio older than one 32 ms frame stays in this thread's RAM).
+ *
+ * DISARMED → ARM handshake (V-H5): the processor starts DISARMED. Until the main thread forwards
+ * { type: "ARM" } (sent only after the Worker reported READY) it neither accumulates nor posts any
+ * audio and keeps its buffers zero-filled, so no raw PCM can pile up in the port queue while the
+ * model is still loading. STOP disarms again.
  */
 
 const TARGET_RATE = 16000;
@@ -99,6 +104,7 @@ class CloudMaskVoiceCapture extends AudioWorkletProcessor {
 
     this.workerPort = null;
     this.stopped = false;
+    this.armed = false;
 
     this.port.onmessage = (event) => {
       const msg = event.data;
@@ -106,8 +112,14 @@ class CloudMaskVoiceCapture extends AudioWorkletProcessor {
       if (msg.type === "INIT_PORT" && msg.port) {
         this.workerPort = msg.port;
         this.resetState();
+      } else if (msg.type === "ARM") {
+        if (!this.stopped && !this.armed) {
+          this.resetState(); // first packet starts from clean filter / resampler state
+          this.armed = true;
+        }
       } else if (msg.type === "STOP") {
         this.stopped = true;
+        this.armed = false;
         if (this.workerPort) {
           try {
             this.workerPort.close();
@@ -134,20 +146,27 @@ class CloudMaskVoiceCapture extends AudioWorkletProcessor {
   }
 
   push(mic, ref) {
+    if (!this.armed || !this.workerPort) {
+      // DISARMED (or no port yet): never retain audio — keep the scratch buffers zeroed.
+      if (this.fill !== 0) {
+        this.micBuf.fill(0);
+        this.refBuf.fill(0);
+        this.fill = 0;
+      }
+      return;
+    }
     this.micBuf[this.fill] = mic;
     this.refBuf[this.fill] = ref;
     this.fill++;
     if (this.fill < FRAME) return;
     this.fill = 0;
-    if (this.workerPort) {
-      const packet = new Float32Array(FRAME * 2);
-      packet.set(this.micBuf, 0);
-      packet.set(this.refBuf, FRAME);
-      try {
-        this.workerPort.postMessage(packet, [packet.buffer]);
-      } catch {
-        // Port closed: drop silently.
-      }
+    const packet = new Float32Array(FRAME * 2);
+    packet.set(this.micBuf, 0);
+    packet.set(this.refBuf, FRAME);
+    try {
+      this.workerPort.postMessage(packet, [packet.buffer]);
+    } catch {
+      // Port closed: drop silently.
     }
     // Zero-recording guarantee: wipe the scratch buffers immediately.
     this.micBuf.fill(0);
@@ -159,6 +178,7 @@ class CloudMaskVoiceCapture extends AudioWorkletProcessor {
     const out = outputs[0];
     if (out) for (let c = 0; c < out.length; c++) out[c].fill(0);
     if (this.stopped) return false;
+    if (!this.armed) return true; // DISARMED: no capture work at all, buffers stay zero
 
     const micIn = inputs[0];
     const refIn = inputs[1];

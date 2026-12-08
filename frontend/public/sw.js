@@ -20,8 +20,14 @@ const PAGE_CACHE = `cloudmask-pages-${CACHE_VERSION}`;
 const ASSET_CACHE = `cloudmask-assets-${CACHE_VERSION}`;
 const STATIC_CACHE = "cloudmask-static-v1";
 const AUDIO_CACHE = "cloudmask-audio-v1";
-/** On-demand only (NOT in the install precache). Bump when /ml/ or /worklets/ assets change. */
-const ML_CACHE = "cloudmask-ml-v1";
+/**
+ * On-demand only (NOT in the install precache). Versioned with the ONNX Runtime build served from
+ * /ml/ort/<ortVersion>/ (ORT JS glue ↔ WASM ABI must match): bump together with WASM_BASE_URL in
+ * AdaptiveVoiceSensor.ts and the `sync:ml` script, or when /ml/ or /worklets/ assets change. Older
+ * cloudmask-ml-* caches (e.g. cloudmask-ml-v1 with the unversioned /ml/ort/) are deleted on
+ * activate because they are not in KNOWN_CACHES.
+ */
+const ML_CACHE = "cloudmask-ml-ort-1.31.1-v2";
 const KNOWN_CACHES = [PAGE_CACHE, ASSET_CACHE, STATIC_CACHE, AUDIO_CACHE, ML_CACHE];
 
 const NETWORK_TIMEOUT_MS = 3500;

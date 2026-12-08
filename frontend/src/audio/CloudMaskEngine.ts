@@ -109,6 +109,19 @@ const CAL_SILENCE_MAX_WAIT_MS = 2000;
 /** M8: probes always play at ≥ this master volume, even when the kiosk is muted / very quiet. */
 const CAL_MIN_MASTER_VOLUME = 55;
 
+/**
+ * OutputWatchdog (P-C1): every OUTPUT_WATCHDOG_INTERVAL_MS while playing (and not handed to the
+ * calibrator), the engine checks that the AudioContext runs, that its clock advances and that the
+ * output bus is not digitally silent while masker + volume are active. A fault must persist for
+ * OUTPUT_WATCHDOG_FAULT_TICKS consecutive ticks before onOutputDegraded() fires (no flapping on a
+ * single late timer); the first healthy tick afterwards fires onOutputRecovered().
+ */
+const OUTPUT_WATCHDOG_INTERVAL_MS = 1000;
+const OUTPUT_WATCHDOG_FAULT_TICKS = 2;
+const OUTPUT_WATCHDOG_SILENCE_DBFS = -95;
+
+export type OutputDegradedReason = "context_not_running" | "clock_stalled" | "digital_silence";
+
 /** Profile band gain matching `freq` (±5%), clamped and finite (0dB when absent/invalid). */
 function roomEqBandGainDb(profile: WireCalibrationProfile | null, freq: number): number {
   if (!profile || !Array.isArray(profile.eq_bands)) return 0;
@@ -172,6 +185,11 @@ export class CloudMaskEngine {
   private fftSensor: AdaptiveVoiceSensor | null = null;
   private wakeLock: WakeLockSentinel | null = null;
   private wakeLockPending = false;
+  /**
+   * True from the first requestWakeLock() until an explicit release: the visibilitychange handler
+   * re-acquires the lock even if the previous request failed (e.g. tab hidden at the time).
+   */
+  private wakeLockWanted = false;
   private manualActiveUntil = 0;
   private startToken = 0;
   private disposed = false;
@@ -185,6 +203,14 @@ export class CloudMaskEngine {
   private resumeHandler: (() => void) | null = null;
   /** Latest adaptive FFT masker boost (dB), mirrored into the piano masker-follow trim. */
   private adaptiveBoostDb = 0;
+  /** OutputWatchdog (P-C1). */
+  private watchdogTimer: number | null = null;
+  private watchdogLastCtxTime = -1;
+  private watchdogFaultTicks = 0;
+  private watchdogDegraded = false;
+  private watchdogBuf: Float32Array<ArrayBuffer> | null = null;
+  private onOutputDegradedCallback?: (reason: OutputDegradedReason) => void;
+  private onOutputRecoveredCallback?: () => void;
 
   private state: EngineStateSnapshot = {
     spaceMode: "cloud",
@@ -201,9 +227,155 @@ export class CloudMaskEngine {
   constructor(options?: {
     onNote?: (ev: PianoNoteEvent) => void;
     onFftUpdate?: (boostDb: number, speechEnergy: number) => void;
+    /** Output path silently broken for ≥2s while it should be sounding (see OutputWatchdog). */
+    onOutputDegraded?: (reason: OutputDegradedReason) => void;
+    /** Output healthy again after an onOutputDegraded(). */
+    onOutputRecovered?: () => void;
   }) {
     this.onNoteCallback = options?.onNote;
     this.onFftCallback = options?.onFftUpdate;
+    this.onOutputDegradedCallback = options?.onOutputDegraded;
+    this.onOutputRecoveredCallback = options?.onOutputRecovered;
+  }
+
+  /** Late binding for the OutputWatchdog callbacks (React pages construct the engine once). */
+  setOutputWatchdogListeners(
+    onDegraded: ((reason: OutputDegradedReason) => void) | null,
+    onRecovered: (() => void) | null
+  ): void {
+    this.onOutputDegradedCallback = onDegraded ?? undefined;
+    this.onOutputRecoveredCallback = onRecovered ?? undefined;
+  }
+
+  /** True while the OutputWatchdog considers the output path degraded. */
+  get outputDegraded(): boolean {
+    return this.watchdogDegraded;
+  }
+
+  /** Local sensor engine mode ("off" | "ai" | "ai-degraded" | "fft-fallback"). */
+  get sensorMode(): SensorEngineMode {
+    return this.getSensorEngineMode();
+  }
+
+  /** Reason of the latest sensor mode change (fallback cause, …). */
+  get sensorModeReason(): string | undefined {
+    return this.getSensorEngineModeReason();
+  }
+
+  // ------------------------------------------------------------------ OutputWatchdog (P-C1)
+
+  private startOutputWatchdog(): void {
+    if (this.watchdogTimer !== null || this.disposed || typeof window === "undefined") return;
+    this.watchdogLastCtxTime = -1;
+    this.watchdogFaultTicks = 0;
+    this.watchdogTimer = window.setInterval(this.watchdogTick, OUTPUT_WATCHDOG_INTERVAL_MS);
+  }
+
+  private stopOutputWatchdog(): void {
+    if (this.watchdogTimer !== null) {
+      window.clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+    this.watchdogLastCtxTime = -1;
+    this.watchdogFaultTicks = 0;
+    // An intentional stop is not a fault: clear a pending degraded state silently-but-truthfully.
+    if (this.watchdogDegraded) {
+      this.watchdogDegraded = false;
+      this.onOutputRecoveredCallback?.();
+    }
+  }
+
+  private watchdogTick = (): void => {
+    if (this.disposed) return;
+    const ctx = this.ctx;
+    // Not supposed to be sounding (stopped / calibrator owns the output): never a fault.
+    if (!ctx || !this.state.isPlaying || this.calibrationHold) {
+      this.watchdogLastCtxTime = -1;
+      this.watchdogFaultTicks = 0;
+      if (this.watchdogDegraded) {
+        this.watchdogDegraded = false;
+        try {
+          this.onOutputRecoveredCallback?.();
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+    const reason = this.detectOutputFault(ctx);
+    if (reason) {
+      this.watchdogFaultTicks++;
+      if (this.watchdogFaultTicks >= OUTPUT_WATCHDOG_FAULT_TICKS && !this.watchdogDegraded) {
+        this.watchdogDegraded = true;
+        try {
+          this.onOutputDegradedCallback?.(reason);
+        } catch {
+          // listener errors never break the watchdog
+        }
+      }
+      // Best-effort self-heal for a suspended context (next gesture also retries).
+      if (reason === "context_not_running" && typeof document !== "undefined" && !document.hidden) {
+        void this.tryResume();
+      }
+    } else {
+      this.watchdogFaultTicks = 0;
+      if (this.watchdogDegraded) {
+        this.watchdogDegraded = false;
+        try {
+          this.onOutputRecoveredCallback?.();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
+
+  private detectOutputFault(ctx: AudioContext): OutputDegradedReason | null {
+    if ((ctx.state as string) !== "running") {
+      this.watchdogLastCtxTime = -1;
+      return "context_not_running";
+    }
+    const now = ctx.currentTime;
+    const prev = this.watchdogLastCtxTime;
+    this.watchdogLastCtxTime = now;
+    if (prev >= 0 && now - prev <= 0) return "clock_stalled";
+    // Digital silence only counts as a fault when something audible is expected on the bus.
+    const outputExpected = this.state.masterVolume > 0 && this.state.maskingLevel > 0;
+    if (outputExpected && this.analyser) {
+      const size = this.analyser.fftSize;
+      if (!this.watchdogBuf || this.watchdogBuf.length !== size) this.watchdogBuf = new Float32Array(size);
+      const buf = this.watchdogBuf;
+      this.analyser.getFloatTimeDomainData(buf);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+      const rms = Math.sqrt(sum / buf.length);
+      const dbfs = rms > 0 ? 20 * Math.log10(rms) : -Infinity;
+      if (!(dbfs >= OUTPUT_WATCHDOG_SILENCE_DBFS)) return "digital_silence";
+    }
+    return null;
+  }
+
+  /**
+   * iOS/Safari Audio Session API: use "play-and-record" whenever a microphone stream is open
+   * (voice sensor or room calibration) so WebKit does not mute input, and "playback" otherwise
+   * so long-form masking ignores the ringer switch.
+   */
+  private configureAudioSession(mode: "playback" | "play-and-record" = "playback"): void {
+    try {
+      const nav = typeof navigator !== "undefined" ? (navigator as Navigator & { audioSession?: { type: string } }) : null;
+      if (nav?.audioSession && nav.audioSession.type !== mode) {
+        nav.audioSession.type = mode;
+      }
+    } catch {
+      // Unsupported / rejected: harmless.
+    }
+  }
+
+  /** Room profile (EQ / offsets / reverb) actually rendered changed → let the voice AI re-settle. */
+  private notifySensorRoomProfile(): void {
+    const sensor = this.fftSensor;
+    if (!sensor) return;
+    sensor.notifyRoomProfileChange(this.getEffectiveCalibration()?.diagnostics?.room_rt60_sec);
   }
 
   private ensureContext(): AudioContext {
@@ -292,6 +464,7 @@ export class CloudMaskEngine {
       // Calibration applied before the context existed takes effect now (near-instant).
       this.syncCalibrationDsp(0.05);
       this.fftSensor.setDelayHint(this.savedCalibration?.diagnostics?.delay_ms ?? null);
+      this.notifySensorRoomProfile();
 
       ctx.addEventListener("statechange", this.handleContextStateChange);
       this.installLifecycleListeners();
@@ -358,8 +531,10 @@ export class CloudMaskEngine {
     }
     this.state.isPlaying = true;
     const token = ++this.startToken;
+    this.configureAudioSession(this.state.fftEnabled ? "play-and-record" : "playback");
     const ctx = this.ensureContext();
     void this.requestWakeLock();
+    this.startOutputWatchdog();
     // resume() can stay pending until a user gesture under strict autoplay policies; don't hang on
     // it — nodes scheduled now start sounding as soon as the context runs (next tap retries resume).
     await Promise.race([
@@ -400,6 +575,7 @@ export class CloudMaskEngine {
   private startFftInBackground(): void {
     const sensor = this.fftSensor;
     if (!sensor) return;
+    this.configureAudioSession("play-and-record");
     if (sensor.isActive) {
       this.setFftState("active");
       return;
@@ -415,7 +591,9 @@ export class CloudMaskEngine {
         if (this.disposed || !this.state.isPlaying || !this.state.fftEnabled) {
           sensor.stop();
         }
-        this.setFftState(sensor.isActive ? "active" : "off");
+        const active = sensor.isActive;
+        this.setFftState(active ? "active" : "off");
+        if (!active && !this.calibrationHold) this.configureAudioSession("playback");
       });
   }
 
@@ -430,6 +608,7 @@ export class CloudMaskEngine {
       if (this.state.isPlaying && this.state.fftEnabled) this.setFftState("active");
     } else if (this.fftState === "active") {
       this.setFftState("off");
+      if (!this.calibrationHold) this.configureAudioSession("playback");
     }
   }
 
@@ -437,6 +616,7 @@ export class CloudMaskEngine {
     this.fftStartToken++;
     this.fftSensor?.stop();
     this.setFftState("off");
+    if (!this.calibrationHold) this.configureAudioSession("playback");
   }
 
   private setFftState(next: EngineFftState): void {
@@ -527,6 +707,7 @@ export class CloudMaskEngine {
   private haltPlayback(): void {
     this.state.isPlaying = false;
     this.startToken++;
+    this.stopOutputWatchdog();
     this.masker?.stop();
     this.piano?.stop();
     this.stopFft();
@@ -626,6 +807,8 @@ export class CloudMaskEngine {
     this.previewCalibration = "off";
     this.syncCalibrationDsp(rampSeconds);
     this.fftSensor?.setDelayHint(profile?.diagnostics?.delay_ms ?? null);
+    // Seeds the RT60 even while the mic is off (only posted to a live AI worker).
+    this.notifySensorRoomProfile();
     if (this.fftSensor?.isActive) this.fftSensor.recalibrate();
   }
 
@@ -635,8 +818,13 @@ export class CloudMaskEngine {
    */
   setCalibrationPreview(mode: "off" | "bypass" | WireCalibrationProfile, rampSeconds = 0.4): void {
     if (this.disposed) return;
+    const prevKey = calibrationDspKey(this.getEffectiveCalibration());
     this.previewCalibration = mode;
     this.syncCalibrationDsp(rampSeconds);
+    // Before/After toggle or a tuned candidate changes the rendered room chain → sensor re-settle.
+    if (calibrationDspKey(this.getEffectiveCalibration()) !== prevKey) {
+      this.notifySensorRoomProfile();
+    }
   }
 
   private syncCalibrationDsp(rampSeconds: number): void {
@@ -698,6 +886,7 @@ export class CloudMaskEngine {
     }
     this.haltPlayback();
     this.calibrationHold = true;
+    this.configureAudioSession("play-and-record");
     const ctx = this.ensureContext();
     void this.requestWakeLock();
     await this.tryResume();
@@ -720,6 +909,7 @@ export class CloudMaskEngine {
     const snap = this.calibrationSuspendSnapshot;
     this.calibrationSuspendSnapshot = null;
     this.calibrationHold = false;
+    this.configureAudioSession(this.state.fftEnabled ? "play-and-record" : "playback");
     if (!snap || this.disposed) return;
     // fftEnabled is NOT restored from the snapshot: a toggle received during calibration wins.
     if (this.masterGain) this.rampGain(this.masterGain.gain, this.volumeToGain(this.state.masterVolume), 0.15);
@@ -843,7 +1033,7 @@ export class CloudMaskEngine {
 
     this.visibilityHandler = () => {
       if (document.hidden) return;
-      if (this.state.isPlaying || this.wakeLock !== null) {
+      if (this.state.isPlaying || this.wakeLockWanted || this.wakeLock !== null) {
         // Wake Lock is auto-released by the browser when hidden; re-acquire on return
         void this.requestWakeLock();
       }
@@ -875,8 +1065,25 @@ export class CloudMaskEngine {
     this.resumeHandler = null;
   }
 
+  /**
+   * Re-acquires the Screen Wake Lock if this kiosk wants it (playing / unlocked) and the browser
+   * auto-released it (tab hidden, battery saver). Safe to call on every visibilitychange.
+   */
+  ensureWakeLock(): void {
+    if (this.disposed) return;
+    if (!this.wakeLockWanted && !this.state.isPlaying) return;
+    void this.requestWakeLock();
+  }
+
+  /** True while a live (not auto-released) Screen Wake Lock is held. */
+  hasWakeLock(): boolean {
+    return this.wakeLock !== null && !this.wakeLock.released;
+  }
+
   private async requestWakeLock(): Promise<void> {
-    if (this.disposed || this.wakeLockPending) return;
+    if (this.disposed) return;
+    this.wakeLockWanted = true;
+    if (this.wakeLockPending) return;
     if (this.wakeLock && !this.wakeLock.released) return;
     if (typeof navigator === "undefined" || !("wakeLock" in navigator)) return;
     if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
@@ -898,6 +1105,7 @@ export class CloudMaskEngine {
   }
 
   private releaseWakeLock(): void {
+    this.wakeLockWanted = false;
     const sentinel = this.wakeLock;
     this.wakeLock = null;
     if (!sentinel || sentinel.released) return;
@@ -910,7 +1118,10 @@ export class CloudMaskEngine {
 
   dispose(): void {
     this.stop({ releaseWakeLock: true });
+    this.stopOutputWatchdog();
     this.disposed = true;
+    this.onOutputDegradedCallback = undefined;
+    this.onOutputRecoveredCallback = undefined;
     this.removeLifecycleListeners();
     this.audioStateListener = null;
     this.fftStateListener = null;

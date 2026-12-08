@@ -1061,15 +1061,23 @@ def run_s2(env: Env, shared: Optional[SharedS1]) -> ScenarioResult:
 
         step(result, "2a kiosk decline clears banner, no mic, /app shows failure + retry", decline)
 
+        def hold_approve(page_obj) -> None:
+            btn = page_obj.locator("#kiosk-calibration-approve")
+            box = btn.bounding_box()
+            assert box is not None, "#kiosk-calibration-approve has no bounding box"
+            page_obj.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            page_obj.mouse.down()
+            page_obj.wait_for_timeout(2200)
+            page_obj.mouse.up()
+
         # ---- 2b: approve → mic live → remote page closed → mic released ----
         def retry_and_approve() -> str:
             retry = a.locator(SEL_WIZARD).get_by_role("button", name=RETRY_LABEL)
             expect(retry).to_be_enabled(timeout=10000)
             retry.click()
-            approve = k.locator("#kiosk-calibration-approve")
             expect(k.locator(f'{SEL_BANNER}[data-phase="awaiting_confirm"]')).to_be_visible(timeout=10000)
             assert gum_calls(k) == 0, "mic opened before approve"
-            approve.click()
+            hold_approve(k)
             live = wait_until(lambda: gum_calls(k) >= 1 and "live" in gum_track_states(k), 20.0)
             assert live, f"mic never went live after approve (calls={gum_calls(k)}, states={gum_track_states(k)})"
             return f"getUserMedia x{gum_calls(k)}, tracks {gum_track_states(k)}"
@@ -1128,7 +1136,7 @@ def run_s2(env: Env, shared: Optional[SharedS1]) -> ScenarioResult:
             expect(k.locator(f'{SEL_BANNER}[data-phase="awaiting_confirm"]')).to_be_visible(timeout=10000)
             before_live = gum_track_states(k).count("live")
             assert before_live == 0, f"stale live tracks before approve: {gum_track_states(k)}"
-            k.locator("#kiosk-calibration-approve").click()
+            hold_approve(k)
             live = wait_until(lambda: "live" in gum_track_states(k), 20.0)
             assert live, f"no new live mic track after approve: {gum_track_states(k)}"
             expect(k.locator(f'{SEL_BANNER}[data-phase="running"]')).to_be_visible(timeout=3000)

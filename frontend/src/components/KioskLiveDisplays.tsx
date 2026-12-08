@@ -28,8 +28,17 @@ export const KioskAtmosphere = memo(function KioskAtmosphere({
 });
 
 /**
- * Adaptive boost readout, isolated so ~10 Hz sensor updates don't re-render the page. Labelled
- * neutrally ("ADAPT") on the patient-facing display, whichever local engine (AI / FFT) drives it.
+ * V-H7: calm, qualitative status for the PATIENT-facing status bar while the local sensor is on.
+ * Deliberately static — it never subscribes to the boost bus, so the waiting room cannot read
+ * "someone just spoke" off a live number (no quantitative side channel).
+ */
+export const AdaptiveStatusIndicator = memo(function AdaptiveStatusIndicator({ label }: { label: string }) {
+  return <span id="kiosk-adapt-status">{label}</span>;
+});
+
+/**
+ * Exact adaptive boost readout — HIDDEN STAFF PANEL ONLY (never on the patient display). Isolated
+ * so ~10 Hz sensor updates don't re-render the page.
  */
 export const FftBoostReadout = memo(function FftBoostReadout({ fftBus }: { fftBus: ValueBus<number> }) {
   const boostDb = useBusValue(fftBus, 0);

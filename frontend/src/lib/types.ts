@@ -34,7 +34,7 @@ export type PlanTier = "trial" | "solo" | "clinic";
 export type BillingCycle = "monthly" | "yearly";
 export type EffectiveTier = "trial" | "solo" | "clinic" | "expired";
 /** Audio state reported by the kiosk heartbeat. */
-export type KioskAudioState = "running" | "locked" | "suspended";
+export type KioskAudioState = "running" | "locked" | "suspended" | "degraded";
 /** Audio state as stored on the zone (server adds "unknown" before any heartbeat). */
 export type ZoneKioskAudioState = KioskAudioState | "unknown";
 /** Raw AudioContext-level state reported by CloudMaskEngine. */
@@ -228,11 +228,21 @@ export interface StateSyncMessage {
   schedules?: Schedule[];
 }
 
+/** Local voice-sensor engine mode relayed in HEARTBEAT (mirrors backend SENSOR_MODES). */
+export type KioskSensorMode = "off" | "ai" | "ai-degraded" | "fft-fallback";
+
+/** HEARTBEAT audio state: "degraded" = OutputWatchdog saw a silently broken output path. */
+export type KioskHeartbeatAudioState = KioskAudioState | "degraded";
+
 export interface KioskHeartbeatMessage {
   type: "HEARTBEAT";
   is_playing: boolean;
-  audio_state: KioskAudioState;
+  audio_state: KioskHeartbeatAudioState;
   fft_active: boolean;
+  /** Optional, non-audio telemetry (V-M1). */
+  sensor_mode?: KioskSensorMode;
+  /** Sanitized to ^[a-z0-9_.:-]{1,64}$; null when the current mode is healthy. */
+  fallback_reason?: string | null;
 }
 
 /* ---- Room Calibration AI relay (docs/ROOM_CALIBRATION_AI_DESIGN.md §6.5; backend/app/main.py) ---- */

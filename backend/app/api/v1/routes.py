@@ -25,6 +25,8 @@ from app.api.serializers import (  # re-exported for backwards compatibility
     DEFAULT_NOTICE,
     broadcast_clinic_zones,
     broadcast_zone,
+    calibration_measurement_hash,
+    canonical_profile_json,
     load_clinic_zones,
     paired_device_id,
     serialize_clinic,
@@ -69,6 +71,7 @@ from app.schemas.dto import (
     SignupRequest,
     SubscriptionOut,
     TossIssueKeyRequest,
+    WsTicketResponse,
     ZoneCreate,
     ZoneOut,
     ZoneUpdate,
@@ -82,7 +85,7 @@ from app.services.billing import (
     subscription_out,
 )
 from app.services.plans import PAID_TIERS, as_utc, effective_tier, get_plan_config
-from app.ws.manager import ws_manager
+from app.ws.manager import WS_TICKET_TTL_SECONDS, ws_manager
 
 __all__ = [
     "router",
@@ -386,6 +389,16 @@ async def auth_me(
         "plan_tier": clinic.subscription.plan_tier if clinic.subscription else "expired",
         "effective_tier": _tier(clinic),
     }
+
+
+@router.post("/auth/ws-ticket", response_model=WsTicketResponse)
+async def issue_ws_ticket(
+    user: User = Depends(get_current_user),
+    clinic: Clinic = Depends(get_current_clinic),
+) -> WsTicketResponse:
+    """30 s single-use ticket for `/ws/remote?ticket=…` so the long-lived JWT never sits in a URL."""
+    ticket = ws_manager.issue_ws_ticket(user.id, clinic.id)
+    return WsTicketResponse(ticket=ticket, expires_in=int(WS_TICKET_TTL_SECONDS))
 
 
 # ── Clinic & Branding ─────────────────────────────────────────────────────────
@@ -713,9 +726,43 @@ async def save_zone_calibration(
             detail="듀얼 기기 벽 투과 실측(Mode B)은 Clinic 플랜에서 지원됩니다.",
         )
 
-    if zone.calibration_profile is not None:
-        zone.calibration_backup = copy.deepcopy(zone.calibration_profile)
-    zone.calibration_profile = payload.profile.model_dump(mode="json")
+    # The committing session must be the one the server measured: no Mode A draft saved as a
+    # Mode B report (or vice versa), and no commit before a validated CALIBRATION_RESULT or with
+    # tampered immutable measurement diagnostics.
+    await ws_manager.sweep_expired_calibrations()
+    active = ws_manager.get_calibration(zone.id)
+    committing = (
+        active is not None
+        and payload.session_id is not None
+        and secrets.compare_digest(payload.session_id.encode("utf-8"), active.session_id.encode("utf-8"))
+    )
+    new_profile = payload.profile.model_dump(mode="json")
+    if committing:
+        if active.phase != "tuning" or active.draft_hash is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="측정이 아직 완료되지 않은 공간 보정 세션입니다.",
+            )
+        if active.mode != payload.profile.mode:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="세션의 측정 모드와 프로필 모드가 일치하지 않습니다.",
+            )
+        if active.measurement_hash is not None and not secrets.compare_digest(
+            calibration_measurement_hash(new_profile), active.measurement_hash
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="측정된 공간 진단 값이 검증된 세션 초안과 일치하지 않습니다.",
+            )
+    if zone.calibration_profile is None or canonical_profile_json(zone.calibration_profile) != canonical_profile_json(
+        new_profile
+    ):
+        # Only a real change rotates the backup: a double-tap / retry of the same save must not
+        # overwrite the last good backup with an identical copy.
+        if zone.calibration_profile is not None:
+            zone.calibration_backup = copy.deepcopy(zone.calibration_profile)
+        zone.calibration_profile = new_profile
     zone.calibration_enabled = True
     if payload.apply_recommended:
         rec = payload.profile.recommended
@@ -725,10 +772,11 @@ async def save_zone_calibration(
         zone.master_volume = rec.master_volume
     await db.commit()
 
-    await ws_manager.sweep_expired_calibrations()
     active = ws_manager.get_calibration(zone.id)
     if active is not None:
-        if payload.session_id and secrets.compare_digest(payload.session_id, active.session_id):
+        if payload.session_id and secrets.compare_digest(
+            payload.session_id.encode("utf-8"), active.session_id.encode("utf-8")
+        ):
             # Same flow completing: end quietly; STATE_SYNC below delivers the committed profile.
             ws_manager.cancel_calibration(zone.id, active.session_id)
         else:
@@ -776,10 +824,9 @@ async def rollback_zone_calibration(
             status_code=status.HTTP_409_CONFLICT,
             detail="복원할 이전 보정 프로필이 없습니다.",
         )
-    previous = copy.deepcopy(zone.calibration_backup)
-    current = copy.deepcopy(zone.calibration_profile)
-    zone.calibration_profile = previous
-    zone.calibration_backup = current
+    # One-way restore: the backup is consumed, so a second call is a 409 instead of a silent redo.
+    zone.calibration_profile = copy.deepcopy(zone.calibration_backup)
+    zone.calibration_backup = None
     zone.calibration_enabled = True
     await db.commit()
 

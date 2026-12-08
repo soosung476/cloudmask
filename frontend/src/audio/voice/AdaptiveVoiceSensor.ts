@@ -9,14 +9,29 @@
  * Privacy: nothing is created or downloaded until start() (explicit opt-in). The Worker, the
  * AudioWorklet module and the /ml/* model are all loaded lazily from the same origin.
  *
+ * Capture (§4.2.1, V-C3): raw getUserMedia (echoCancellation / noiseSuppression / autoGainControl
+ * all false) so the Worker's linear echo model stays valid. track.getSettings() is then verified:
+ *  - sampleRate ≤ 16 kHz (Bluetooth HFP downgrade) → tracks stopped, "off" ("hfp-downgrade");
+ *  - OS-forced echoCancellation / autoGainControl → "ai-degraded" (Worker bypasses the NLMS and
+ *    caps the boost at +2 dB via SET_DEGRADED).
+ *
+ * Handshake (V-H5): the worklet starts DISARMED; it receives its port and then ARM only after the
+ * Worker reported READY, so no raw audio queues up while the model loads.
+ *
+ * Watchdog (V-C4): after READY the main thread checks every 500 ms that a TELEMETRY (monotonic
+ * `seq`) arrived within the last 600 ms (while the AudioContext is running). Otherwise the boost is
+ * reset to 0 dB immediately and the Worker is torn down as a runtime failure.
+ *
  * Automatic fallback (§6.3): if the AI path cannot start or dies at runtime, the AI resources are
- * torn down and the ALREADY-OPEN microphone stream is handed to LocalFftSensor.start(stream) — no
- * second permission prompt and isActive never flickers to false during the handoff. A denied
- * microphone permission never falls back: the sensor simply stays "off".
+ * torn down and — on WIRED, low-latency output only — the ALREADY-OPEN microphone stream is handed
+ * to LocalFftSensor.start(stream) capped at +2 dB — no second permission prompt and isActive never
+ * flickers to false during the handoff. On Bluetooth / high-latency output (no delay compensation
+ * in LocalFftSensor → self-amplification) the mic is released and the sensor goes "off"
+ * ("bt-no-fft-fallback"). A denied microphone permission never falls back: the sensor stays "off".
  */
 
-import { DELAY_HINT_MAX_MS } from "../biquadMath";
 import { LocalFftSensor } from "../LocalFftSensor";
+import { DEGRADED_BOOST_CAP_DB, VOICE_DELAY_HINT_MAX_MS } from "./types";
 import type { MainToWorkerMessage, MainToWorkletMessage, SensorEngineMode, WorkerToMainMessage } from "./types";
 
 export type { SensorEngineMode } from "./types";
@@ -26,7 +41,10 @@ export interface AdaptiveVoiceSensorOptions {
   referenceNode?: AudioNode | null;
   /** Reference analyser used by the LocalFftSensor fallback. */
   referenceAnalyser?: AnalyserNode | null;
-  /** Engine mode changes ("ai" after READY, "fft-fallback", "off"). For staff/admin status only. */
+  /**
+   * Engine mode changes ("ai" / "ai-degraded" after READY, "fft-fallback", "off"). For staff/admin
+   * status only.
+   */
   onEngineModeChange?: (mode: SensorEngineMode, reason?: string) => void;
   /**
    * Fires whenever `isActive` (a microphone stream is open, AI or fallback) changes. Lets the host
@@ -36,10 +54,15 @@ export interface AdaptiveVoiceSensorOptions {
 }
 
 /** Versioned so the service worker / HTTP cache never serve a stale processor after an update. */
-const WORKLET_URL = "/worklets/voice-capture.worklet.js?v=1";
+const WORKLET_URL = "/worklets/voice-capture.worklet.js?v=2";
 const WORKLET_NAME = "cloudmask-voice-capture";
 const MODEL_URL = "/ml/silero_vad_v5.onnx";
-const WASM_BASE_URL = "/ml/ort/";
+/**
+ * Versioned ORT runtime directory (filled by `npm run sync:ml`). The ORT JS glue bundled into the
+ * Worker and this WASM must come from the same release (Emscripten ABI) — bump all three together:
+ * this path, package.json `sync:ml`, and sw.js ML_CACHE.
+ */
+const WASM_BASE_URL = "/ml/ort/1.31.1/";
 /**
  * First-time load fetches ~17 MB (14.8 MB ORT WASM + 2.2 MB ONNX) — allow slow clinic Wi-Fi.
  * A missing asset (404) still fails immediately via the Worker's MODEL_FETCH / WASM_INIT error.
@@ -47,6 +70,14 @@ const WASM_BASE_URL = "/ml/ort/";
 const READY_TIMEOUT_MS = 25000;
 /** AudioWorklet addModule() can hang indefinitely on some WebKit builds. */
 const WORKLET_TIMEOUT_MS = 8000;
+/** TELEMETRY watchdog: check period and maximum silence (Worker sends ≈ every 96 ms). */
+const WATCHDOG_INTERVAL_MS = 500;
+const TELEMETRY_STALE_MS = 600;
+/** Output path treated as Bluetooth / high-latency: no LocalFftSensor fallback there. */
+const HIGH_LATENCY_OUTPUT_SEC = 0.06;
+const HIGH_LATENCY_DELAY_HINT_MS = 75;
+/** Bluetooth HFP (hands-free) capture runs at ≤ 16 kHz and degrades the A2DP masker output. */
+const HFP_MAX_SAMPLE_RATE = 16000;
 
 class WorkletTimeoutError extends Error {}
 
@@ -92,6 +123,20 @@ function aiSupported(ctx: AudioContext): boolean {
   );
 }
 
+function nowMs(): number {
+  return typeof performance !== "undefined" ? performance.now() : Date.now();
+}
+
+/** track.getSettings() of the first audio track ({} when unsupported). */
+function readTrackSettings(stream: MediaStream): MediaTrackSettings {
+  const track = stream.getAudioTracks()[0];
+  try {
+    return track && typeof track.getSettings === "function" ? track.getSettings() : {};
+  } catch {
+    return {};
+  }
+}
+
 function stopTracks(stream: MediaStream): void {
   stream.getTracks().forEach((t) => {
     try {
@@ -112,6 +157,10 @@ interface AiResources {
   port1: MessagePort | null;
   readyTimer: number | null;
   ready: boolean;
+  /** TELEMETRY watchdog (setInterval id) — started on READY, cleared in teardownAi(). */
+  watchdogTimer: number | null;
+  lastTelemetryAt: number;
+  lastSeq: number;
 }
 
 export class AdaptiveVoiceSensor {
@@ -143,8 +192,12 @@ export class AdaptiveVoiceSensor {
   /** Mic track lifecycle listeners (removed on stop / fallback handoff). */
   private trackListeners: { track: MediaStreamTrack; ended: () => void; unmute: () => void } | null = null;
   private disposed = false;
-  /** Room-calibration acoustic delay hint (ms, 0 < ms < 300) or null. */
+  /** Room-calibration acoustic delay hint (ms, 0 < ms < 500) or null. */
   private delayHintMs: number | null = null;
+  /** Latest Room-Calibration RT60 (s), forwarded to the Worker. */
+  private rt60Sec: number | undefined = undefined;
+  /** OS forced AEC/AGC on the current capture → "ai-degraded". */
+  private degraded = false;
 
   constructor(
     ctx: AudioContext,
@@ -204,11 +257,11 @@ export class AdaptiveVoiceSensor {
   /**
    * Room Calibration AI measured acoustic delay (ms). Seeds the echo suppressor's alignment so
    * Bluetooth speakers can finish calibration in 0.5 s (once GCC-PHAT confirms the hint) instead
-   * of 1.5 s. Invalid / out-of-range (≥ DELAY_HINT_MAX_MS) → null (cleared).
+   * of 1.5 s. Invalid / out-of-range (≥ VOICE_DELAY_HINT_MAX_MS = 500) → null (cleared).
    */
   setDelayHint(ms: number | null): void {
     this.delayHintMs =
-      typeof ms === "number" && Number.isFinite(ms) && ms > 0 && ms < DELAY_HINT_MAX_MS ? ms : null;
+      typeof ms === "number" && Number.isFinite(ms) && ms > 0 && ms < VOICE_DELAY_HINT_MAX_MS ? ms : null;
     if (this.ai) {
       this.postWorker(this.ai.worker, { type: "DELAY_HINT", delayMs: this.delayHintMs });
     }
@@ -220,6 +273,17 @@ export class AdaptiveVoiceSensor {
       this.postWorker(this.ai.worker, { type: "VOLUME_CHANGE" });
     }
     // LocalFftSensor follows the reference analyser in real time; nothing to do there.
+  }
+
+  /**
+   * Room Calibration EQ / SpaceMasker offset / piano reverb / PreferenceTuner changed: the Worker
+   * re-converges its delay, filters and coupling (settle) while new onsets are blocked.
+   */
+  notifyRoomProfileChange(rt60Sec?: number): void {
+    if (typeof rt60Sec === "number" && Number.isFinite(rt60Sec) && rt60Sec > 0) this.rt60Sec = rt60Sec;
+    if (this.ai && !this.fallbackLive) {
+      this.postWorker(this.ai.worker, { type: "ROOM_PROFILE_CHANGED", rt60Sec: this.rt60Sec });
+    }
   }
 
   async start(): Promise<boolean> {
@@ -241,6 +305,10 @@ export class AdaptiveVoiceSensor {
   }
 
   stop(): void {
+    this.stopWithReason(undefined);
+  }
+
+  private stopWithReason(reason: string | undefined): void {
     this.generation++;
     this.startPromise = null;
     const settle = this.settleStart;
@@ -258,8 +326,9 @@ export class AdaptiveVoiceSensor {
     this.fallback?.stop();
     this.removeDeviceChangeListener();
     this.calibrating = false;
+    this.degraded = false;
     this.resetBoost();
-    this.setMode("off");
+    this.setMode("off", reason);
     this.emitActive();
     settle?.(false);
   }
@@ -280,9 +349,11 @@ export class AdaptiveVoiceSensor {
     // 1) Microphone (the only user-visible permission step).
     let stream: MediaStream;
     try {
+      // Raw capture: browser AEC/NS/AGC would put non-linear processing in front of the Worker's
+      // linear echo model and break excessDb level consistency (§4.2.1).
       stream = await navigator.mediaDevices.getUserMedia({
         audio: {
-          echoCancellation: true,
+          echoCancellation: false,
           noiseSuppression: false,
           autoGainControl: false,
           channelCount: 1,
@@ -298,6 +369,15 @@ export class AdaptiveVoiceSensor {
       stopTracks(stream);
       return false;
     }
+    // Verify what the OS actually granted.
+    const settings = readTrackSettings(stream);
+    if (typeof settings.sampleRate === "number" && settings.sampleRate > 0 && settings.sampleRate <= HFP_MAX_SAMPLE_RATE) {
+      // Bluetooth HFP downgrade: opening this input would also drop the speaker to HFP mono.
+      stopTracks(stream);
+      this.setMode("off", "hfp-downgrade");
+      return false;
+    }
+    this.degraded = settings.echoCancellation === true || settings.autoGainControl === true;
     this.stream = stream;
     this.calibrating = true;
     this.resetBoost();
@@ -357,7 +437,18 @@ export class AdaptiveVoiceSensor {
     const silent = ctx.createGain();
     silent.gain.value = 0;
     const channel = new MessageChannel();
-    const res: AiResources = { node, silent, worker, channel, port1: channel.port1, readyTimer: null, ready: false };
+    const res: AiResources = {
+      node,
+      silent,
+      worker,
+      channel,
+      port1: channel.port1,
+      readyTimer: null,
+      ready: false,
+      watchdogTimer: null,
+      lastTelemetryAt: 0,
+      lastSeq: 0,
+    };
     this.ai = res;
 
     const micSource = ctx.createMediaStreamSource(stream);
@@ -385,8 +476,13 @@ export class AdaptiveVoiceSensor {
       wasmBaseUrl: WASM_BASE_URL,
       sampleRate: ctx.sampleRate,
       delayHintMs: this.delayHintMs ?? undefined,
+      rt60Sec: this.rt60Sec,
     };
     worker.postMessage(init, [channel.port2]);
+    if (this.degraded) {
+      // OS forced AEC/AGC: the Worker bypasses the NLMS and caps the boost at +2 dB.
+      this.postWorker(worker, { type: "SET_DEGRADED", degraded: true, boostCapDb: DEGRADED_BOOST_CAP_DB });
+    }
 
     res.readyTimer = window.setTimeout(() => {
       res.readyTimer = null;
@@ -412,14 +508,24 @@ export class AdaptiveVoiceSensor {
           const toWorklet: MainToWorkletMessage = { type: "INIT_PORT", port: port1 };
           res.node.port.postMessage(toWorklet, [port1]);
         }
-        this.setMode("ai", msg.detectorId);
+        // DISARMED → ARM: frames start flowing only now that the Worker can consume them.
+        const arm: MainToWorkletMessage = { type: "ARM" };
+        res.node.port.postMessage(arm);
+        this.startWatchdog(gen, res);
+        this.setMode(this.degraded ? "ai-degraded" : "ai", msg.detectorId);
         const settle = this.settleStart;
         this.settleStart = null;
         settle?.(true);
         break;
       }
       case "TELEMETRY": {
-        const boost = Number.isFinite(msg.boostDb) ? Math.max(0, Math.min(6, msg.boostDb)) : 0;
+        if (Number.isFinite(msg.seq)) {
+          if (msg.seq <= res.lastSeq) return; // stale / duplicated — never counts as a heartbeat
+          res.lastSeq = msg.seq;
+        }
+        res.lastTelemetryAt = nowMs();
+        const maxBoost = this.degraded ? DEGRADED_BOOST_CAP_DB : 6;
+        const boost = Number.isFinite(msg.boostDb) ? Math.max(0, Math.min(maxBoost, msg.boostDb)) : 0;
         const presence = Number.isFinite(msg.speechPresence) ? Math.max(0, Math.min(1, msg.speechPresence)) : 0;
         this.smoothedBoostDb = boost;
         this.calibrating = !!msg.calibrating;
@@ -430,6 +536,40 @@ export class AdaptiveVoiceSensor {
         this.handleAiFailure(gen, res, `${msg.code}: ${msg.message}`);
         break;
     }
+  }
+
+  /**
+   * 500 ms TELEMETRY watchdog. A hung / OOM-killed Worker must never leave the masker boosted:
+   * after an initial 1.5 s warmup grace (first Silero inference), 2 consecutive stale checks
+   * (> 600 ms without TELEMETRY while AudioContext is running) drop boost to 0 dB immediately and
+   * fail the AI path (→ wired fallback or "off"). A suspended context restarts the silence clock.
+   */
+  private startWatchdog(gen: number, res: AiResources): void {
+    if (res.watchdogTimer !== null) window.clearInterval(res.watchdogTimer);
+    const armedAt = nowMs();
+    res.lastTelemetryAt = armedAt;
+    let consecutiveMisses = 0;
+    res.watchdogTimer = window.setInterval(() => {
+      if (!this.isCurrent(gen) || this.ai !== res) return;
+      const now = nowMs();
+      if (this.ctx.state !== "running") {
+        res.lastTelemetryAt = now;
+        consecutiveMisses = 0;
+        return;
+      }
+      if (res.lastSeq === 0 && now - armedAt < 1500) {
+        return; // first Silero inference warmup grace
+      }
+      if (now - res.lastTelemetryAt > TELEMETRY_STALE_MS) {
+        consecutiveMisses++;
+        this.resetBoost(); // always release boost immediately on any stale tick
+        if (consecutiveMisses >= 2) {
+          this.handleAiFailure(gen, res, "telemetry-watchdog");
+        }
+      } else {
+        consecutiveMisses = 0;
+      }
+    }, WATCHDOG_INTERVAL_MS);
   }
 
   /** Any AI init/runtime failure → tear down AI and continue on the FFT fallback (same stream). */
@@ -450,6 +590,13 @@ export class AdaptiveVoiceSensor {
 
     const stream = this.stream;
     if (!stream || !this.isCurrent(gen)) return Promise.resolve(false);
+    if (this.isHighLatencyOutput()) {
+      // Bluetooth / high-latency output: LocalFftSensor has no delay compensation, so the masker's
+      // syllable-rate modulation would come back as "excess" and re-introduce self-amplification.
+      // Release the mic and stay off instead.
+      this.stopWithReason("bt-no-fft-fallback");
+      return Promise.resolve(false);
+    }
     // Track listeners stay attached across the handoff (keyed on the track, not this.stream), so an
     // "ended" device still stops the FFT fallback truthfully; stop() / fallback failure remove them.
 
@@ -460,7 +607,7 @@ export class AdaptiveVoiceSensor {
           // Ignore the fallback's own stop() / stale ticks once it is no longer the live engine.
           if (this.fallbackLive) this.onBoostUpdate(boostDb, energy);
         },
-        { referenceAnalyser: this.referenceAnalyser }
+        { referenceAnalyser: this.referenceAnalyser, maxBoostDb: DEGRADED_BOOST_CAP_DB }
       );
     } else {
       this.fallback.setReferenceAnalyser(this.referenceAnalyser);
@@ -509,6 +656,25 @@ export class AdaptiveVoiceSensor {
     return false;
   }
 
+  /**
+   * Bluetooth / high-latency (or unverified) speaker path: fail-closed when neither browser
+   * `outputLatency` nor Room Calibration `delayHintMs` proves a wired low-latency path.
+   */
+  private isHighLatencyOutput(): boolean {
+    if (this.delayHintMs !== null) {
+      if (this.delayHintMs >= HIGH_LATENCY_DELAY_HINT_MS) return true;
+      return false;
+    }
+    const rawOut = this.ctx.outputLatency;
+    if (typeof rawOut !== "number" || !Number.isFinite(rawOut) || rawOut <= 0) {
+      // Safari / browsers without outputLatency reporting and no calibration delay hint:
+      // fail-closed rather than risking uncompensated BT runaway on LocalFftSensor.
+      return true;
+    }
+    const outSec = rawOut + (this.ctx.baseLatency || 0);
+    return outSec > HIGH_LATENCY_OUTPUT_SEC;
+  }
+
   /* ------------------------------------------------------------------ teardown helpers */
 
   private teardownAi(): void {
@@ -518,6 +684,10 @@ export class AdaptiveVoiceSensor {
     if (res.readyTimer !== null) {
       window.clearTimeout(res.readyTimer);
       res.readyTimer = null;
+    }
+    if (res.watchdogTimer !== null) {
+      window.clearInterval(res.watchdogTimer);
+      res.watchdogTimer = null;
     }
     res.worker.onmessage = null;
     res.worker.onerror = null;

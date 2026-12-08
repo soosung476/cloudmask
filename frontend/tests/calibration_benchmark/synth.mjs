@@ -404,3 +404,47 @@ export function inBandPower(x, lo = 250, hi = 4000, sr = SR) {
   }
   return acc / Math.max(1, cnt);
 }
+
+// ---------------------------------------------------------------------------
+// Occupancy-guard fixtures (Track B C-C4)
+// ---------------------------------------------------------------------------
+
+/**
+ * Speech-like syllable train: 120–280 ms Hann-shaped bursts of 300 Hz–3 kHz noise separated by
+ * 60–200 ms gaps (≈ 3–4.5 syllables/s), scaled so the bursts have RMS `rms`.
+ */
+export function syllabicSpeechLike(n, seed, rms, sr = SR) {
+  const r = rng(seed);
+  const carrier = cascade(gaussian(n, seed + 1), [...butter4("highpass", 300), ...butter4("lowpass", 3000)]);
+  const out = new Float64Array(n);
+  let t = Math.round(0.1 * sr);
+  while (t < n) {
+    const len = Math.round((0.12 + 0.16 * r()) * sr);
+    const gain = 0.6 + 0.8 * r();
+    for (let i = 0; i < len && t + i < n; i++) {
+      const w = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / Math.max(1, len - 1));
+      out[t + i] = carrier[t + i] * w * gain;
+    }
+    t += len + Math.round((0.06 + 0.14 * r()) * sr);
+  }
+  let ss = 0;
+  let cnt = 0;
+  for (let i = 0; i < n; i++) {
+    if (out[i] !== 0) {
+      ss += out[i] * out[i];
+      cnt++;
+    }
+  }
+  return scale(out, rms / Math.sqrt(Math.max(1e-30, ss / Math.max(1, cnt))));
+}
+
+/** 5 ms broadband clicks every `periodSec` (clock tick / relay) at peak amplitude `amp`. */
+export function clickTrain(n, periodSec, amp, sr = SR) {
+  const out = new Float64Array(n);
+  const len = Math.round(0.005 * sr);
+  const g = gaussian(n, 4242);
+  for (let t = Math.round(0.2 * sr); t < n; t += Math.round(periodSec * sr)) {
+    for (let i = 0; i < len && t + i < n; i++) out[t + i] = amp * g[t + i] * (1 - i / len);
+  }
+  return out;
+}

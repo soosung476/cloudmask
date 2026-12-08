@@ -4,18 +4,25 @@ import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as
 import Link from "next/link";
 import QRCode from "qrcode";
 import { Mic, MicOff, Pause, Play, RefreshCw, ShieldCheck, Volume2, Wifi, WifiOff, X } from "lucide-react";
-import { CloudMaskEngine, type EngineFftState, type SensorEngineMode } from "@/audio/CloudMaskEngine";
+import {
+  CloudMaskEngine,
+  type EngineFftState,
+  type OutputDegradedReason,
+  type SensorEngineMode,
+} from "@/audio/CloudMaskEngine";
 import type { PianoNoteEvent } from "@/audio/PianoGenerator";
 // Type-only: the calibrator chunk is loaded with import() only when staff starts a session.
 import type { RoomCalibrator, RoomCalibratorCallbacks } from "@/audio/calibration/RoomCalibrator";
 import type { PreferenceTuneState } from "@/audio/calibration/types";
 import {
+  CALIBRATION_MEASURING_STAGES,
   KioskCalibrationBanner,
   KioskCalibrationPanelSection,
+  KioskMeasurementOverlay,
   type KioskCalPreviewMode,
   type RemoteCalBannerState,
 } from "@/components/KioskCalibrationUi";
-import { FftBoostReadout, KioskAtmosphere } from "@/components/KioskLiveDisplays";
+import { AdaptiveStatusIndicator, FftBoostReadout, KioskAtmosphere } from "@/components/KioskLiveDisplays";
 import { LocaleSwitcher } from "@/components/LocaleSwitcher";
 import { api, ApiError, getApiBaseUrl } from "@/lib/api";
 import { format, getMessages, isDistinctNotice, useLocale } from "@/lib/i18n";
@@ -30,6 +37,7 @@ import {
   type EngineAudioState,
   type KioskAudioState,
   type KioskBootstrapPayload,
+  type KioskHeartbeatAudioState,
   type KioskOutgoingMessage,
   type KioskServerMessage,
   type PreferenceFeedback,
@@ -108,6 +116,33 @@ function fftStateToStatus(state: EngineFftState): boolean | null {
   if (state === "active") return true;
   if (state === "starting") return null;
   return false;
+}
+
+/** HEARTBEAT `fallback_reason`: send only a short structured code (never free-form error text). */
+const KNOWN_FALLBACK_CODES = new Set([
+  "unsupported",
+  "worklet-timeout",
+  "worklet-load",
+  "ai-setup",
+  "worker-error",
+  "worker-messageerror",
+  "worklet-processor-error",
+  "ready-timeout",
+  "telemetry-watchdog",
+  "bt-no-fft-fallback",
+  "hfp-downgrade",
+  "wasm_init",
+  "model_fetch",
+  "infer_fail",
+  "silero-vad-v5",
+  "os-dsp-forced",
+]);
+
+function sanitizeFallbackReason(reason: string | null | undefined): string | null {
+  if (!reason) return null;
+  const code = reason.split(":")[0]?.trim().toLowerCase().replace(/[^a-z0-9_.-]+/g, "_") ?? "";
+  if (KNOWN_FALLBACK_CODES.has(code)) return code;
+  return "other";
 }
 
 /** Remote (/app-initiated) calibration session; object identity doubles as the session token. */
@@ -241,6 +276,8 @@ export default function KioskPage() {
   const [sensorMode, setSensorMode] = useState<SensorEngineMode>("off");
   /** Staff-only diagnostic (detector id / fallback cause) for the hidden panel. Never sent anywhere. */
   const [sensorModeReason, setSensorModeReason] = useState<string | null>(null);
+  /** OutputWatchdog (P-C1): non-null while the engine reports a silently broken output path. */
+  const [outputDegraded, setOutputDegraded] = useState<OutputDegradedReason | null>(null);
   /** This kiosk's socket was taken over by another tab/device (WS 4409); auto-reconnect paused. */
   const [socketReplaced, setSocketReplaced] = useState(false);
 
@@ -285,9 +322,31 @@ export default function KioskPage() {
   const approvalTimerRef = useRef<number | null>(null);
 
   // Latest values for callbacks that must stay referentially stable (socket, timers).
-  const latestRef = useRef({ viewState, zone, clinic, audioUnlocked, engineAudioState, fftStatus, isPreviewMode });
+  const latestRef = useRef({
+    viewState,
+    zone,
+    clinic,
+    audioUnlocked,
+    engineAudioState,
+    fftStatus,
+    isPreviewMode,
+    sensorMode,
+    sensorModeReason,
+    outputDegraded,
+  });
   useEffect(() => {
-    latestRef.current = { viewState, zone, clinic, audioUnlocked, engineAudioState, fftStatus, isPreviewMode };
+    latestRef.current = {
+      viewState,
+      zone,
+      clinic,
+      audioUnlocked,
+      engineAudioState,
+      fftStatus,
+      isPreviewMode,
+      sensorMode,
+      sensorModeReason,
+      outputDegraded,
+    };
   });
 
   const longPressRef = useRef<{ timer: number; x: number; y: number } | null>(null);
@@ -303,6 +362,9 @@ export default function KioskPage() {
     const engine = new CloudMaskEngine({
       onNote: (ev) => noteBus.set(ev),
       onFftUpdate: (boostDb) => fftBus.set(Math.round(boostDb * 10) / 10),
+      // OutputWatchdog: the heartbeat signature below changes → immediate HEARTBEAT ("degraded").
+      onOutputDegraded: (reason) => setOutputDegraded(reason),
+      onOutputRecovered: () => setOutputDegraded(null),
     });
     engineRef.current = engine;
     engine.setAudioStateListener((state) => setEngineAudioState(state));
@@ -334,6 +396,7 @@ export default function KioskPage() {
       engine.setAudioStateListener(null);
       engine.setFftStateListener(null);
       engine.setSensorEngineModeListener(null);
+      engine.setOutputWatchdogListeners(null, null);
       engine.dispose();
       engineRef.current = null;
     };
@@ -756,10 +819,19 @@ export default function KioskPage() {
 
   const getHeartbeat = useCallback((): KioskHeartbeatPayload => {
     const s = latestRef.current;
-    const audioState = mapAudioState(s.audioUnlocked, s.engineAudioState);
+    const mapped = mapAudioState(s.audioUnlocked, s.engineAudioState);
+    // OutputWatchdog: a context that claims "running" but renders nothing is NOT healthy.
+    const audioState: KioskHeartbeatAudioState = s.outputDegraded && s.audioUnlocked ? "degraded" : mapped;
     const playing = s.audioUnlocked && s.zone.is_playing && audioState === "running";
-    // Report the real mic state, not the requested setting.
-    return { is_playing: playing, audio_state: audioState, fft_active: s.fftStatus === true };
+    const sensorDegraded = s.sensorMode === "ai-degraded" || s.sensorMode === "fft-fallback";
+    // Report the real mic state, not the requested setting. Sensor telemetry is non-audio metadata.
+    return {
+      is_playing: playing,
+      audio_state: audioState,
+      fft_active: s.fftStatus === true,
+      sensor_mode: s.sensorMode,
+      fallback_reason: sensorDegraded ? sanitizeFallbackReason(s.sensorModeReason) : null,
+    };
   }, []);
 
   const handleSocketReplaced = useCallback(() => setSocketReplaced(true), []);
@@ -877,11 +949,26 @@ export default function KioskPage() {
   const heartbeatSignature = useMemo(() => {
     const audioState = mapAudioState(audioUnlocked, engineAudioState);
     const playing = audioUnlocked && zone.is_playing && audioState === "running";
-    return `${audioState}|${playing}|${fftStatus === true}`;
-  }, [audioUnlocked, engineAudioState, zone.is_playing, fftStatus]);
+    const degraded = Boolean(outputDegraded && audioUnlocked);
+    return `${audioState}|${playing}|${fftStatus === true}|${degraded}|${sensorMode}`;
+  }, [audioUnlocked, engineAudioState, zone.is_playing, fftStatus, outputDegraded, sensorMode]);
   useEffect(() => {
     sendHeartbeatNow();
   }, [heartbeatSignature, sendHeartbeatNow]);
+
+  // Returning to the foreground: the browser auto-released the Screen Wake Lock while hidden →
+  // re-acquire it (the engine also does this; this covers a lock whose earlier request failed),
+  // and report the fresh state right away.
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVisibility = () => {
+      if (document.visibilityState !== "visible") return;
+      if (latestRef.current.audioUnlocked) engineRef.current?.ensureWakeLock();
+      sendHeartbeatNow();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [sendHeartbeatNow]);
 
   /** User-gesture audio unlock. Never forces playback on if the zone is remotely paused. */
   const handleUnlockAudio = useCallback(async () => {
@@ -1082,6 +1169,17 @@ export default function KioskPage() {
     handleUnlockAudio,
     startPreviewAudition,
   ]);
+
+  /**
+   * C-C4: staff STARTED the 2 s hold on the approval banner. Runs inside the pointer/key gesture,
+   * so the AudioContext can be unlocked (silently) now; the mic only opens once the hold completes.
+   */
+  const handleCalibrationHoldStart = useCallback(() => {
+    const engine = engineRef.current;
+    const session = remoteSessionRef.current;
+    if (!engine || !session || session.phase !== "awaiting_confirm") return;
+    if (engine.getAudioState() !== "running") void engine.prepareUnlocked().catch(() => undefined);
+  }, []);
 
   /** Staff tapped "취소" on the approval banner: the mic was never touched. */
   const handleCalibrationDecline = useCallback(() => {
@@ -1689,8 +1787,10 @@ export default function KioskPage() {
   // Technical engine status: hidden staff panel only.
   const sensorModeLabel = !zone.fft_enabled
     ? null
-    : sensorMode === "ai" && sensorMicOpen
-      ? panel.sensorModeAi
+    : (sensorMode === "ai" || sensorMode === "ai-degraded") && sensorMicOpen
+      ? sensorMode === "ai-degraded"
+        ? `${panel.sensorModeAi} (+2 dB)`
+        : panel.sensorModeAi
       : sensorMode === "fft-fallback" && sensorMicOpen
         ? panel.sensorModeFallback
         : sensorMicOpen
@@ -1719,10 +1819,31 @@ export default function KioskPage() {
       copy={calCopy}
       cancelLabel={calCopy.bannerCancel}
       dismissLabel={panel.close}
+      onApproveHoldStart={handleCalibrationHoldStart}
       onApprove={() => void handleCalibrationApprove()}
       onDecline={handleCalibrationDecline}
       onCancel={handleRemoteCalibrationCancel}
       onDismiss={dismissCalibrationNotice}
+    />
+  ) : null;
+  // C-C4: full-screen notice whenever the calibration mic is capturing (remote or standalone).
+  const calMeasuring = calStage !== null && CALIBRATION_MEASURING_STAGES.has(calStage);
+  const measurementActive =
+    calMicOpen || (calMeasuring && (standaloneRunning || (remoteBanner !== null && remoteBanner.phase === "running")));
+  const handleOverlayStop = () => {
+    if (remoteBanner?.phase === "running") {
+      handleRemoteCalibrationCancel();
+    }
+    if (standaloneRunning || remoteBanner?.phase !== "running") {
+      handleStandaloneAbort();
+    }
+  };
+  const measurementOverlay = measurementActive ? (
+    <KioskMeasurementOverlay
+      copy={calCopy}
+      stage={calStage}
+      progress={calProgress}
+      onStop={handleOverlayStop}
     />
   ) : null;
   // Don't repeat the mandatory seal when the clinic notice is just the default seal text.
@@ -1752,6 +1873,7 @@ export default function KioskPage() {
       <div className="surface-grain pointer-events-none absolute inset-0" />
       {replacedBanner}
       {calibrationBanner}
+      {measurementOverlay}
 
       <div className="relative z-10 flex h-full flex-col justify-between p-6 sm:p-10">
         <header className="flex items-start justify-between gap-4">
@@ -1817,10 +1939,11 @@ export default function KioskPage() {
               <span>MASK {zone.masking_level}%</span>
               <span aria-hidden="true">·</span>
               <span>PIANO {zone.piano_density}%</span>
+              {/* V-H7: qualitative only — the exact dB stays in the hidden staff panel. */}
               {sensorMicOpen && audible && (
                 <>
                   <span aria-hidden="true">·</span>
-                  <FftBoostReadout fftBus={fftBus} />
+                  <AdaptiveStatusIndicator label={a.adaptiveActive} />
                 </>
               )}
             </div>
@@ -2009,6 +2132,11 @@ export default function KioskPage() {
                     className="mt-0.5 font-mono text-[10px] opacity-75"
                   >
                     {sensorModeLabel}
+                  </div>
+                )}
+                {sensorMicOpen && audible && (
+                  <div className="mt-0.5 font-mono text-[10px] opacity-75" aria-label={panel.adaptReadoutLabel}>
+                    <FftBoostReadout fftBus={fftBus} />
                   </div>
                 )}
               </div>

@@ -35,9 +35,14 @@ export type CalibrationErrorCode =
   | "INVALID_RIR"
   | "TIMEOUT"
   | "WORKER_FAIL"
-  | "ABORTED";
+  | "ABORTED"
+  /** §4.1 occupancy guard: a person was heard talking during the ambient capture. */
+  | "OCCUPIED_ROOM"
+  /** C-C1: the probe could not be kept under the 70 dBA hearing-safety cap. */
+  | "SAFETY_SPL_EXCEEDED";
 
-export type CalibrationCapturePhase = "pilot" | "ambient" | "sweep" | "leakage";
+/** `leakage_ref` = Mode B step B1 (phone 1 m in front of the kiosk, 3 s LTASS reference). */
+export type CalibrationCapturePhase = "pilot" | "ambient" | "sweep" | "leakage_ref" | "leakage";
 
 /** Worklet frame: 512 samples @ 16 kHz (32 ms). */
 export const CAL_FRAME_SIZE = 512;
@@ -69,8 +74,24 @@ export type MainToCalWorkerMessage =
 
 export type CalWorkerToMainMessage =
   | { type: "READY" }
-  | { type: "PILOT_RESULT"; peakAbs: number; rmsDb: number }
-  | { type: "AMBIENT_RESULT"; overallDb: number; stationarityStdDb: number; isSteady: boolean }
+  | {
+      type: "PILOT_RESULT";
+      peakAbs: number;
+      /** Mean-square level 10·log10(x²̄) of the capture (full-scale sine = −3.01). */
+      rmsDb: number;
+      /** Overall 160 Hz–4 kHz pilot SNR re. the ambient floor (only once ambient was measured). */
+      snrDb?: number;
+      /** Smallest 250 Hz–4 kHz band SNR (dB), same availability as `snrDb`. */
+      minBandSnrDb?: number;
+    }
+  | {
+      type: "AMBIENT_RESULT";
+      overallDb: number;
+      stationarityStdDb: number;
+      isSteady: boolean;
+      /** Occupancy guard: syllabic speech modulation detected in the "empty" room. */
+      speechDetected?: boolean;
+    }
   | {
       type: "SWEEP_RESULT";
       delayMs: number;
@@ -81,12 +102,20 @@ export type CalWorkerToMainMessage =
       isValid: boolean;
     }
   | {
+      type: "LEAKAGE_REF_RESULT";
+      /** Bands whose 1 m reference SNR ≥ 10 dB (0 → the leakage stays single-stage). */
+      validBands: number;
+      maxRefSnrDb: number;
+    }
+  | {
       type: "LEAKAGE_RESULT";
       hasLeakageData: boolean;
       /** False when the phone probe was not heard at all (muted phone / silent mode). */
       probeDetected: boolean;
       /** Largest per-band leakage excess SNR (dB). */
       maxBandSnrDb: number;
+      /** True when the 2-stage (1 m reference) TL path produced the solver input. */
+      twoStage?: boolean;
     }
   | { type: "SOLVE_RESULT"; profile: RoomCalibrationProfile; tuneState: PreferenceTuneState; solveMs: number }
   | { type: "TUNE_RESULT"; tuneState: PreferenceTuneState }

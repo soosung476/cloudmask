@@ -22,6 +22,11 @@ export interface LocalFftSensorOptions {
   /** Override band (defaults 500–3500Hz). */
   bandLowHz?: number;
   bandHighHz?: number;
+  /**
+   * Boost ceiling in dB (default 6, clamped to [0, 6]). AdaptiveVoiceSensor's wired-only fallback
+   * passes 2.0: without delay compensation this sensor must never drive the full +6 dB range.
+   */
+  maxBoostDb?: number;
 }
 
 const TICK_MS = 100;
@@ -75,6 +80,7 @@ export class LocalFftSensor {
   private onBoostUpdate: (boostDb: number, speechEnergy: number) => void;
   private bandLowHz: number;
   private bandHighHz: number;
+  private maxBoostDb: number;
 
   // Calibration / tracking state
   private calibrating = false;
@@ -96,6 +102,9 @@ export class LocalFftSensor {
     this.referenceAnalyser = options?.referenceAnalyser ?? null;
     this.bandLowHz = options?.bandLowHz ?? 500;
     this.bandHighHz = options?.bandHighHz ?? 3500;
+    const cap = options?.maxBoostDb;
+    this.maxBoostDb =
+      typeof cap === "number" && Number.isFinite(cap) ? Math.max(0, Math.min(MAX_BOOST_DB, cap)) : MAX_BOOST_DB;
   }
 
   get isActive(): boolean {
@@ -297,7 +306,7 @@ export class LocalFftSensor {
 
     const targetDb = Math.max(
       0,
-      Math.min(MAX_BOOST_DB, (excessDb - EXCESS_THRESHOLD_DB) * BOOST_PER_EXCESS_DB)
+      Math.min(this.maxBoostDb, (excessDb - EXCESS_THRESHOLD_DB) * BOOST_PER_EXCESS_DB)
     );
     const speechPresence = Math.max(0, Math.min(1, (excessDb - EXCESS_THRESHOLD_DB) / 12));
     this.applyEnvelope(targetDb, dt, speechPresence);
@@ -307,7 +316,7 @@ export class LocalFftSensor {
     const tc = targetDb > this.smoothedBoostDb ? ATTACK_TC_SEC : RELEASE_TC_SEC;
     const alpha = 1 - Math.exp(-dt / tc);
     this.smoothedBoostDb += (targetDb - this.smoothedBoostDb) * alpha;
-    this.smoothedBoostDb = Math.max(0, Math.min(MAX_BOOST_DB, this.smoothedBoostDb));
+    this.smoothedBoostDb = Math.max(0, Math.min(this.maxBoostDb, this.smoothedBoostDb));
     this.onBoostUpdate(this.smoothedBoostDb, speechPresence);
   }
 }

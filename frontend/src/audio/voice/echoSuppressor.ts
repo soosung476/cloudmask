@@ -6,18 +6,22 @@
  * Worker and inside the Node synthetic benchmark (frontend/tests/voice_ai_benchmark).
  *
  * Pipeline per 512-sample (32 ms @ 16 kHz) frame:
- *  1. Reference ring buffer (512 ms = 8192 samples).
- *  2. GCC-PHAT acoustic delay estimation over τ ∈ [0, 300 ms] (8192-pt FFT, PHAT-normalized
+ *  1. Reference ring buffer (1024 ms = 16384 samples).
+ *  2. GCC-PHAT acoustic delay estimation over τ ∈ [0, 500 ms] (16384-pt FFT, PHAT-normalized
  *     cross-spectra accumulated over frames), during the 1.5 s calibration and every 2 s during
  *     non-speech frames with an audible reference. Accepted only when the peak-to-mean ratio (PMR)
  *     is high; small moves are smoothed, large moves (Bluetooth reconnect) need two agreeing windows.
  *  3. 256-pt STFT (√Hann analysis + synthesis = Hann, 50 % overlap, 128-sample hop, 129 bins):
- *     per-bin 4-tap complex NLMS on the delay-aligned reference, frozen during double-talk.
+ *     per-bin 4-tap complex NLMS on the delay-aligned reference as a two-filter (MDF-style) pair:
+ *     a protected foreground frozen during double-talk and a background that always adapts at a
+ *     low step size and is copied over when its residual is clearly lower. Double-talk freezing is
+ *     overridden per bin by the mic–ref magnitude-squared coherence γ²_mr (echo-dominant bins keep
+ *     adapting), so an echo-path change can never deadlock the canceller (V-C2).
  *  4. Residual Wiener-like spectral subtraction against a per-bin residual coupling estimate
  *     (α = 1.2, floor β = 0.08 ≈ −22 dB to avoid musical noise).
  *  5. ISTFT overlap-add → 512-sample cleanPcm (8 ms algorithmic latency).
  *  6. Calibrated 250 Hz–3.5 kHz band statistics: micDb, refDb, selfLeakDb, floorDb (minimum
- *     statistics), excessDb and lowMidRatio (250–1800 Hz vs 1800–3500 Hz).
+ *     statistics), excessDb, lowMidRatio (250–1800 Hz vs 1800–3500 Hz), erleDb and echoCoherence.
  */
 
 import type { EchoControl, EchoFrameResult } from "./types";
@@ -30,17 +34,22 @@ const BINS = WIN / 2 + 1; // 129
 const HOPS_PER_FRAME = FRAME / HOP; // 4
 const FRAME_SEC = FRAME / SR;
 
-/** 512 ms reference history. */
-const REF_RING = 8192;
-/** 300 ms maximum acoustic delay. */
-const MAX_DELAY = 4800;
+/** 1024 ms reference history. */
+const REF_RING = 16384;
+/** 500 ms maximum acoustic delay (Bluetooth A2DP up to 420 ms + margin). */
+const MAX_DELAY = 8000;
 
 // ---- GCC-PHAT ---------------------------------------------------------------
-const GCC_N = 8192;
-const GCC_REF_LEN = FRAME + MAX_DELAY; // 5312
+const GCC_N = 16384;
+const GCC_REF_LEN = FRAME + MAX_DELAY; // 8512 (≤ GCC_N: linear, no wrap-around)
 const GCC_LO_BIN = Math.floor((200 * GCC_N) / SR);
 const GCC_HI_BIN = Math.ceil((4000 * GCC_N) / SR);
-/** Peak-to-mean(|R|) acceptance threshold. Pure noise over 4801 lags gives ≈ 4.5–5.5. */
+/**
+ * Reference history required before GCC accumulation starts (300 ms). Lags beyond the available
+ * history just see zeros, so this keeps the pre-500 ms calibration timing unchanged.
+ */
+const GCC_HISTORY_MIN = 4800;
+/** Peak-to-mean(|R|) acceptance threshold. Pure noise over 8001 lags gives ≈ 4.5–5.5. */
 const GCC_PMR_MIN = 7;
 const GCC_MIN_FRAMES_CAL = 10;
 const GCC_MIN_FRAMES_PERIODIC = 12;
@@ -73,10 +82,10 @@ const CALIBRATION_FRAMES = Math.ceil(1.5 / FRAME_SEC); // 47
 const HINTED_CALIBRATION_FRAMES = Math.ceil(0.5 / FRAME_SEC);
 const HINT_AGREE_SAMPLES = Math.round(0.005 * SR); // ±5 ms
 /**
- * Accepted delay-hint range (ms, exclusive). Kept local (== biquadMath DELAY_HINT_MAX_MS) so this
- * module stays import-free for the voice_ai_benchmark transpile.
+ * Accepted delay-hint range (ms, exclusive) == types VOICE_DELAY_HINT_MAX_MS. Kept local so this
+ * module stays value-import-free for the voice_ai_benchmark transpile.
  */
-const DELAY_HINT_MAX_MS = 300;
+const DELAY_HINT_MAX_MS = 500;
 const VOLUME_SETTLE_FRAMES = Math.ceil(0.5 / FRAME_SEC);
 const FAST_COUPLING_FRAMES = Math.ceil(1.5 / FRAME_SEC);
 
@@ -84,8 +93,11 @@ const FAST_COUPLING_FRAMES = Math.ceil(1.5 / FRAME_SEC);
 const NLMS_TAPS = 4;
 const NLMS_MU = 0.25;
 const NLMS_MU_FAST = 0.5;
-/** Background-path step size during double-talk (foreground frozen). */
-const NLMS_MU_BG_DT = 0.1;
+/**
+ * Background-path step size outside calibration/settling. Independent of double-talk / extFreeze:
+ * the background never stops tracking, so a stale (frozen) foreground is always replaceable.
+ */
+const NLMS_MU_BG = 0.1;
 /** Per-hop smoothing of the per-bin path powers used for two-path selection (≈ 50 ms). */
 const PATH_SMOOTH = 0.15;
 /** Copy background → foreground when its residual power is below this fraction (−3 dB). */
@@ -102,6 +114,12 @@ const DTD_RATIO = 2.5;
 /** After this many continuously frozen hops with no speech evidence, assume an echo-path change. */
 const DTD_ESCAPE_HOPS = Math.round(3.0 / (HOP / SR));
 const DTD_SPEECH_PROB = 0.35;
+/** Per-hop EMA of the mic/ref auto- and cross-spectra used for γ²_mr (≈ 100 ms). */
+const COH_SMOOTH = 0.15;
+/** γ²_mr above this = echo-dominant bin: keeps adapting during double-talk, never speech evidence. */
+export const COH_ECHO = 0.5;
+/** Per-hop ERLE power smoothing (≈ 0.8 s), updated only outside double-talk with a live reference. */
+const ERLE_SMOOTH = 0.01;
 
 // ---- Band statistics -------------------------------------------------------------
 const BIN_HZ = SR / WIN; // 62.5
@@ -187,7 +205,7 @@ export interface EchoSuppressorOptions {
   /** Override the GCC-PHAT PMR acceptance threshold (benchmark tuning). */
   gccPmrMin?: number;
   /**
-   * Acoustic delay (ms, 0 < ms < 300) measured by Room Calibration AI. Seeds the alignment and
+   * Acoustic delay (ms, 0 < ms < 500) measured by Room Calibration AI. Seeds the alignment and
    * shortens the initial calibration to 0.5 s. Omitted → behaviour identical to the unhinted path.
    */
   initialDelayMs?: number;
@@ -253,6 +271,18 @@ export class EchoSuppressor {
   private readonly eSm = new Float64Array(BINS);
   private couplingInit = false;
   private frozenHops = 0;
+  /** EMA auto-spectra |M|², |R_l|² and cross-spectra M·conj(R_l) per tap (γ²_mr, tap-major). */
+  private readonly sMM = new Float64Array(BINS);
+  private readonly sRR = new Float64Array(NLMS_TAPS * BINS);
+  private readonly sMRre = new Float64Array(NLMS_TAPS * BINS);
+  private readonly sMRim = new Float64Array(NLMS_TAPS * BINS);
+  /** Per-bin γ²_mr (max over the 4 reference taps → robust to the ≤ 12 ms alignment lead). */
+  private readonly coh = new Float64Array(BINS);
+  /** Smoothed band powers of the raw mic and the linear residual (ERLE). */
+  private erleMic = 0;
+  private erleRes = 0;
+  /** OS-forced AEC/AGC ("ai-degraded"): linear NLMS bypassed, residual = mic. */
+  private linearBypass = false;
 
   // ---- frame scratch ----
   private readonly dref = new Float32Array(FRAME);
@@ -300,6 +330,8 @@ export class EchoSuppressor {
       delayPmr: 0,
       calibrating: true,
       settling: false,
+      erleDb: 0,
+      echoCoherence: 0,
     };
   }
 
@@ -313,7 +345,7 @@ export class EchoSuppressor {
 
   /**
    * Seeds the alignment delay from an external measurement (Room Calibration AI). Valid hints
-   * (0 < ms < 300) set τ / dUsed immediately; GCC-PHAT keeps refining it afterwards. `null` clears
+   * (0 < ms < 500) set τ / dUsed immediately; GCC-PHAT keeps refining it afterwards. `null` clears
    * the stored hint (current alignment is kept). Invalid numbers are ignored.
    */
   seedDelay(ms: number | null): void {
@@ -371,6 +403,14 @@ export class EchoSuppressor {
     this.cDen.fill(0);
     this.eSm.fill(0);
     this.couplingInit = false;
+    this.frozenHops = 0;
+    this.sMM.fill(0);
+    this.sRR.fill(0);
+    this.sMRre.fill(0);
+    this.sMRim.fill(0);
+    this.coh.fill(0);
+    this.erleMic = 0;
+    this.erleRes = 0;
     this.obsInit = false;
     this.floorMins.fill(Infinity);
     this.curMin = Infinity;
@@ -409,6 +449,38 @@ export class EchoSuppressor {
     if (!this.calibrating) this.resetGcc();
   }
 
+  /**
+   * Room EQ / SpaceMasker offset / piano reverb / PreferenceTuner change (ROOM_PROFILE_CHANGED):
+   * the played spectrum and possibly the loop changed → re-confirm the delay, re-converge the
+   * filters and coupling quickly, and block new onsets while settling (no boost spike).
+   */
+  noteRoomProfileChange(): void {
+    this.settleLeft = Math.max(this.settleLeft, FAST_COUPLING_FRAMES);
+    this.fastCouplingLeft = Math.max(this.fastCouplingLeft, FAST_COUPLING_FRAMES);
+    this.frozenHops = 0;
+    this.pendingFar = null;
+    if (!this.calibrating) this.resetGcc();
+  }
+
+  /**
+   * "ai-degraded" (OS forced AEC/AGC): the capture is no longer a linear LTI echo of the reference,
+   * so the NLMS is bypassed (residual = mic) and only the per-bin residual-coupling suppressor
+   * compensates our own output. Toggling re-learns the coupling while onsets are blocked.
+   */
+  setLinearBypass(on: boolean): void {
+    if (on === this.linearBypass) return;
+    this.linearBypass = on;
+    this.resetAdaptiveFilter();
+    this.bRe.fill(0);
+    this.bIm.fill(0);
+    this.fastCouplingLeft = Math.max(this.fastCouplingLeft, FAST_COUPLING_FRAMES);
+    if (!this.calibrating) this.settleLeft = Math.max(this.settleLeft, FAST_COUPLING_FRAMES);
+  }
+
+  get isLinearBypassed(): boolean {
+    return this.linearBypass;
+  }
+
   process(mic: Float32Array, ref: Float32Array, ctl: EchoControl): EchoFrameResult {
     const T = this.totalRef;
     let refMs = 0;
@@ -436,8 +508,12 @@ export class EchoSuppressor {
     const extFreeze = !adaptAll && (ctl.speechProb > DTD_SPEECH_PROB || ctl.speechActive);
     const couplingRate = this.calibrating || this.fastCouplingLeft > 0 ? COUPLING_RATE_FAST : COUPLING_RATE;
     const mu = this.calibrating || this.fastCouplingLeft > 0 ? NLMS_MU_FAST : NLMS_MU;
+    const muB = adaptAll ? mu : NLMS_MU_BG;
+    const bypass = this.linearBypass;
 
     let mSum = 0;
+    let cohNum = 0;
+    let cohDen = 0;
     let rSum = 0;
     let eSum = 0;
     let sSum = 0;
@@ -487,6 +563,31 @@ export class EchoSuppressor {
       refBinMean /= BINS;
       const delta = 1e-10 + 0.01 * refBinMean;
 
+      // Mic–ref magnitude-squared coherence γ²_mr per bin (EMA spectra, max over reference taps).
+      for (let k = 0; k < BINS; k++) {
+        const mr = this.mRe[k];
+        const mi = this.mIm[k];
+        const mm = this.sMM[k] + COH_SMOOTH * (mr * mr + mi * mi - this.sMM[k]);
+        this.sMM[k] = mm;
+        let best = 0;
+        for (let l = 0; l < NLMS_TAPS; l++) {
+          const hIdx = ((this.hHead + l) % NLMS_TAPS) * BINS + k;
+          const sIdx = l * BINS + k;
+          const xr = this.hRe[hIdx];
+          const xi = this.hIm[hIdx];
+          const rr = this.sRR[sIdx] + COH_SMOOTH * (xr * xr + xi * xi - this.sRR[sIdx]);
+          // M · conj(R)
+          const cr = this.sMRre[sIdx] + COH_SMOOTH * (mr * xr + mi * xi - this.sMRre[sIdx]);
+          const ci = this.sMRim[sIdx] + COH_SMOOTH * (mi * xr - mr * xi - this.sMRim[sIdx]);
+          this.sRR[sIdx] = rr;
+          this.sMRre[sIdx] = cr;
+          this.sMRim[sIdx] = ci;
+          const g = (cr * cr + ci * ci) / (mm * rr + 1e-30);
+          if (g > best) best = g;
+        }
+        this.coh[k] = best > 1 ? 1 : best;
+      }
+
       // Two-path echo estimate (a-priori, before adaptation): protected foreground Ŝf and
       // always-adapting background Ŝb. Per bin, the output residual is whichever of
       // {M − Ŝf, M − Ŝb, M} currently has the lowest smoothed power. Near-end speech is common to
@@ -498,6 +599,8 @@ export class EchoSuppressor {
       let sBandHop = 0;
       let bBandHop = 0;
       let mBandHop = 0;
+      let cohNumHop = 0;
+      let cohDenHop = 0;
       for (let k = 0; k < BINS; k++) {
         let sr = 0;
         let si = 0;
@@ -540,7 +643,7 @@ export class EchoSuppressor {
           ei = ebi;
           best = this.pB[k];
         }
-        if (this.pM[k] < best) {
+        if (bypass || this.pM[k] < best) {
           er = mr;
           ei = mi;
         }
@@ -548,9 +651,11 @@ export class EchoSuppressor {
         this.fIm[k] = ei;
         if (k >= BAND_LO && k <= BAND_HI) {
           eBandHop += er * er + ei * ei;
-          sBandHop += sr * sr + si * si;
+          if (!bypass) sBandHop += sr * sr + si * si;
           bBandHop += br * br + bi * bi;
           mBandHop += mp;
+          cohNumHop += this.coh[k] * this.pM[k];
+          cohDenHop += this.pM[k];
           if (this.couplingInit) leakBandHop += (this.cNum[k] / (this.cDen[k] + 1e-20)) * this.refEnv[k];
           const hIdx = this.hHead * BINS + k;
           rSum += this.hRe[hIdx] * this.hRe[hIdx] + this.hIm[hIdx] * this.hIm[hIdx];
@@ -577,9 +682,11 @@ export class EchoSuppressor {
       if (!adaptAll && !freeze && this.couplingInit) {
         if (eBandHop > DTD_RATIO * (leakBandHop + floorPerHop)) {
           this.frozenHops++;
-          // Escape hatch: persistently "excessive" residual with no speech evidence means the echo
-          // path changed (speaker moved) — keep adapting instead of locking up forever.
-          freeze = this.frozenHops < DTD_ESCAPE_HOPS || ctl.speechProb > 0.2;
+          // Escape hatch: a persistently "excessive" residual that is either echo-coherent or has
+          // no speech evidence means the echo path changed (speaker moved / BT re-route) — keep
+          // adapting instead of locking up forever.
+          const hopCoh = cohDenHop > 0 ? cohNumHop / cohDenHop : 0;
+          freeze = this.frozenHops < DTD_ESCAPE_HOPS || (ctl.speechProb > 0.2 && hopCoh < COH_ECHO);
         } else {
           this.frozenHops = 0;
         }
@@ -588,16 +695,16 @@ export class EchoSuppressor {
       }
 
       // NLMS updates. Each path adapts on its OWN a-priori error: the foreground only outside
-      // double-talk, the background always (smaller step while frozen, limiting speech-driven
-      // weight noise). A background that clearly beats the foreground in a bin is copied over.
-      const muB = freeze ? NLMS_MU_BG_DT : mu;
-      for (let k = 1; k < BINS - 1; k++) {
+      // double-talk — except echo-dominant bins (γ²_mr > COH_ECHO), whose error is mostly our own
+      // output — and the background ALWAYS at a low step size, independent of any DTD decision.
+      // A background that clearly beats the foreground in a bin is copied over (MDF-style).
+      for (let k = 1; !bypass && k < BINS - 1; k++) {
         let norm = delta;
         for (let l = 0; l < NLMS_TAPS; l++) {
           const hIdx = ((this.hHead + l) % NLMS_TAPS) * BINS + k;
           norm += this.hRe[hIdx] * this.hRe[hIdx] + this.hIm[hIdx] * this.hIm[hIdx];
         }
-        const gF = freeze ? 0 : mu / norm;
+        const gF = freeze && this.coh[k] <= COH_ECHO ? 0 : mu / norm;
         const gB = muB / norm;
         const efr = this.efRe[k];
         const efi = this.efIm[k];
@@ -632,6 +739,10 @@ export class EchoSuppressor {
           this.cDen[k] += a * (this.refEnv[k] - this.cDen[k]);
         }
         if (refBinMean > 0) this.couplingInit = true;
+      }
+      if (!extFreeze && refBinMean > 0) {
+        this.erleMic += ERLE_SMOOTH * (mBandHop - this.erleMic);
+        this.erleRes += ERLE_SMOOTH * (eBandHop - this.erleRes);
       }
 
       // Residual spectral subtraction (Wiener-like) and band stats of the clean output.
@@ -679,6 +790,8 @@ export class EchoSuppressor {
 
       mSum += mBandHop;
       eSum += eBandHop;
+      cohNum += cohNumHop;
+      cohDen += cohDenHop;
       sSum += sBandHop;
       leakSum += leakBandHop;
     }
@@ -723,6 +836,9 @@ export class EchoSuppressor {
     r.delayPmr = this.lastPmr;
     r.calibrating = wasCalibrating;
     r.settling = this.settleLeft > 0;
+    const erle = this.erleRes > 0 && this.erleMic > 0 ? 10 * Math.log10(this.erleMic / this.erleRes) : 0;
+    r.erleDb = Number.isFinite(erle) ? Math.max(0, Math.min(60, erle)) : 0;
+    r.echoCoherence = cohDen > 0 ? cohNum / cohDen : 0;
     return r;
   }
 
@@ -744,7 +860,11 @@ export class EchoSuppressor {
   }
 
   private trackDelay(mic: Float32Array, T: number, refRawDb: number, ctl: EchoControl): void {
-    const historyReady = T >= MAX_DELAY;
+    const minHist =
+      this.delayHintMs !== null
+        ? Math.max(GCC_HISTORY_MIN, Math.round((this.delayHintMs * SR) / 1000) + FRAME)
+        : GCC_HISTORY_MIN;
+    const historyReady = T >= minHist;
     const audible = refRawDb > REF_AUDIBLE_DB;
 
     if (this.calibrating) {

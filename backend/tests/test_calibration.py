@@ -403,20 +403,20 @@ def test_rest_save_toggle_rollback_delete_with_state_sync(client, api, owner):
         assert res.json()["calibration_enabled"] is True
         kiosk.receive_json()
 
-        # Rollback swaps, twice → original order.
+        # Rollback is a one-way restore: the backup is consumed, a second call is 409 (no redo).
         res = client.post(f"{API}/zones/{zid}/calibration/rollback", headers=h)
         assert res.status_code == 200 and res.json()["calibration_profile"]["mode"] == "dual"
+        assert res.json()["has_calibration_backup"] is False
         assert kiosk.receive_json()["zone"]["calibration_profile"]["mode"] == "dual"
         db = _db_zone(api, zid)
-        assert db["profile"]["mode"] == "dual" and db["backup"]["mode"] == "single"
-        res = client.post(f"{API}/zones/{zid}/calibration/rollback", headers=h)
-        assert res.json()["calibration_profile"]["eq_bands"][0]["gain_db"] == -4.0
-        kiosk.receive_json()
+        assert db["profile"]["mode"] == "dual" and db["backup"] is None and db["enabled"] is True
+        assert client.post(f"{API}/zones/{zid}/calibration/rollback", headers=h).status_code == 409
+        assert _db_zone(api, zid)["profile"]["mode"] == "dual"
 
         # Bootstrap hydrates the offline PWA with the applied profile.
         boot = client.get(f"{API}/kiosks/me/bootstrap", headers={"X-Device-Token": reg["device_token"]}).json()
         assert boot["zone"]["calibration_enabled"] is True
-        assert boot["zone"]["calibration_profile"]["eq_bands"][0]["gain_db"] == -4.0
+        assert boot["zone"]["calibration_profile"]["eq_bands"][0]["gain_db"] == -1.2
 
         # DELETE clears all three.
         res = client.delete(f"{API}/zones/{zid}/calibration", headers=h)
@@ -1082,20 +1082,37 @@ def test_mode_b_play_probe_sent_exactly_once(client, api, owner, live):
     assert ws_manager.calibration_sessions[zid].probe_sent is True
 
 
-def test_leakage_ready_rebinds_probe_to_confirming_phone(client, api, owner, live):
+def test_other_socket_cannot_hijack_leakage_ready_or_preview(client, api, owner, live):
+    """C-H6: a second socket of the same clinic can't inject LEAKAGE_READY/PREVIEW by session_id."""
     initiator, kiosk, zid = live["remote"], live["kiosk"], owner["zone_id"]
     sid = start(initiator, kiosk, zid, "dual")
-    with client.websocket_connect(f"/ws/remote?token={owner['access_token']}") as room_phone:
+    with client.websocket_connect(f"/ws/remote?token={owner['access_token']}") as other_phone:
         kiosk.send_json({"type": "CALIBRATION_STATUS", "session_id": sid, "stage": "awaiting_room_placement", "progress": 65})
         assert initiator.receive_json()["type"] == "CALIBRATION_STATUS"
-        assert room_phone.receive_json()["type"] == "CALIBRATION_STATUS"
-        room_phone.send_json({"type": "CALIBRATION_LEAKAGE_READY", "zone_id": zid, "session_id": sid})
+        assert other_phone.receive_json()["type"] == "CALIBRATION_STATUS"
+        for msg_type, rid in (("CALIBRATION_LEAKAGE_READY", "l"), ("CALIBRATION_PREVIEW", "p"), ("CALIBRATION_RESUME", "r")):
+            other_phone.send_json({"type": msg_type, "zone_id": zid, "session_id": sid, "profile": "off", "request_id": rid})
+            err = other_phone.receive_json()
+            assert err["type"] == "COMMAND_ERROR" and err["code"] == "not_session_owner"
+            assert err["status"] == 403 and err["request_id"] == rid and err["session_id"] == sid
+        session = ws_manager.get_calibration(zid, sid)
+        assert session.remote_ws is not None and session.stage == "awaiting_room_placement"
+        sync_kiosk(kiosk, initiator, other_phone)  # nothing reached the kiosk
+
+        # The owner phone still drives the flow and receives the probe.
+        initiator.send_json({"type": "CALIBRATION_LEAKAGE_READY", "zone_id": zid, "session_id": sid})
         assert kiosk.receive_json()["type"] == "CALIBRATION_START_LEAKAGE"
         kiosk.send_json({"type": "CALIBRATION_STATUS", "session_id": sid, "stage": "measuring_leakage", "progress": 70})
-        assert room_phone.receive_json()["type"] == "CALIBRATION_STATUS"
-        assert room_phone.receive_json()["type"] == "CALIBRATION_PLAY_PROBE"
         assert initiator.receive_json()["type"] == "CALIBRATION_STATUS"
-        ping(initiator)  # the original phone did not get the probe
+        assert initiator.receive_json()["type"] == "CALIBRATION_PLAY_PROBE"
+        assert other_phone.receive_json()["type"] == "CALIBRATION_STATUS"
+        ping(other_phone)  # the other phone never got the probe
+
+        # Emergency ABORT stays open to any admin socket of the clinic.
+        other_phone.send_json({"type": "CALIBRATION_ABORT", "zone_id": zid, "session_id": sid})
+        assert recv_type(kiosk, "CALIBRATION_ABORT")["reason"] == "remote_abort"
+        assert recv_type(other_phone, "CALIBRATION_CANCELLED")["reason"] == "remote_abort"
+    assert zid not in ws_manager.calibration_sessions
 
 
 def test_sweep_expired_calibrations_announces():
@@ -1247,3 +1264,268 @@ def test_preview_to_offline_kiosk_cancels_session(client, api, owner, live):
     err = remote.receive_json()
     assert err["code"] == "kiosk_offline" and err["request_id"] == "p"
     assert zid not in ws_manager.calibration_sessions
+
+
+# ── Track C: owner binding, grace, phases, rate limit, PUT/rollback integrity ─
+
+
+def _status(kiosk, sid: str, stage: str, progress: int) -> None:
+    kiosk.send_json({"type": "CALIBRATION_STATUS", "session_id": sid, "stage": stage, "progress": progress})
+
+
+def test_mode_b_owner_reconnects_within_grace_and_resumes(client, api, owner, live):
+    """C-C5: the owner phone drops during room placement and resumes on a new socket."""
+    observer, kiosk, zid = live["remote"], live["kiosk"], owner["zone_id"]
+    with client.websocket_connect(f"/ws/remote?token={owner['access_token']}") as first_phone:
+        sid = start(first_phone, kiosk, zid, "dual")
+        _status(kiosk, sid, "awaiting_room_placement", 65)
+        assert recv_type(first_phone, "CALIBRATION_STATUS")["stage"] == "awaiting_room_placement"
+        assert recv_type(observer, "CALIBRATION_STATUS")["stage"] == "awaiting_room_placement"
+    wait_for(lambda: ws_manager.calibration_sessions[zid].in_remote_grace)
+    session = ws_manager.calibration_sessions[zid]
+    assert session.expires_at <= session.remote_disconnected_at + 15.0 + 1e-6
+    sync_kiosk(kiosk, observer)  # no ABORT to the kiosk, no CANCELLED to remotes
+
+    with client.websocket_connect(f"/ws/remote?token={owner['access_token']}") as room_phone:
+        room_phone.send_json({"type": "CALIBRATION_RESUME", "zone_id": zid, "session_id": sid, "request_id": "res"})
+        resumed = room_phone.receive_json()
+        assert resumed == {
+            "type": "CALIBRATION_RESUMED",
+            "request_id": "res",
+            "zone_id": zid,
+            "session_id": sid,
+            "mode": "dual",
+            "stage": "awaiting_room_placement",
+            "phase": "measuring",
+        }
+        assert session.remote_ws is not None and not session.in_remote_grace
+        assert session.grace_task is None and session.expire_reason == "expired"
+
+        room_phone.send_json({"type": "CALIBRATION_LEAKAGE_READY", "zone_id": zid, "session_id": sid})
+        assert kiosk.receive_json() == {"type": "CALIBRATION_START_LEAKAGE", "zone_id": zid, "session_id": sid}
+        _status(kiosk, sid, "measuring_leakage", 70)
+        assert room_phone.receive_json()["type"] == "CALIBRATION_STATUS"
+        assert room_phone.receive_json()["type"] == "CALIBRATION_PLAY_PROBE"
+        assert recv_type(observer, "CALIBRATION_STATUS")["stage"] == "measuring_leakage"
+        ping(observer)  # observer never got the probe
+    # Leaving during measuring_leakage → grace again (not an immediate cancel).
+    wait_for(lambda: ws_manager.calibration_sessions[zid].in_remote_grace)
+
+
+def test_mode_b_leakage_ready_after_reconnect_adopts_and_late_probe(client, api, owner, live, monkeypatch):
+    """Grace recovery via LEAKAGE_READY; a probe due while the phone was away is sent on resume."""
+    observer, kiosk, zid = live["remote"], live["kiosk"], owner["zone_id"]
+    with client.websocket_connect(f"/ws/remote?token={owner['access_token']}") as first_phone:
+        sid = start(first_phone, kiosk, zid, "dual")
+        _status(kiosk, sid, "awaiting_room_placement", 65)
+        recv_type(first_phone, "CALIBRATION_STATUS")
+        recv_type(observer, "CALIBRATION_STATUS")
+    wait_for(lambda: ws_manager.calibration_sessions[zid].in_remote_grace)
+
+    with client.websocket_connect(f"/ws/remote?token={owner['access_token']}") as room_phone:
+        room_phone.send_json({"type": "CALIBRATION_LEAKAGE_READY", "zone_id": zid, "session_id": sid})
+        assert kiosk.receive_json()["type"] == "CALIBRATION_START_LEAKAGE"
+        assert not ws_manager.calibration_sessions[zid].in_remote_grace
+    wait_for(lambda: ws_manager.calibration_sessions[zid].in_remote_grace)
+
+    # The kiosk starts the leakage round while the phone is away: no probe yet.
+    _status(kiosk, sid, "measuring_leakage", 72)
+    assert recv_type(observer, "CALIBRATION_STATUS")["stage"] == "measuring_leakage"
+    assert ws_manager.calibration_sessions[zid].probe_sent is False
+    with client.websocket_connect(f"/ws/remote?token={owner['access_token']}") as back:
+        back.send_json({"type": "CALIBRATION_RESUME", "zone_id": zid, "session_id": sid})
+        assert back.receive_json()["type"] == "CALIBRATION_RESUMED"
+        assert back.receive_json()["type"] == "CALIBRATION_PLAY_PROBE"
+        assert ws_manager.calibration_sessions[zid].probe_sent is True
+        ping(observer)
+
+
+def test_mode_b_grace_expiry_cancels_with_remote_disconnected(client, api, owner, live, monkeypatch):
+    observer, kiosk, zid = live["remote"], live["kiosk"], owner["zone_id"]
+    monkeypatch.setattr(ws_manager, "remote_grace_seconds", 0.2)
+    with client.websocket_connect(f"/ws/remote?token={owner['access_token']}") as first_phone:
+        sid = start(first_phone, kiosk, zid, "dual")
+        _status(kiosk, sid, "awaiting_room_placement", 65)
+        recv_type(first_phone, "CALIBRATION_STATUS")
+        recv_type(observer, "CALIBRATION_STATUS")
+    # The grace timer fires without any further traffic.
+    expected = {"zone_id": zid, "session_id": sid, "reason": "remote_disconnected"}
+    assert kiosk.receive_json() == {"type": "CALIBRATION_ABORT", **expected}
+    assert recv_type(observer, "CALIBRATION_CANCELLED") == {"type": "CALIBRATION_CANCELLED", **expected}
+    assert zid not in ws_manager.calibration_sessions
+
+    # Too late: resuming the dead session fails.
+    with client.websocket_connect(f"/ws/remote?token={owner['access_token']}") as late:
+        late.send_json({"type": "CALIBRATION_RESUME", "zone_id": zid, "session_id": sid})
+        assert late.receive_json()["code"] == "session_not_found"
+
+
+def test_mode_b_disconnect_outside_grace_stages_cancels_immediately(client, api, owner, live):
+    observer, kiosk, zid = live["remote"], live["kiosk"], owner["zone_id"]
+    with client.websocket_connect(f"/ws/remote?token={owner['access_token']}") as first_phone:
+        sid = start(first_phone, kiosk, zid, "dual")
+        _status(kiosk, sid, "measuring_sweep", 40)
+        recv_type(first_phone, "CALIBRATION_STATUS")
+        recv_type(observer, "CALIBRATION_STATUS")
+    assert kiosk.receive_json() == {
+        "type": "CALIBRATION_ABORT",
+        "zone_id": zid,
+        "session_id": sid,
+        "reason": "remote_disconnected",
+    }
+    assert recv_type(observer, "CALIBRATION_CANCELLED")["reason"] == "remote_disconnected"
+    assert zid not in ws_manager.calibration_sessions
+
+
+def test_result_switches_to_tuning_phase_with_10_minute_ttl_and_measuring_cap(client, api, owner, live):
+    from app.ws.manager import CALIBRATION_MEASURING_TTL_SECONDS, CALIBRATION_TUNING_TTL_SECONDS
+
+    remote, kiosk, zid = live["remote"], live["kiosk"], owner["zone_id"]
+    sid = start(remote, kiosk, zid, "single")
+    session = ws_manager.calibration_sessions[zid]
+    assert session.phase == "measuring" and session.draft_hash is None and session.owner_user_id == owner["user_id"]
+    assert session.expires_at <= session.started_at + CALIBRATION_MEASURING_TTL_SECONDS
+
+    # Measuring hard cap: progress can't slide the lease past start + 180 s.
+    session.started_at = time.monotonic() - 170
+    _status(kiosk, sid, "measuring_sweep", 30)
+    recv_type(remote, "CALIBRATION_STATUS")
+    assert session.expires_at <= session.started_at + CALIBRATION_MEASURING_TTL_SECONDS + 1e-6
+    assert session.expires_at < time.monotonic() + 11
+
+    kiosk.send_json({"type": "CALIBRATION_RESULT", "session_id": sid, "draft_profile": make_profile(mode="single")})
+    result = recv_type(remote, "CALIBRATION_RESULT")
+    from app.api.serializers import calibration_profile_hash
+
+    assert session.phase == "tuning"
+    assert session.draft_hash == calibration_profile_hash(result["draft_profile"])
+    assert session.expires_at > time.monotonic() + CALIBRATION_TUNING_TTL_SECONDS - 5
+    # Tuning previews keep sliding the 10-minute lease (no 180 s cap any more).
+    remote.send_json({"type": "CALIBRATION_PREVIEW", "zone_id": zid, "session_id": sid, "profile": "bypass"})
+    assert kiosk.receive_json()["type"] == "CALIBRATION_PREVIEW"
+    assert session.expires_at > time.monotonic() + CALIBRATION_TUNING_TTL_SECONDS - 5
+
+
+def test_calibration_start_rate_limited_per_zone(client, api, owner, live):
+    remote, kiosk, zid = live["remote"], live["kiosk"], owner["zone_id"]
+    sids = [start(remote, kiosk, zid, request_id=f"r{i}") for i in range(3)]
+    remote.send_json({"type": "CALIBRATION_START", "zone_id": zid, "mode": "single", "request_id": "r4"})
+    err = recv_type(remote, "COMMAND_ERROR")
+    assert err["code"] == "rate_limited" and err["request_id"] == "r4" and err["zone_id"] == zid
+    assert err["retry_after"] > 0
+    assert ws_manager.calibration_sessions[zid].session_id == sids[-1]  # live session untouched
+    sync_kiosk(kiosk, remote)  # no ABORT/START reached the kiosk
+
+    # Clearing the limiter (as ws_manager.reset() does between tests) re-allows starts.
+    ws_manager.calibration_start_limiter.reset()
+    assert start(remote, kiosk, zid, request_id="again") != sids[-1]
+
+
+def test_put_rejects_mode_forgery_and_uncommitted_session(client, api, owner, live):
+    remote, kiosk, zid = live["remote"], live["kiosk"], owner["zone_id"]
+    sid = start(remote, kiosk, zid, "dual")
+    # No validated CALIBRATION_RESULT yet → nothing to commit for this session.
+    assert _put(client, owner, make_profile(mode="dual"), session_id=sid).status_code == 409
+    kiosk.send_json({"type": "CALIBRATION_RESULT", "session_id": sid, "draft_profile": make_profile(mode="dual")})
+    draft = recv_type(remote, "CALIBRATION_RESULT")["draft_profile"]
+
+    forged = make_profile(mode="single")
+    res = _put(client, owner, forged, session_id=sid)
+    assert res.status_code == 400
+    assert _db_zone(api, zid)["profile"] is None
+    assert ws_manager.get_calibration(zid, sid) is not None  # the session survives a bad commit
+
+    res = _put(client, owner, draft, session_id=sid)
+    assert res.status_code == 200, res.text
+    assert _db_zone(api, zid)["profile"]["mode"] == "dual"
+    assert zid not in ws_manager.calibration_sessions
+
+
+def test_put_identical_profile_preserves_backup(client, api, owner):
+    zid, h = owner["zone_id"], owner["headers"]
+    first = make_profile(mode="dual")
+    second = make_profile(mode="single")
+    assert _put(client, owner, first).status_code == 200
+    assert _put(client, owner, second).status_code == 200
+    db = _db_zone(api, zid)
+    assert db["profile"]["mode"] == "single" and db["backup"]["mode"] == "dual"
+
+    # Double-tap / retry with the same profile (even key-reordered, bands shuffled) keeps the backup.
+    retry = json.loads(json.dumps(second))
+    retry["eq_bands"].reverse()
+    retry = dict(reversed(list(retry.items())))
+    for body in (second, retry):
+        res = _put(client, owner, body, apply_recommended=True)
+        assert res.status_code == 200 and res.json()["has_calibration_backup"] is True
+        db = _db_zone(api, zid)
+        assert db["profile"]["mode"] == "single" and db["backup"]["mode"] == "dual"
+
+    # Rollback still restores the real previous profile — once.
+    res = client.post(f"{API}/zones/{zid}/calibration/rollback", headers=h)
+    assert res.status_code == 200 and res.json()["calibration_profile"]["mode"] == "dual"
+    assert client.post(f"{API}/zones/{zid}/calibration/rollback", headers=h).status_code == 409
+
+
+def test_manager_grace_adopt_and_detach_unit():
+    mgr = ConnectionManager()
+    phone, phone2, kiosk = _FakeWs(), _FakeWs(), _FakeWs()
+    mgr.kiosk_sockets["d1"] = kiosk
+    mgr.remote_sockets["c1"].add(phone2)
+    dual, _ = mgr.start_calibration("c1", "z1", "d1", phone, "dual", owner_user_id="u1")
+    single, _ = mgr.start_calibration("c1", "z2", "d2", phone, "single", owner_user_id="u1")
+    dual.stage = "awaiting_room_placement"
+
+    now = time.monotonic()
+    cancelled, graced = mgr.detach_remote(phone, now=now)
+    assert cancelled == [single] and graced == [dual]
+    assert dual.in_remote_grace and dual.expires_at <= now + mgr.remote_grace_seconds
+    # Progress during grace can't extend the lease beyond the grace deadline.
+    assert mgr.touch_calibration("z1", dual.session_id)
+    assert dual.expires_at <= now + mgr.remote_grace_seconds
+
+    mgr.adopt_remote(dual, phone2)
+    assert dual.remote_ws is phone2 and not dual.in_remote_grace and dual.expires_at > now + 60
+
+    mgr.detach_remote(phone2, now=now)
+    assert asyncio.run(mgr.sweep_expired_calibrations(now=now + mgr.remote_grace_seconds + 0.01)) == [dual]
+    expected = {"zone_id": "z1", "session_id": dual.session_id, "reason": "remote_disconnected"}
+    assert kiosk.sent == [{"type": "CALIBRATION_ABORT", **expected}]
+
+    # Rate limiter + reset.
+    assert [mgr.allow_calibration_start("z9", now=now)[0] for _ in range(4)] == [True, True, True, False]
+    assert mgr.allow_calibration_start("z8", now=now)[0] is True
+    assert mgr.allow_calibration_start("z9", now=now + mgr.calibration_start_window + 1)[0] is True
+    mgr.remote_grace_seconds = 0.1
+    mgr.reset()
+    assert mgr.remote_grace_seconds == 15.0
+    assert [mgr.allow_calibration_start("z9")[0] for _ in range(3)] == [True, True, True]
+
+
+def test_put_rejects_tampered_measurement_diagnostics_and_allows_tuning(client, api, owner, live):
+    remote, kiosk, zid = live["remote"], live["kiosk"], owner["zone_id"]
+    sid = start(remote, kiosk, zid, "dual")
+    draft = make_profile(mode="dual")
+    kiosk.send_json({"type": "CALIBRATION_RESULT", "session_id": sid, "draft_profile": draft})
+    validated = recv_type(remote, "CALIBRATION_RESULT")["draft_profile"]
+
+    # Tampering immutable measured diagnostics (e.g. speaker_class / room_rt60_sec) → 409.
+    tampered = json.loads(json.dumps(validated))
+    tampered["diagnostics"]["room_rt60_sec"] = 0.1
+    assert _put(client, owner, tampered, session_id=sid).status_code == 409
+
+    # Non-ASCII session_id does not raise 500 TypeError.
+    assert _put(client, owner, validated, session_id="세션-비ASCII").status_code == 200
+
+    # Valid PreferenceTuner adjustments (masking_level / preference_axes / sti_after) still pass.
+    sid2 = start(remote, kiosk, zid, "dual", request_id="t2")
+    kiosk.send_json({"type": "CALIBRATION_RESULT", "session_id": sid2, "draft_profile": draft})
+    validated2 = recv_type(remote, "CALIBRATION_RESULT")["draft_profile"]
+    tuned = json.loads(json.dumps(validated2))
+    tuned["preference_axes"]["masking"] = -0.55
+    tuned["recommended"]["masking_level"] = 68
+    tuned["diagnostics"]["estimated_sti_after"] = 0.21
+    assert _put(client, owner, tuned, session_id=sid2).status_code == 200
+
+    # Malformed unhashable HEARTBEAT fields never crash the kiosk socket.
+    kiosk.send_json({"type": "HEARTBEAT", "audio_state": ["running"], "sensor_mode": {"bad": 1}, "fallback_reason": "ok\n"})
+    assert recv_type(kiosk, "HEARTBEAT_ACK")["type"] == "HEARTBEAT_ACK"

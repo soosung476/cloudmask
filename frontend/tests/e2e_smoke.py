@@ -496,7 +496,7 @@ def admin_ready(page: Page) -> str:
 ML_PATH_RE = re.compile(r"^https?://[^/]+/(ml|worklets)/")
 # Patient-facing seal copy (ko.json privacySealDefault / privacySealFft) — always Korean.
 SEAL_DEFAULT_MARK = "음성 녹음 기능 없음"
-SEAL_SENSOR_MARK = "로컬 음향 감응만 동작"
+SEAL_SENSOR_MARK = "주변 소리 크기만 기기 내 실시간 측정"
 # Words that must never appear on the patient-facing seal.
 SEAL_FORBIDDEN = ("AI", "음성 인식")
 
@@ -772,13 +772,13 @@ def run_t7_sensor(page: Page, base_url: str, timeout_ms: int, block_model: bool)
         step(result, f"stays in '{expected}' while running", stays_in_mode)
 
         def adapt_readout() -> str:
-            readout = page.locator("#kiosk-adapt-readout")
+            readout = page.locator("#kiosk-adapt-status")
             expect(readout).to_be_visible(timeout=3000)
             text = readout.inner_text().strip()
-            assert text.startswith("ADAPT +"), f"unexpected readout {text!r}"
+            assert "dB" not in text and "FFT" not in text, f"unexpected technical/dB leak {text!r}"
             return text
 
-        step(result, "ADAPT readout shown (no 'FFT' on patient display)", adapt_readout, critical=False)
+        step(result, "qualitative adapt status shown (no live dB / 'FFT' on patient display)", adapt_readout, critical=False)
 
         def assets_loaded_lazily() -> str:
             modules = worklet_modules(page)

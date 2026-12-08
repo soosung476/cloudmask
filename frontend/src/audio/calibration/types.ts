@@ -10,6 +10,16 @@ export type { RoomEqBand, RoomMaskerOffsets, SpaceModeKey };
 /** All calibration DSP runs at 16kHz (matches voice-capture.worklet.js). */
 export const CAL_SAMPLE_RATE = 16000;
 
+/**
+ * Conservative default MEMS microphone sensitivity (dBFS re. a full-scale sine @ 94 dB SPL) used
+ * for unidentified devices to map captured levels onto an estimated sound pressure level.
+ */
+export const DEFAULT_MIC_SENSITIVITY_DBFS_AT_94SPL = -26;
+/** Hearing-safety hard cap of any calibration probe at the listening point (dB SPL ≈ dBA). */
+export const PROBE_SPL_HARD_CAP_DB = 70;
+/** dB offset from the mean-square level (10·log10(x²̄), full-scale sine = −3.01) to AES17 dBFS. */
+export const MEAN_SQUARE_TO_DBFS_DB = 10 * Math.log10(2);
+
 /** ANSI S3.5 15 one-third-octave analysis bands (Hz). */
 export const CAL_BAND_FREQS = [
   160, 200, 250, 315, 400, 500, 630, 800, 1000, 1250, 1600, 2000, 2500, 3150, 4000,
@@ -153,20 +163,33 @@ export interface CalibrationSolver {
   solve(measurement: RoomMeasurement, clinicCategory?: string): Promise<RoomCalibrationProfile>;
 }
 
-/** One-tap A/B feedback (§4.5). */
+/** One-tap A/B feedback (§4.5): every axis has a bidirectional button pair. */
 export type PreferenceFeedback =
   | "perfect"
   | "speech_audible"
+  | "masking_softer"
   | "boomy"
   | "harsh"
   | "piano_calmer"
   | "piano_clearer";
+
+/** Number of non-"perfect" taps applied to each latent axis. */
+export interface PreferenceAxisSteps {
+  masking: number;
+  warmth: number;
+  piano: number;
+}
 
 export interface PreferenceTuneState {
   /** Completed feedback rounds (0..maxRounds). */
   round: number;
   maxRounds: number;
   axes: PreferenceAxes;
+  /**
+   * Per-axis tap counts (P1): each axis walks its own step schedule η_axis ∈ {0.55, 0.35, 0.20},
+   * so tapping a fresh axis in round 3 still gets the full 0.55 step.
+   */
+  axisSteps: PreferenceAxisSteps;
   history: PreferenceFeedback[];
   /** True once "perfect" was chosen or maxRounds reached. */
   done: boolean;
@@ -189,6 +212,11 @@ export interface AmbientFloorAnalysis {
   stationarityStdDb: number;
   isSteady: boolean;
   frameCount: number;
+  /**
+   * Occupancy guard (§4.1 step 4): clear syllabic (≈1.5–8 Hz) modulation of the 300 Hz–3 kHz speech
+   * band — a person is talking in the "empty" room. Stationary noise never sets it.
+   */
+  speechDetected: boolean;
 }
 
 export interface GccDelayResult {

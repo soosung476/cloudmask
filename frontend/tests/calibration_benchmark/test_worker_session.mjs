@@ -15,7 +15,12 @@
  *                   bound, ABORT → ABORTED ack, unclamped referenceGainDb coupling
  *   5. Lifecycle    the REAL RoomCalibrator against a mock host (lease tokens), fake Worker,
  *                   fake getUserMedia and a fake clock: mic denied, hidden tab, double abort,
- *                   stale-lease quick retry, track.onended, commit after abort, 120 s TTL, …
+ *                   stale-lease quick retry, track.onended, commit after abort, …
+ *   6. Track B P0/P1 Worker: pilot SNR re. ambient, occupancy guard (speechDetected), Mode B
+ *                   2-stage reference (leakage_ref → twoStage leakage), per-axis tuner steps
+ *   7. Track B P0/P1 lifecycle: ambient-first order, OCCUPIED_ROOM, ≤ 70 dBA SPL pilot cap /
+ *                   SAFETY_SPL_EXCEEDED / SNR ≥ 25 stop, measurement lease vs 10 min tuning
+ *                   draft, per-stage deadlines, placement mic gate around the 1 m reference
  *
  * Zero-recording: `areBuffersZeroed()` is asserted after EVERY stage, and every packet handed to
  * the session must come back zeroed.
@@ -37,7 +42,9 @@ import {
   BANDS,
   SR,
   ambientNoise,
+  add,
   butter4,
+  clickTrain,
   cascade,
   convolve,
   dbToAmp,
@@ -45,6 +52,7 @@ import {
   makeRir,
   pinkNoise,
   scale,
+  syllabicSpeechLike,
 } from "./synth.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -101,6 +109,8 @@ const probe = await imp("calibration/probeGenerator");
 const sti = await imp("calibration/stiSolver");
 const proto = await imp("calibration/workerProtocol");
 const { CalibrationWorkerSession } = await imp("calibration/room-calibration.worker");
+const analyzer = await imp("calibration/roomAnalyzer");
+const tunerMod = await imp("calibration/preferenceTuner");
 
 const KELLET = {
   sections: bm.KELLET_SECTIONS,
@@ -620,6 +630,122 @@ const eqOf = (p, f) => p.eq_bands.find((b) => b.freq === f).gain_db;
 // 8. RoomCalibrator lifecycle (mock host / Worker / mic / clock)
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// 6. Track B P0/P1 — Worker: pilot SNR, occupancy guard, Mode B 2-stage reference
+// ---------------------------------------------------------------------------
+
+{
+  section("6. Track B Worker: pilot SNR, occupancy guard, Mode B 2-stage reference, tuner steps");
+  const spk = (x) => delay(convolve(x, makeRir({ rt60: 0.5, seed: 61, tailDb: -6 })), Math.round(0.01 * SR));
+
+  // Pilot SNR is only reported once an ambient floor exists (ambient-first ordering).
+  {
+    const env = makeSession();
+    const before = pilotStage(env, spk, 601).r.msg;
+    check("pilot before ambient → no snrDb (legacy)", before?.type === "PILOT_RESULT" && before.snrDb === undefined);
+    const ar = ambientStage(env, 602).msg;
+    check("steady ambient → speechDetected === false", ar?.type === "AMBIENT_RESULT" && ar.speechDetected === false && ar.isSteady === true);
+    const after = pilotStage(env, spk, 603).r.msg;
+    check(
+      "pilot after ambient → finite overall & band SNR",
+      after?.type === "PILOT_RESULT" && Number.isFinite(after.snrDb) && after.snrDb > 0 && Number.isFinite(after.minBandSnrDb),
+      `${after?.snrDb?.toFixed(1)} dB (min band ${after?.minBandSnrDb?.toFixed(1)})`
+    );
+    // +12 dB of speaker coupling must raise the reported SNR by ≈ 12 dB (it drives the stop rule).
+    const loud = pilotStage(env, (x) => scale(spk(x), 4), 603).r.msg;
+    const dSnr = (loud?.snrDb ?? NaN) - (after?.snrDb ?? NaN);
+    check("pilot SNR tracks level: +12 dB speaker → +12 ± 1.5 dB SNR", Math.abs(dSnr - 12) <= 1.5, `${loud?.snrDb?.toFixed(1)} dB (Δ ${dSnr.toFixed(2)})`);
+    check("pilot SNR: buffers zeroed", env.session.areBuffersZeroed());
+  }
+
+  // Occupancy guard: clear syllabic speech is flagged; stationary / impulsive noise is not.
+  {
+    const n = Math.round(5.2 * SR);
+    const fixtures = [
+      ["speech-like syllables +20 dB", add(ambientNoise(n, 611, AMBIENT_RMS), syllabicSpeechLike(n, 612, AMBIENT_RMS * 10)), true],
+      ["speech-like syllables +12 dB", add(ambientNoise(n, 613, AMBIENT_RMS), syllabicSpeechLike(n, 614, AMBIENT_RMS * 4)), true],
+      ...[621, 622, 623, 624, 625].map((seed) => [`steady ambient seed ${seed}`, ambientNoise(n, seed, AMBIENT_RMS), false]),
+      ["steady pink ×10 louder", pinkNoise(n, 626, AMBIENT_RMS * 10, KELLET), false],
+      ["1 Hz clock ticks", add(ambientNoise(n, 627, AMBIENT_RMS), clickTrain(n, 1.0, 0.2)), false],
+      ["single door slam", add(ambientNoise(n, 628, AMBIENT_RMS), (() => { const x = new Float64Array(n); const g = pinkNoise(Math.round(0.25 * SR), 629, 0.05, KELLET); x.set(g, Math.round(2 * SR)); return x; })()), false],
+    ];
+    for (const [name, mic, expect] of fixtures) {
+      const env = makeSession();
+      const ar = ambientStage(env, 0, mic).msg;
+      const occ = analyzer.detectSpeechOccupancy(Float32Array.from(mic.subarray(0, 5 * SR)), SR);
+      check(
+        `occupancy: ${name} → speechDetected ${expect}`,
+        ar?.type === "AMBIENT_RESULT" && ar.speechDetected === expect && env.session.areBuffersZeroed(),
+        `range ${occ.envelopeRangeDb.toFixed(1)} dB, ${occ.onsetRate.toFixed(2)} onsets/s, seg ${(occ.meanSegmentSec * 1000).toFixed(0)} ms`
+      );
+    }
+  }
+
+  // Mode B 2-stage: leakage_ref → LEAKAGE_REF_RESULT → twoStage LEAKAGE_RESULT → solve.
+  {
+    const env = makeSession();
+    const s = env.session;
+    s.startCapture("leakage_ref", 6.0);
+    check("leakage_ref before ambient → ERROR", lastOf(env, "ERROR")?.message?.includes("leakage_ref"));
+    pilotStage(env, spk, 631);
+    ambientStage(env, 632);
+    const sw = sweepStage(env, spk, 633).msg;
+    check("(sanity) sweep valid", sw?.isValid === true);
+    // Phone 1 m from the kiosk: 3 s reference probe 0.8 s into a 6 s window.
+    const refProbe = Float64Array.from(probe.generateLtassSpeechProbe({ durationSec: 3 }));
+    const refRx = ambientNoise(Math.round(6.1 * SR), 634, AMBIENT_RMS);
+    const refGain = dbToAmp(-12);
+    for (let i = 0; i < refProbe.length; i++) refRx[Math.round(0.8 * SR) + i] += refGain * refProbe[i];
+    s.startCapture("leakage_ref", 6.0);
+    const rr = stream(env, refRx, null, "LEAKAGE_REF_RESULT");
+    check("leakage_ref → LEAKAGE_REF_RESULT with valid bands", rr.msg?.type === "LEAKAGE_REF_RESULT" && rr.msg.validBands >= 10, `${rr.msg?.validBands} bands, max ${rr.msg?.maxRefSnrDb?.toFixed(1)} dB`);
+    check("leakage_ref: buffers & packets zeroed", s.areBuffersZeroed() && rr.leakedPackets === 0);
+    const lr = leakageStage(env, (x) => x, -32, 635, 1.0).msg;
+    check("leakage after reference → twoStage === true, probeDetected", lr?.type === "LEAKAGE_RESULT" && lr.twoStage === true && lr.probeDetected === true, `max band ${lr?.maxBandSnrDb?.toFixed(1)} dB`);
+    s.solve("dual", 65, "counseling", 0);
+    const so = lastOf(env, "SOLVE_RESULT");
+    check("2-stage Mode B → SOLVE_RESULT", !!so && profileBoundsOk(so.profile) && so.profile.mode === "dual");
+    check("tuneState carries per-axis steps {0,0,0}", so && JSON.stringify(so.tuneState.axisSteps) === JSON.stringify({ masking: 0, warmth: 0, piano: 0 }));
+    s.applyFeedback("speech_audible");
+    s.applyFeedback("masking_softer");
+    const tu = lastOf(env, "TUNE_RESULT")?.tuneState;
+    check(
+      "speech_audible (+0.55) then masking_softer (−0.35) → masking 0.2, 2 masking steps",
+      tu && Math.abs(tu.axes.masking - 0.2) < 1e-9 && tu.axisSteps.masking === 2 && tu.round === 2,
+      `masking ${tu?.axes.masking}, steps ${tu?.axisSteps?.masking}`
+    );
+    s.applyFeedback("boomy");
+    const tu3 = lastOf(env, "TUNE_RESULT")?.tuneState;
+    check("fresh axis in round 3 still gets η = 0.55", tu3 && Math.abs(tu3.axes.warmth + 0.55) < 1e-9 && tu3.done === true, tu3?.axes.warmth);
+    s.handleMessage({ type: "ABORT" });
+    check("abort after 2-stage → buffers zeroed, measurement dropped", s.areBuffersZeroed() && s.currentMeasurement === null);
+    // A fresh ambient invalidates the stored reference → next leakage is single-stage.
+    ambientStage(env, 636);
+    const lr2 = leakageStage(env, (x) => x, -32, 637, 1.0).msg;
+    check("new ambient clears the reference → twoStage === false", lr2?.type === "LEAKAGE_RESULT" && lr2.twoStage === false);
+  }
+
+  // Unknown feedback is rejected (no silent round consumption).
+  {
+    const base = lastOf((() => {
+      const env = makeSession();
+      pilotStage(env, spk, 641);
+      ambientStage(env, 642);
+      sweepStage(env, spk, 643);
+      env.session.solve("single", 65, "counseling", 0);
+      return env;
+    })(), "SOLVE_RESULT").profile;
+    const t = new tunerMod.PreferenceTuner(base);
+    let threw = false;
+    try {
+      t.applyFeedback("louder_please");
+    } catch {
+      threw = true;
+    }
+    check("unknown feedback throws & round unchanged", threw && t.getState().round === 0);
+  }
+}
+
 await runLifecycleTests();
 
 async function runLifecycleTests() {
@@ -742,11 +868,17 @@ async function runLifecycleTests() {
         case "START_CAPTURE": {
           const ms = msg.durationSec * 1000;
           if (msg.phase === "pilot") {
-            const seq = b.pilots ?? [{ peakAbs: 0.2, rmsDb: -30 }];
+            // Realistic kiosk levels: −70 dB mean-square ≈ 53 dB SPL (ESS ≈ 62 dB SPL) at 30 dB SNR.
+            const seq = b.pilots ?? [{ peakAbs: 0.01, rmsDb: -70, snrDb: 30 }];
             const r = seq[Math.min(this.pilotIdx++, seq.length - 1)];
             this.reply({ type: "PILOT_RESULT", ...r }, ms);
           } else if (msg.phase === "ambient") {
-            this.reply({ type: "AMBIENT_RESULT", overallDb: -60, stationarityStdDb: 0.5, isSteady: true }, ms);
+            this.reply(
+              { type: "AMBIENT_RESULT", overallDb: -60, stationarityStdDb: 0.5, isSteady: true, speechDetected: b.speechDetected === true },
+              ms + (b.ambientExtraMs ?? 0)
+            );
+          } else if (msg.phase === "leakage_ref") {
+            this.reply({ type: "LEAKAGE_REF_RESULT", validBands: b.refValidBands ?? 12, maxRefSnrDb: 30 }, ms);
           } else if (msg.phase === "sweep") {
             this.reply({ type: "SWEEP_RESULT", delayMs: 10, delayPmr: 40, isBluetooth: false, roomRt60Sec: 0.5, thdPercent: 1, isValid: true }, ms);
           } else if (msg.phase === "leakage") {
@@ -825,12 +957,13 @@ async function runLifecycleTests() {
     return h;
   }
 
-  const { RoomCalibrator, SESSION_TTL_MS } = await imp("calibration/RoomCalibrator");
-  function makeCal(host, cbOpts = {}) {
-    const rec = { stages: [], errors: [], drafts: 0 };
+  const { RoomCalibrator, MEASUREMENT_LEASE_MAX_MS, TUNING_DRAFT_TTL_MS, STAGE_DEADLINES_MS } = await imp("calibration/RoomCalibrator");
+  function makeCal(host, cbOpts = {}, timing) {
+    const rec = { stages: [], errors: [], drafts: 0, details: [] };
     const cal = new RoomCalibrator(host, {
-      onStatus: (stage) => {
+      onStatus: (stage, _p, detail) => {
         if (rec.stages[rec.stages.length - 1] !== stage) rec.stages.push(stage);
+        if (detail) rec.details.push(`${stage}:${detail}`);
         if (cbOpts.throwOn === stage) throw new Error("host UI callback failure");
       },
       onDraftReady: () => rec.drafts++,
@@ -839,7 +972,7 @@ async function runLifecycleTests() {
         rec.errors.push({ code, message });
         if (cbOpts.throwOnError) throw new Error("host onError failure");
       },
-    });
+    }, timing);
     return { cal, rec };
   }
   const reset = (behavior = {}) => {
@@ -882,7 +1015,8 @@ async function runLifecycleTests() {
     }
     {
       // C2: pilot +6 dB boost at volume 100 → referenceGainDb exceeds volDb(100) (unclamped).
-      reset({ pilots: [{ peakAbs: 0.01, rmsDb: -60 }, { peakAbs: 0.05, rmsDb: -40 }] });
+      // (SNR 10 dB → raise 6 dB within the SPL headroom; SNR 30 dB → stop.)
+      reset({ pilots: [{ peakAbs: 0.01, rmsDb: -75, snrDb: 10 }, { peakAbs: 0.02, rmsDb: -69, snrDb: 30 }] });
       const host = makeHost({ masterVolume: 100 });
       const { cal } = makeCal(host);
       void cal.start("single");
@@ -923,7 +1057,7 @@ async function runLifecycleTests() {
       const { cal } = makeCal(host);
       void cal.start("single");
       await advance(500);
-      check("(sanity) capture running before abort", cal.stage === "pilot" && micOpen(), cal.stage);
+      check("(sanity) capture running before abort", cal.stage === "measuring_ambient" && micOpen(), cal.stage);
       const p1 = cal.abort();
       const p2 = cal.abort();
       let done1 = false;
@@ -1016,16 +1150,23 @@ async function runLifecycleTests() {
       check("abort in preview → preview reset to off", host.log[host.log.length - 1] === "preview:off" || host.log.includes("preview:off"));
     }
     {
-      // 120 s TTL while parked in awaiting_room_placement.
+      // C-C4: 60 s local placement deadline (replaces the single 120 s session TTL).
       reset();
       const host = makeHost();
       const { cal, rec } = makeCal(host);
       void cal.start("dual");
       await advance(20_000);
       check("(sanity) parked in awaiting_room_placement", cal.stage === "awaiting_room_placement");
-      await advance(SESSION_TTL_MS - 20_000 + 50);
-      check("120 s TTL → error TIMEOUT", cal.stage === "error" && rec.errors[0]?.code === "TIMEOUT", rec.errors[0]?.message);
-      check("TTL → mic released & host restored", !micOpen() && host.active === null);
+      const enteredAt = 20_000 - 3_900; // placement is entered ≈ 16.1 s after start()
+      await advance(STAGE_DEADLINES_MS.awaiting_room_placement - 2_000 - (20_000 - enteredAt));
+      check("placement: still parked just before 60 s", cal.stage === "awaiting_room_placement", cal.stage);
+      await advance(4_000);
+      check(
+        "placement 60 s deadline → error TIMEOUT",
+        cal.stage === "error" && rec.errors[0]?.code === "TIMEOUT" && /awaiting_room_placement/.test(rec.errors[0]?.message ?? ""),
+        rec.errors[0]?.message
+      );
+      check("placement deadline → mic released & host restored", !micOpen() && host.active === null);
     }
     {
       // M3: terminate waits for the ABORTED ack (≤ 150 ms).
@@ -1073,6 +1214,203 @@ async function runLifecycleTests() {
       doc.dispatchEvent(new Event("visibilitychange"));
       await advance(500);
       check("visibilitychange(hidden) mid-capture → cancelled, mic released", cal.stage === "cancelled" && !micOpen() && host.active === null);
+    }
+    // =====================================================================
+    // 7. Track B P0/P1 lifecycle
+    // =====================================================================
+    section("7. Track B lifecycle: occupancy, 70 dBA pilot cap, lease vs draft, stage deadlines, placement gate");
+    const volDb60 = 20 * Math.log10(Math.pow(60 / 100, 1.4));
+    const splOf = (rmsDb) => rmsDb + 10 * Math.log10(2) + 26 + 94; // −26 dBFS @ 94 dB SPL
+    const ESS_OVER_PILOT = 20 * Math.log10(0.25 / Math.SQRT2) + 24;
+    {
+      // Ambient-first: no probe sound before the occupancy check.
+      reset();
+      const host = makeHost();
+      const { cal } = makeCal(host);
+      const rates0 = bufferRates.length;
+      void cal.start("single");
+      await advance(5_200);
+      check("ambient runs first, before any probe is rendered", cal.stage === "measuring_ambient" && bufferRates.length === rates0, `${cal.stage}, ${bufferRates.length - rates0} buffers`);
+      await advance(15_000);
+      const phases = posted(lastWorker(), "START_CAPTURE").map((m) => m.phase).join(",");
+      check("capture order ambient → pilot → sweep", phases === "ambient,pilot,sweep", phases);
+      const expSpl = splOf(-70) + ESS_OVER_PILOT;
+      check("estimatedProbeSplDb = pilot SPL + ESS offset ≤ 70 dB", Math.abs(cal.estimatedProbeSplDb - expSpl) < 1e-6 && cal.estimatedProbeSplDb <= 70, cal.estimatedProbeSplDb);
+      await cal.abort();
+    }
+    {
+      // Occupancy guard → OCCUPIED_ROOM, nothing played.
+      reset({ speechDetected: true });
+      const host = makeHost();
+      const { cal, rec } = makeCal(host);
+      const rates0 = bufferRates.length;
+      void cal.start("single");
+      await advance(6_000);
+      const w = lastWorker();
+      check("speech during ambient → error OCCUPIED_ROOM", cal.stage === "error" && rec.errors[0]?.code === "OCCUPIED_ROOM", rec.errors[0]?.message);
+      check("OCCUPIED_ROOM: no pilot captured, no probe rendered", posted(w, "START_CAPTURE", "pilot").length === 0 && bufferRates.length === rates0);
+      check("OCCUPIED_ROOM: mic released, Worker wiped+terminated, host restored", !micOpen() && w.terminated && posted(w, "ABORT").length === 1 && host.active === null);
+    }
+    {
+      // > 70 dBA → immediate attenuation by the exact excess (+1 dB margin), then accepted.
+      reset({ pilots: [{ peakAbs: 0.05, rmsDb: -50, snrDb: 40 }, { peakAbs: 0.01, rmsDb: -63, snrDb: 30 }] });
+      const host = makeHost({ masterVolume: 60 });
+      const { cal } = makeCal(host);
+      void cal.start("single");
+      await advance(25_000);
+      const w = lastWorker();
+      const cut = Math.ceil(splOf(-50) + ESS_OVER_PILOT - 70 + 1);
+      const solve = posted(w, "SOLVE")[0];
+      check("SPL > 70 → pilot attenuated, session continues to preview", cal.stage === "preview_ab_tuning" && posted(w, "START_CAPTURE", "pilot").length === 2, cal.stage);
+      check(`SPL cut = ${cut} dB applied to the ESS (referenceGainDb = volDb − cut)`, solve && Math.abs(solve.referenceGainDb - (volDb60 - cut)) < 1e-9, solve?.referenceGainDb);
+      check("accepted probe SPL ≤ 70 dB", cal.estimatedProbeSplDb <= 70, cal.estimatedProbeSplDb);
+      await cal.abort();
+    }
+    {
+      // Cannot get under 70 dBA → SAFETY_SPL_EXCEEDED, no sweep.
+      reset({ pilots: [{ peakAbs: 0.05, rmsDb: -40, snrDb: 50 }] });
+      const host = makeHost();
+      const { cal, rec } = makeCal(host);
+      void cal.start("single");
+      await advance(15_000);
+      const w = lastWorker();
+      check("persistent > 70 dBA → error SAFETY_SPL_EXCEEDED", cal.stage === "error" && rec.errors[0]?.code === "SAFETY_SPL_EXCEEDED", rec.errors[0]?.message);
+      check("SAFETY_SPL_EXCEEDED: no sweep, mic released, host restored", posted(w, "START_CAPTURE", "sweep").length === 0 && !micOpen() && host.active === null);
+    }
+    {
+      // SNR ≥ 25 dB → never raised.
+      reset({ pilots: [{ peakAbs: 0.01, rmsDb: -80, snrDb: 26 }] });
+      const host = makeHost({ masterVolume: 60 });
+      const { cal } = makeCal(host);
+      void cal.start("single");
+      await advance(20_000);
+      const w = lastWorker();
+      const solve = posted(w, "SOLVE")[0];
+      check("SNR ≥ 25 dB → single pilot, no boost", posted(w, "START_CAPTURE", "pilot").length === 1 && solve && Math.abs(solve.referenceGainDb - volDb60) < 1e-9, solve?.referenceGainDb);
+      await cal.abort();
+    }
+    {
+      // Low SNR: the raise is limited by the SPL headroom, never past 70 dB.
+      reset({ pilots: [{ peakAbs: 0.01, rmsDb: -66, snrDb: 15 }, { peakAbs: 0.01, rmsDb: -62.95, snrDb: 18 }] });
+      const host = makeHost({ masterVolume: 60 });
+      const { cal } = makeCal(host);
+      void cal.start("single");
+      await advance(20_000);
+      const w = lastWorker();
+      const solve = posted(w, "SOLVE")[0];
+      const boost = (solve?.referenceGainDb ?? NaN) - volDb60;
+      const headroom = 70 - 1 - (splOf(-66) + ESS_OVER_PILOT);
+      check("SNR < 25 → raised only by the SPL headroom (< 6 dB step)", Math.abs(boost - headroom) < 1e-9 && boost < 6, `${boost.toFixed(2)} dB (headroom ${headroom.toFixed(2)})`);
+      check("…then stops at the cap (2 pilots) with probe SPL ≤ 70", posted(w, "START_CAPTURE", "pilot").length === 2 && cal.estimatedProbeSplDb <= 70, cal.estimatedProbeSplDb);
+      await cal.abort();
+    }
+    {
+      // No headroom and SNR < 10 dB → NO_SIGNAL (never louder than 70 dBA to "find" the speaker).
+      reset({ pilots: [{ peakAbs: 0.01, rmsDb: -62.95, snrDb: 5 }] });
+      const host = makeHost();
+      const { cal, rec } = makeCal(host);
+      void cal.start("single");
+      await advance(12_000);
+      check("SNR 5 dB at the safe maximum → NO_SIGNAL", cal.stage === "error" && rec.errors[0]?.code === "NO_SIGNAL", rec.errors[0]?.message);
+    }
+    {
+      // awaiting_mic 30 s local deadline (slow host suspend, server-independent).
+      reset();
+      const host = makeHost({ suspendMs: 40_000 });
+      const { cal, rec } = makeCal(host);
+      const calls0 = mic.calls;
+      void cal.start("single");
+      await advance(29_000);
+      check("(sanity) still awaiting_mic at 29 s", cal.stage === "awaiting_mic", cal.stage);
+      await advance(2_000);
+      check("awaiting_mic 30 s deadline → TIMEOUT", cal.stage === "error" && rec.errors[0]?.code === "TIMEOUT" && /awaiting_mic/.test(rec.errors[0]?.message ?? ""), rec.errors[0]?.message);
+      await advance(10_000);
+      check("awaiting_mic deadline: mic never opened, late suspend restored", mic.calls === calls0 && host.active === null && host.log.includes("resume:1"), host.log.join(" "));
+    }
+    {
+      // measuring_ambient 12 s local deadline.
+      reset({ ambientExtraMs: 8_000 });
+      const host = makeHost();
+      const { cal, rec } = makeCal(host);
+      void cal.start("single");
+      await advance(11_500);
+      check("(sanity) ambient still running at 11.5 s", cal.stage === "measuring_ambient", cal.stage);
+      await advance(1_000);
+      check("measuring_ambient 12 s deadline → TIMEOUT, mic released", cal.stage === "error" && /measuring_ambient/.test(rec.errors[0]?.message ?? "") && !micOpen(), rec.errors[0]?.message);
+    }
+    {
+      // Placement mic gate around the Mode B step-B1 1 m reference capture.
+      reset();
+      const host = makeHost();
+      const { cal, rec } = makeCal(host);
+      void cal.start("dual");
+      await advance(20_000);
+      const track = mic.tracks[mic.tracks.length - 1];
+      check("placement: mic gated (track.enabled = false)", cal.stage === "awaiting_room_placement" && track.enabled === false && !track.stopped);
+      const refP = cal.startReferenceCapture();
+      check("reference capture: gate opened synchronously", track.enabled === true);
+      check("startLeakageCapture() refused while the reference runs", cal.startLeakageCapture() === false);
+      let refOk = null;
+      refP.then((v) => (refOk = v));
+      await advance(6_500);
+      check("reference → resolves true, gate closed again", refOk === true && track.enabled === false && cal.stage === "awaiting_room_placement", `${refOk} / enabled ${track.enabled}`);
+      check("reference posted leakage_ref (6 s) + reference_ok status", posted(lastWorker(), "START_CAPTURE", "leakage_ref")[0]?.durationSec === 6 && rec.details.includes("awaiting_room_placement:reference_ok"));
+      check("startLeakageCapture() → true, gate re-opened", cal.startLeakageCapture() === true && track.enabled === true);
+      await advance(10_000);
+      check("Mode B with reference → preview_ab_tuning", cal.stage === "preview_ab_tuning", cal.stage);
+      await cal.abort();
+    }
+    {
+      // Weak reference (0 valid bands) → false, session continues single-stage.
+      reset({ refValidBands: 0 });
+      const host = makeHost();
+      const { cal } = makeCal(host);
+      void cal.start("dual");
+      await advance(20_000);
+      let refOk = null;
+      cal.startReferenceCapture().then((v) => (refOk = v));
+      await advance(6_500);
+      check("weak reference → false, still awaiting placement", refOk === false && cal.stage === "awaiting_room_placement", cal.stage);
+      await cal.abort();
+    }
+    {
+      // ② 10 min tuning draft: not renewed by taps; ① lease cleared once the mic is released.
+      reset();
+      const host = makeHost();
+      const { cal, rec } = makeCal(host);
+      void cal.start("single");
+      await advance(20_000);
+      check("(sanity) draft preview", cal.stage === "preview_ab_tuning");
+      cal.applyFeedback("harsh");
+      cal.preview("bypass");
+      await advance(MEASUREMENT_LEASE_MAX_MS);
+      check("draft survives past the 180 s lease and the old 120 s TTL", cal.stage === "preview_ab_tuning", cal.stage);
+      await advance(TUNING_DRAFT_TTL_MS - MEASUREMENT_LEASE_MAX_MS - 20_000 - 1_000);
+      check("draft still alive just before 10 min", cal.stage === "preview_ab_tuning", cal.stage);
+      await advance(20_000);
+      check("10 min draft TTL → TIMEOUT", cal.stage === "error" && rec.errors[0]?.code === "TIMEOUT" && /draft/i.test(rec.errors[0]?.message ?? ""), rec.errors[0]?.message);
+      check("draft TTL → preview off, Worker terminated", host.log.includes("preview:off") && lastWorker().terminated);
+    }
+    {
+      // ① measurement lease hard cap (custom 8 s lease to exercise the watchdog).
+      reset();
+      const host = makeHost();
+      const { cal, rec } = makeCal(host, {}, { measurementLeaseMs: 8_000 });
+      void cal.start("single");
+      await advance(9_000);
+      check("measurement lease expiry → TIMEOUT, mic released, host restored", cal.stage === "error" && /lease/i.test(rec.errors[0]?.message ?? "") && !micOpen() && host.active === null, rec.errors[0]?.message);
+    }
+    {
+      // visibilitychange in a mic-OFF stage (tuning draft) also aborts.
+      reset();
+      const host = makeHost();
+      const { cal } = makeCal(host);
+      void cal.start("single");
+      await advance(20_000);
+      doc.visibilityState = "hidden";
+      doc.dispatchEvent(new Event("visibilitychange"));
+      await advance(500);
+      check("visibilitychange(hidden) during preview_ab_tuning → cancelled", cal.stage === "cancelled" && host.log.includes("preview:off"));
     }
   } finally {
     Object.assign(globalThis, real);

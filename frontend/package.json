@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "sync:ml": "node -e \"const fs=require('fs');fs.mkdirSync('public/ml/ort',{recursive:true});for(const f of ['ort-wasm-simd-threaded.mjs','ort-wasm-simd-threaded.wasm'])fs.copyFileSync('node_modules/onnxruntime-web/dist/'+f,'public/ml/ort/'+f);\"",
+    "sync:ml": "node -e \"const fs=require('fs');const V='1.31.1';const v=JSON.parse(fs.readFileSync('node_modules/onnxruntime-web/package.json','utf8')).version;if(v!==V)throw new Error('onnxruntime-web '+v+' != '+V+': bump the /ml/ort/<version>/ path (sync:ml, AdaptiveVoiceSensor WASM_BASE_URL, sw.js ML_CACHE)');const d='public/ml/ort/'+V+'/';fs.mkdirSync(d,{recursive:true});for(const f of ['ort-wasm-simd-threaded.mjs','ort-wasm-simd-threaded.wasm'])fs.copyFileSync('node_modules/onnxruntime-web/dist/'+f,d+f);\"",
     "prebuild": "npm run sync:ml",
     "build": "next build",
     "start": "next start",

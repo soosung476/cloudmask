@@ -2,9 +2,9 @@
   "brand": "CloudMask",
   "tagline": "Acoustic speech privacy, without construction",
   "privacySealDefault": "Speech Privacy Sound Active · No Audio Recording",
-  "privacySealFft": "Speech Privacy Active · Local Sound Response Only · No Recording or Transcription",
+  "privacySealFft": "Speech Privacy Active · Mic Measures Only Ambient Loudness, On-Device in Real Time · No Recording, Transcription or Upload",
   "privacySealCalibrated": "Speech Privacy Active · Room-Tuned Sound · No Recording",
-  "privacySealCalibratedFft": "Speech Privacy Active · Room-Tuned · Local Sound Response · No Recording or Transcription",
+  "privacySealCalibratedFft": "Speech Privacy Active · Room-Tuned · Mic Measures Only Ambient Loudness, On-Device in Real Time · No Recording, Transcription or Upload",
   "spaces": {
     "cloud": {
       "name": "Cloud",
@@ -174,11 +174,12 @@
       "audioSuspended": "The device paused audio. Please tap the screen once.",
       "statusActive": "ACTIVE",
       "statusPaused": "PAUSED",
+      "adaptiveActive": "Gently adapting to the room",
       "remotePaused": "Paused remotely",
       "sealSecondary": "Speech privacy sound active · No audio recording",
-      "sealSecondaryFft": "Local sound response only · No recording or transcription",
+      "sealSecondaryFft": "Mic measures only ambient loudness, on this device in real time · No recording, transcription or upload",
       "sealSecondaryCalibrated": "Speech privacy sound active · Room-tuned sound · No audio recording",
-      "sealSecondaryCalibratedFft": "Room-tuned · Local sound response only · No recording or transcription",
+      "sealSecondaryCalibratedFft": "Room-tuned · Mic measures only ambient loudness, on this device in real time · No recording, transcription or upload",
       "noticeLabel": "Clinic notice",
       "socketReplaced": "This kiosk was opened in another window or device, so live sync here is paused",
       "socketReplacedHint": "Sound protection continues; settings still sync periodically.",
@@ -198,11 +199,12 @@
       "themeLight": "Light",
       "themeDark": "Dark",
       "fft": "Optional local response",
-      "fftHint": "Off by default · processed on this device only · no recording or upload",
+      "fftHint": "Off by default · mic measures only ambient loudness on this device in real time · no recording, transcription or upload",
       "fftDenied": "Response is off — microphone permission was not granted",
       "sensorModeAi": "Local AI Speech Sensor (Active)",
       "sensorModeFallback": "Local FFT Sensor (Fallback)",
       "sensorModePreparing": "Preparing local sensor…",
+      "adaptReadoutLabel": "Adaptive boost (staff only)",
       "playback": "Playback",
       "play": "Play",
       "pause": "Pause",
@@ -218,6 +220,9 @@
       "bannerBody": "Tap Start in an Empty Room (Mic Closes Automatically)",
       "bannerStart": "Start",
       "bannerCancel": "Cancel",
+      "bannerHoldHint": "To prevent accidental taps, staff should press and hold Start for 2 seconds",
+      "bannerHoldStart": "Hold 2s to Start",
+      "bannerHolding": "Keep holding…",
       "bannerModeSingle": "Single device · about 20 sec",
       "bannerModeDual": "Dual device · about 35 sec",
       "panelTitle": "Room sound calibration",
@@ -235,6 +240,10 @@
       "panelResetTuning": "Reset fine-tuning",
       "panelAppliedToast": "Room-tuned sound applied on this tablet",
       "panelOfflineNote": "You are offline · remote requests cannot arrive, but the saved room tuning keeps working",
+      "overlayTitle": "Measuring Room Sound · Microphone in Use · Nothing Saved or Sent",
+      "overlayBody": "Short test tones will play from the speaker. Microphone audio is analysed on this device only and the mic turns off as soon as the measurement ends.",
+      "overlayStop": "Stop Now",
+      "overlayProgress": "Measurement progress",
       "stages": {
         "awaiting_mic": "Waiting for microphone approval",
         "pilot": "Adjusting volume automatically",
@@ -257,6 +266,8 @@
         "TIMEOUT": "Timed out. Please try again",
         "WORKER_FAIL": "Internal processing failed. Please try again",
         "ABORTED": "Stopped",
+        "OCCUPIED_ROOM": "Speech was detected in the room, so the measurement was stopped safely. Please try again in an empty room",
+        "SAFETY_SPL_EXCEEDED": "The measurement stopped because it exceeded the safe sound level cap (70 dBA). Please lower the speaker volume a little",
         "GENERIC": "Could not complete room sound calibration"
       }
     }
@@ -342,6 +353,7 @@
       "audioRunning": "Playing",
       "audioIdle": "Audio ready · paused",
       "audioSuspended": "Audio suspended by the device",
+      "audioDegraded": "Audio output degraded · check tablet",
       "fftActive": "Local response active",
       "playing": "Protecting",
       "paused": "Paused",
@@ -405,7 +417,15 @@
       "empty": "No schedules yet.",
       "stopNote": "Stop rules silence the zone at this time (space settings apply on next play).",
       "locked": "Automatic schedules are a Clinic plan (or trial) feature.",
-      "dayNames": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+      "dayNames": [
+        "Mon",
+        "Tue",
+        "Wed",
+        "Thu",
+        "Fri",
+        "Sat",
+        "Sun"
+      ]
     },
     "branding": {
       "title": "Privacy display branding",
@@ -465,8 +485,14 @@
       },
       "featureOn": "Available",
       "featureOff": "Locked",
-      "soloFeatures": ["1 player · 4 spaces + piano engine", "Offline PWA · QR remote"],
-      "clinicFeatures": ["Up to 5 zones · remote control", "Logo branding · schedules · local AI response"],
+      "soloFeatures": [
+        "1 player · 4 spaces + piano engine",
+        "Offline PWA · QR remote"
+      ],
+      "clinicFeatures": [
+        "Up to 5 zones · remote control",
+        "Logo branding · schedules · local AI response"
+      ],
       "subscribe": "Subscribe to {plan} with Toss Payments (test)",
       "switchTo": "Switch to {plan}",
       "currentPlan": "Your current plan",
@@ -554,6 +580,7 @@
       "feedback": {
         "perfect": "Just right",
         "speech_audible": "I can still hear a little speech",
+        "masking_softer": "Softer masking",
         "boomy": "It sounds boomy",
         "harsh": "It sounds a bit harsh",
         "piano_calmer": "Make the piano calmer",

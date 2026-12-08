@@ -2,9 +2,9 @@
   "brand": "CloudMask",
   "tagline": "공사비 없이, 대화가 새지 않는 공간",
   "privacySealDefault": "대화 프라이버시 음향 보호 중 · 음성 녹음 기능 없음",
-  "privacySealFft": "대화 프라이버시 음향 보호 중 · 로컬 음향 감응만 동작 · 녹음·변환·전송 없음",
+  "privacySealFft": "대화 프라이버시 음향 보호 중 · 마이크로 주변 소리 크기만 기기 내 실시간 측정 · 녹음·변환·전송 없음",
   "privacySealCalibrated": "대화 프라이버시 음향 보호 중 · 공간 맞춤 음향 적용 · 녹음 없음",
-  "privacySealCalibratedFft": "대화 프라이버시 음향 보호 중 · 공간 맞춤 · 로컬 음향 감응 · 녹음·변환·전송 없음",
+  "privacySealCalibratedFft": "대화 프라이버시 음향 보호 중 · 공간 맞춤 · 마이크로 주변 소리 크기만 기기 내 실시간 측정 · 녹음·변환·전송 없음",
   "spaces": {
     "cloud": {
       "name": "구름",
@@ -174,11 +174,12 @@
       "audioSuspended": "기기가 오디오를 일시 중단했습니다. 화면을 한 번 터치해 주세요.",
       "statusActive": "ACTIVE",
       "statusPaused": "PAUSED",
+      "adaptiveActive": "주변 소리에 맞춰 부드럽게 조절 중",
       "remotePaused": "원격으로 일시정지됨",
       "sealSecondary": "Speech privacy sound active · No audio recording",
-      "sealSecondaryFft": "Local sound response only · No recording or transcription",
+      "sealSecondaryFft": "Mic measures only ambient loudness, on this device in real time · No recording, transcription or upload",
       "sealSecondaryCalibrated": "Speech privacy sound active · Room-tuned sound · No audio recording",
-      "sealSecondaryCalibratedFft": "Room-tuned · Local sound response only · No recording or transcription",
+      "sealSecondaryCalibratedFft": "Room-tuned · Mic measures only ambient loudness, on this device in real time · No recording, transcription or upload",
       "noticeLabel": "병원 안내",
       "socketReplaced": "다른 창/기기에서 이 키오스크가 열려 연결이 일시 중지되었습니다",
       "socketReplacedHint": "음향 보호는 계속 유지되며, 설정은 주기적으로 동기화됩니다.",
@@ -198,11 +199,12 @@
       "themeLight": "라이트 고정",
       "themeDark": "다크 고정",
       "fft": "선택적 로컬 감응",
-      "fftHint": "기본 OFF · 기기 안에서만 처리 · 녹음·전송 없음",
+      "fftHint": "기본 OFF · 마이크로 주변 소리 크기만 기기 내 실시간 측정 · 녹음·변환·전송 없음",
       "fftDenied": "마이크 권한이 없어 감응이 꺼져 있습니다",
       "sensorModeAi": "로컬 AI 음성 감응 (동작 중)",
       "sensorModeFallback": "로컬 FFT 감응 (폴백)",
       "sensorModePreparing": "로컬 감응 준비 중…",
+      "adaptReadoutLabel": "감응 보정량 (직원 전용)",
       "playback": "재생 상태",
       "play": "재생",
       "pause": "일시정지",
@@ -218,6 +220,9 @@
       "bannerBody": "빈 공간에서 시작을 눌러주세요 (완료 즉시 마이크 자동 종료)",
       "bannerStart": "시작",
       "bannerCancel": "취소",
+      "bannerHoldHint": "환자 오조작 방지: 직원이 시작 버튼을 2초간 길게 눌러 주세요",
+      "bannerHoldStart": "2초 길게 눌러 시작",
+      "bannerHolding": "계속 누르고 계세요…",
       "bannerModeSingle": "단일 기기 · 약 20초",
       "bannerModeDual": "듀얼 기기 · 약 35초",
       "panelTitle": "공간 음향 최적화",
@@ -235,6 +240,10 @@
       "panelResetTuning": "미세 조정 초기화",
       "panelAppliedToast": "이 태블릿에 공간 맞춤 음향이 적용되었습니다",
       "panelOfflineNote": "오프라인 상태입니다 · 원격 요청은 받을 수 없지만 저장된 공간 맞춤은 계속 유지됩니다",
+      "overlayTitle": "음향 측정 중 · 마이크 사용 · 저장/전송 없음",
+      "overlayBody": "스피커에서 짧은 측정음이 재생됩니다. 마이크 소리는 이 기기 안에서만 분석되며, 측정이 끝나면 즉시 꺼집니다.",
+      "overlayStop": "즉시 중단",
+      "overlayProgress": "측정 진행률",
       "stages": {
         "awaiting_mic": "마이크 허용 대기 중",
         "pilot": "음량 자동 조정 중",
@@ -257,6 +266,8 @@
         "TIMEOUT": "시간이 초과되었습니다. 다시 시도해 주세요",
         "WORKER_FAIL": "내부 처리에 실패했습니다. 다시 시도해 주세요",
         "ABORTED": "중단되었습니다",
+        "OCCUPIED_ROOM": "실내 말소리가 감지되어 안전하게 중단했습니다. 빈 공간에서 다시 시도해 주세요",
+        "SAFETY_SPL_EXCEEDED": "안전 음압 상한(70 dBA)을 초과해 측정을 중단했습니다. 스피커 볼륨을 조금 낮춰 주세요",
         "GENERIC": "공간 음향 최적화를 완료하지 못했습니다"
       }
     }
@@ -342,6 +353,7 @@
       "audioRunning": "재생 중",
       "audioIdle": "오디오 준비됨 · 일시정지",
       "audioSuspended": "기기에서 오디오가 일시 중단됨",
+      "audioDegraded": "출력 이상 감지 · 태블릿 확인 필요",
       "fftActive": "로컬 감응 동작 중",
       "playing": "보호 중",
       "paused": "일시정지",
@@ -405,7 +417,15 @@
       "empty": "등록된 스케줄이 없습니다.",
       "stopNote": "정지 규칙은 이 시각에 음향을 멈춥니다 (공간 설정은 다음 재생 시 사용).",
       "locked": "자동 스케줄은 Clinic 플랜(또는 무료체험) 기능입니다.",
-      "dayNames": ["월", "화", "수", "목", "금", "토", "일"]
+      "dayNames": [
+        "월",
+        "화",
+        "수",
+        "목",
+        "금",
+        "토",
+        "일"
+      ]
     },
     "branding": {
       "title": "안심 디스플레이 브랜딩 설정",
@@ -465,8 +485,14 @@
       },
       "featureOn": "사용 가능",
       "featureOff": "잠김",
-      "soloFeatures": ["플레이어 1대 · 4공간 + 피아노 엔진", "오프라인 PWA · QR 리모컨"],
-      "clinicFeatures": ["최대 5대 멀티존 · 원격 리모컨", "병원 로고 커스텀 · 자동 스케줄 · 로컬 AI 감응"],
+      "soloFeatures": [
+        "플레이어 1대 · 4공간 + 피아노 엔진",
+        "오프라인 PWA · QR 리모컨"
+      ],
+      "clinicFeatures": [
+        "최대 5대 멀티존 · 원격 리모컨",
+        "병원 로고 커스텀 · 자동 스케줄 · 로컬 AI 감응"
+      ],
       "subscribe": "토스페이먼츠(테스트)로 {plan} 구독 시작",
       "switchTo": "{plan} 플랜으로 변경",
       "currentPlan": "현재 이용 중인 플랜",
@@ -554,6 +580,7 @@
       "feedback": {
         "perfect": "딱 좋아요",
         "speech_audible": "말소리가 아직 조금 들려요",
+        "masking_softer": "조금 더 부드럽게",
         "boomy": "소리가 웅웅거려요",
         "harsh": "소리가 조금 날카로워요",
         "piano_calmer": "피아노를 좀 더 잔잔하게",

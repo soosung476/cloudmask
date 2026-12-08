@@ -7,11 +7,17 @@
  *                           h1 RIR, h2/h3 THD, 1/3-oct H_rel, Lundeby/Schroeder octave RT60.
  *  - analyzeLeakageProbe:   Mode B LTASS through-wall 75th-percentile excess SNR (probe window
  *                           located by GCC-PHAT / excess-energy search — no fixed lead-in).
+ *                           Optional 2-stage reference (C-C2): TL_b = P_ref(b) − P_rx(b) cancels
+ *                           the phone's own roll-off / volume, then the ANSI S3.5 normal-effort
+ *                           speech spectrum − TL is scored against the ambient floor.
+ *  - analyzeProbeSnr:       pilot band / overall SNR re. the ambient floor (auto-level stop rule).
+ *  - detectSpeechOccupancy: syllabic-modulation occupancy guard for the ambient capture.
  * ===================================================================================== */
 
 import { biquadCoefficients, BUTTERWORTH2_Q_DB, type BiquadCoefficients } from "../biquadMath";
 import { ComplexFft } from "../voice/echoSuppressor";
 import {
+  ANSI_LTASS_SPECTRUM_DB,
   ESS_DEFAULT_OPTIONS,
   generateDualEssSequence,
   generateLtassSpeechProbe,
@@ -20,6 +26,7 @@ import {
 import {
   CAL_BAND_FREQS,
   CAL_SAMPLE_RATE,
+  DEFAULT_MIC_SENSITIVITY_DBFS_AT_94SPL,
   type AmbientFloorAnalysis,
   type CalibrationMode,
   type EssRirAnalysis,
@@ -190,6 +197,7 @@ export function analyzeAmbientFloor(micPcm: Float32Array, sr: number = CAL_SAMPL
   let total = 0;
   for (let b = 0; b < BAND_COUNT; b++) total += bandPowers[b];
   const overallDb = toDb(total);
+  const speechDetected = detectSpeechOccupancy(pcm, sr).speechDetected;
 
   return {
     bandPowers,
@@ -201,7 +209,137 @@ export function analyzeAmbientFloor(micPcm: Float32Array, sr: number = CAL_SAMPL
     isSteady:
       frames.length >= 3 && Number.isFinite(overallDb) && overallDb > -110 && stationarityStdDb <= 9.0,
     frameCount: frames.length,
+    speechDetected,
   };
+}
+
+// ---------------------------------------------------------------------------------------
+// Occupancy guard — syllabic modulation of the speech band
+// ---------------------------------------------------------------------------------------
+
+const OCC_FFT = 512; // 32 ms
+const OCC_HOP = 256; // 16 ms → 62.5 envelope frames / s
+const OCC_LO_HZ = 300;
+const OCC_HI_HZ = 3000;
+/** Envelope p95 − p20 range (dB) a talker must reach (stationary noise: ≈ 2–3 dB). */
+const OCC_MIN_RANGE_DB = 10;
+/** Syllable/word onset rate window (/s) and minimum onset count. */
+const OCC_MIN_ONSET_RATE = 0.8;
+const OCC_MAX_ONSET_RATE = 8;
+const OCC_MIN_ONSETS = 3;
+/** Mean voiced-segment length (s): rejects clicks/ticks (< 80 ms) and steady tones (> 1.5 s). */
+const OCC_MIN_SEG_SEC = 0.08;
+const OCC_MAX_SEG_SEC = 1.5;
+
+export interface SpeechOccupancyResult {
+  speechDetected: boolean;
+  /** p95 − p20 of the 300 Hz–3 kHz envelope (dB). */
+  envelopeRangeDb: number;
+  /** Hysteresis onsets per second. */
+  onsetRate: number;
+  /** Mean length of above-threshold segments (s). */
+  meanSegmentSec: number;
+}
+
+/**
+ * Lightweight occupancy heuristic (§4.1 step 4): 32 ms / 16 ms-hop speech-band (300 Hz–3 kHz)
+ * energy envelope. A talker produces (a) ≥ 10 dB envelope range, (b) 0.8–8 hysteresis onsets/s
+ * (≥ 3 in the capture) and (c) 80 ms–1.5 s voiced segments. Stationary HVAC / fan / pink noise
+ * fails (a); clock ticks and single door slams fail (b)/(c).
+ */
+export function detectSpeechOccupancy(micPcm: Float32Array, sr: number = CAL_SAMPLE_RATE): SpeechOccupancyResult {
+  const none: SpeechOccupancyResult = { speechDetected: false, envelopeRangeDb: 0, onsetRate: 0, meanSegmentSec: 0 };
+  const x = sanitizePcm(micPcm);
+  const N = OCC_FFT;
+  if (x.length < N * 4) return none;
+  const fft = getFft(N);
+  const re = new Float64Array(N);
+  const im = new Float64Array(N);
+  const kLo = Math.max(1, Math.round((OCC_LO_HZ * N) / sr));
+  const kHi = Math.min(N / 2, Math.round((OCC_HI_HZ * N) / sr));
+  const count = 1 + Math.floor((x.length - N) / OCC_HOP);
+  const env = new Float64Array(count);
+  for (let f = 0; f < count; f++) {
+    const off = f * OCC_HOP;
+    for (let i = 0; i < N; i++) {
+      re[i] = x[off + i] * (0.5 - 0.5 * Math.cos((2 * Math.PI * i) / N));
+      im[i] = 0;
+    }
+    fft.transform(re, im, false);
+    let acc = 0;
+    for (let k = kLo; k <= kHi; k++) acc += re[k] * re[k] + im[k] * im[k];
+    env[f] = toDb(acc);
+  }
+  const floor = percentile(env, 0.2);
+  const top = percentile(env, 0.95);
+  const range = top - floor;
+  if (!(range > 0) || !Number.isFinite(range)) return none;
+  const hi = floor + 0.6 * range;
+  const lo = floor + 0.3 * range;
+  let above = false;
+  let onsets = 0;
+  let segFrames = 0;
+  for (let f = 0; f < count; f++) {
+    if (!above && env[f] >= hi) {
+      above = true;
+      onsets++;
+    } else if (above && env[f] < lo) {
+      above = false;
+    }
+    if (above) segFrames++;
+  }
+  const durSec = (count * OCC_HOP) / sr;
+  const onsetRate = onsets / Math.max(1e-6, durSec);
+  const meanSegmentSec = onsets > 0 ? (segFrames * OCC_HOP) / sr / onsets : 0;
+  const speechDetected =
+    range >= OCC_MIN_RANGE_DB &&
+    onsets >= OCC_MIN_ONSETS &&
+    onsetRate >= OCC_MIN_ONSET_RATE &&
+    onsetRate <= OCC_MAX_ONSET_RATE &&
+    meanSegmentSec >= OCC_MIN_SEG_SEC &&
+    meanSegmentSec <= OCC_MAX_SEG_SEC;
+  return { speechDetected, envelopeRangeDb: range, onsetRate, meanSegmentSec };
+}
+
+// ---------------------------------------------------------------------------------------
+// Pilot SNR (auto-level stop rule)
+// ---------------------------------------------------------------------------------------
+
+export interface ProbeSnrAnalysis {
+  /** Total 160 Hz–4 kHz probe excess power over the (p75) ambient floor, dB. */
+  overallSnrDb: number;
+  /** Per-band excess SNR (dB, clamped to [−20, 60]). */
+  bandSnrDb: Float32Array;
+  /** Smallest band SNR in 250 Hz–4 kHz (dB). */
+  minBandSnrDb: number;
+}
+
+/** Probe (pilot) SNR re. a prior ambient floor — same 2048-pt STFT band powers, frame mean. */
+export function analyzeProbeSnr(
+  probePcm: Float32Array,
+  ambient: AmbientFloorAnalysis,
+  sr: number = CAL_SAMPLE_RATE
+): ProbeSnrAnalysis {
+  const frames = stftBandPowers(sanitizePcm(probePcm), 0, probePcm.length, sr);
+  const bandSnrDb = new Float32Array(BAND_COUNT);
+  let sig = 0;
+  let noise = 0;
+  let minBandSnrDb = Infinity;
+  for (let b = 0; b < BAND_COUNT; b++) {
+    let m = 0;
+    for (const fr of frames) m += fr[b];
+    m /= Math.max(1, frames.length);
+    const nRaw = ambient.bandPowersP75?.[b] ?? ambient.bandPowers[b];
+    const n = Number.isFinite(nRaw) ? Math.max(nRaw, 1e-14) : 1e-14;
+    const ex = Math.max(0, m - n);
+    sig += ex;
+    noise += n;
+    const snr = clamp(10 * Math.log10(Math.max(1e-6, ex / n)), -20, 60);
+    bandSnrDb[b] = snr;
+    if (b >= REF_LO && snr < minBandSnrDb) minBandSnrDb = snr;
+  }
+  const overallSnrDb = clamp(10 * Math.log10(Math.max(1e-6, sig / Math.max(noise, 1e-20))), -20, 60);
+  return { overallSnrDb, bandSnrDb, minBandSnrDb: Number.isFinite(minBandSnrDb) ? minBandSnrDb : -20 };
 }
 
 // ---------------------------------------------------------------------------------------
@@ -716,36 +854,50 @@ export function analyzeEssRir(
 // ---------------------------------------------------------------------------------------
 
 const LEAK_PROBE_SEC = 6.0;
+/** Mode B step B1: 1 m reference probe length (s). */
+export const LEAK_REF_PROBE_SEC = 3.0;
 const LEAK_GCC_MIN_PMR = 12;
-const LEAK_ENERGY_WIN_SEC = 4.5;
+/** Excess-energy search window = probe length − this slack (s), never below 1 s. */
+const LEAK_ENERGY_WIN_SLACK_SEC = 1.5;
 /** Approximate p75/p20 power ratio of stationary noise band power (fallback only). */
 const P75_OVER_P20 = 1.5;
+/** Reference bands below this SNR (dB) cannot support a TL estimate (§4.3: < 10 dB → invalid). */
+export const LEAK_REF_MIN_SNR_DB = 10;
 
-const ltassRefCache = new Map<number, Float32Array>();
-function ltassReference(sr: number): Float32Array {
-  let p = ltassRefCache.get(sr);
+const ltassRefCache = new Map<string, Float32Array>();
+function ltassReference(sr: number, durationSec: number = LEAK_PROBE_SEC): Float32Array {
+  const key = `${sr}:${durationSec}`;
+  let p = ltassRefCache.get(key);
   if (!p) {
-    p = generateLtassSpeechProbe({ sampleRate: sr });
-    ltassRefCache.set(sr, p);
+    p = generateLtassSpeechProbe({ sampleRate: sr, durationSec });
+    ltassRefCache.set(key, p);
   }
   return p;
 }
 
+type AmbientInput = AmbientFloorAnalysis | ArrayLike<number>;
+
+function isAmbientAnalysis(v: AmbientInput): v is AmbientFloorAnalysis {
+  return !ArrayBuffer.isView(v) && !Array.isArray(v) && "bandPowers" in v;
+}
+
+interface ProbePowers {
+  /** p75 band power of the located active probe frames. */
+  rxP75: Float64Array;
+  /** Same-percentile (p75) noise baseline. */
+  noiseP75: Float64Array;
+  /** 20th-percentile ambient floor (≥ 1e−11), the SNR denominator. */
+  safeAmb: Float64Array;
+}
+
 /**
- * Mode B: 15-band through-wall excess SNR (dB) of the LTASS probe above the ambient floor.
- * The probe window is located inside `rxPcm` (GCC-PHAT onset, else max-excess-energy window),
- * so no fixed lead-in is assumed. Passing the full AmbientFloorAnalysis supplies a probe-free
- * 75th-percentile noise baseline; a bare floor array (legacy) falls back to quiet rx frames.
+ * Locates an LTASS probe of `probeSec` inside `pcm` (GCC-PHAT onset, else max-excess-energy
+ * window, else the central 70 %) and returns its p75 band powers with a p75 noise baseline. The
+ * identical estimator is used for the 1 m reference and the through-wall capture (C-C2).
  */
-export function analyzeLeakageProbe(
-  rxPcm: Float32Array,
-  ambientInput: AmbientFloorAnalysis | ArrayLike<number>,
-  sr: number = CAL_SAMPLE_RATE
-): Float32Array {
-  const isAnalysis = (v: AmbientFloorAnalysis | ArrayLike<number>): v is AmbientFloorAnalysis =>
-    !ArrayBuffer.isView(v) && !Array.isArray(v) && "bandPowers" in v;
-  const ambFloor: ArrayLike<number> = isAnalysis(ambientInput) ? ambientInput.bandPowers : ambientInput;
-  const ambP75: ArrayLike<number> | null = isAnalysis(ambientInput) ? (ambientInput.bandPowersP75 ?? null) : null;
+function locateProbePowers(pcm: Float32Array, ambientInput: AmbientInput, sr: number, probeSec: number): ProbePowers {
+  const ambFloor: ArrayLike<number> = isAmbientAnalysis(ambientInput) ? ambientInput.bandPowers : ambientInput;
+  const ambP75: ArrayLike<number> | null = isAmbientAnalysis(ambientInput) ? (ambientInput.bandPowersP75 ?? null) : null;
 
   const safeAmb = new Float64Array(BAND_COUNT);
   for (let b = 0; b < BAND_COUNT; b++) {
@@ -753,7 +905,7 @@ export function analyzeLeakageProbe(
     safeAmb[b] = Number.isFinite(v) ? Math.max(v, 1e-11) : 1e-11;
   }
 
-  const rx = sanitizePcm(rxPcm);
+  const rx = sanitizePcm(pcm);
   const frames = stftBandPowers(rx, 0, rx.length, sr);
   const nF = frames.length;
   const frameStartSec = (f: number) => (f * STFT_HOP) / sr;
@@ -769,18 +921,19 @@ export function analyzeLeakageProbe(
   let active: Float64Array[] = [];
   let busyFrom = -Infinity;
   let busyTo = Infinity;
-  const gcc = estimateGccPhatDelay(rx, ltassReference(sr), sr, 3000);
+  const gcc = estimateGccPhatDelay(rx, ltassReference(sr, probeSec), sr, 3000);
   if (gcc.pmr >= LEAK_GCC_MIN_PMR) {
     const onset = gcc.delayMs / 1000;
     for (let f = 0; f < nF; f++) {
-      if (frameStartSec(f) >= onset + 0.5 && frameEndSec(f) <= onset + LEAK_PROBE_SEC - 0.5) active.push(frames[f]);
+      if (frameStartSec(f) >= onset + 0.5 && frameEndSec(f) <= onset + probeSec - 0.5) active.push(frames[f]);
     }
     busyFrom = onset - 0.15;
-    busyTo = onset + LEAK_PROBE_SEC + 0.4;
+    busyTo = onset + probeSec + 0.4;
   }
   if (active.length < 3) {
     active = [];
-    const W = Math.floor((LEAK_ENERGY_WIN_SEC * sr - STFT_SIZE) / STFT_HOP) + 1;
+    const winSec = Math.max(1.0, probeSec - LEAK_ENERGY_WIN_SLACK_SEC);
+    const W = Math.floor((winSec * sr - STFT_SIZE) / STFT_HOP) + 1;
     let bestStart = -1;
     if (W >= 3 && nF >= W) {
       let sum = 0;
@@ -798,8 +951,8 @@ export function analyzeLeakageProbe(
     }
     if (bestStart >= 0) {
       for (let f = bestStart; f < bestStart + W; f++) active.push(frames[f]);
-      // Probe onset is uncertain by ±(6 − 4.5)s around the window.
-      const slack = LEAK_PROBE_SEC - LEAK_ENERGY_WIN_SEC;
+      // Probe onset is uncertain by ±(probe − window) around the window.
+      const slack = probeSec - winSec;
       busyFrom = frameStartSec(bestStart) - slack - 0.15;
       busyTo = frameEndSec(bestStart + W - 1) + slack + 0.4;
     } else {
@@ -829,14 +982,174 @@ export function analyzeLeakageProbe(
     else v = safeAmb[b] * P75_OVER_P20;
     noiseP75[b] = v;
   }
+  return { rxP75, noiseP75, safeAmb };
+}
 
-  const out = new Float32Array(BAND_COUNT);
+/** Excess-over-floor SNR (dB), the legacy single-stage leakage metric, clamped to [−20, 40]. */
+function excessSnrDb(excess: number, floor: number): number {
+  const snr = 10 * Math.log10(Math.max(0.01, excess / floor));
+  return Number.isFinite(snr) ? clamp(snr, -20, 40) : -20;
+}
+
+export interface ReferenceProbeAnalysis {
+  /** 15-band excess (probe − p75 noise) power of the 1 m reference, mean-square units. */
+  bandPowers: Float64Array;
+  /** 15-band reference SNR re. the ambient floor (dB). */
+  refSnrDb: Float32Array;
+  /** Bands with refSnrDb ≥ LEAK_REF_MIN_SNR_DB. */
+  validBands: number;
+}
+
+/**
+ * Mode B step B1: the phone plays the 3 s LTASS probe 1 m in front of the kiosk. Returns the
+ * reference received power P_ref(b) (same p75 excess estimator as the through-wall capture).
+ */
+export function analyzeReferenceProbe(
+  refCapturePcm: Float32Array,
+  ambientInput: AmbientInput,
+  sr: number = CAL_SAMPLE_RATE,
+  probeSec: number = LEAK_REF_PROBE_SEC
+): ReferenceProbeAnalysis {
+  const { rxP75, noiseP75, safeAmb } = locateProbePowers(refCapturePcm, ambientInput, sr, probeSec);
+  const bandPowers = new Float64Array(BAND_COUNT);
+  const refSnrDb = new Float32Array(BAND_COUNT);
+  let validBands = 0;
   for (let b = 0; b < BAND_COUNT; b++) {
-    const excess = Math.max(0, rxP75[b] - noiseP75[b]);
-    const snr = 10 * Math.log10(Math.max(0.01, excess / safeAmb[b]));
-    out[b] = Number.isFinite(snr) ? clamp(snr, -20, 40) : -20;
+    const ex = Math.max(0, rxP75[b] - noiseP75[b]);
+    bandPowers[b] = ex;
+    refSnrDb[b] = excessSnrDb(ex, safeAmb[b]);
+    if (refSnrDb[b] >= LEAK_REF_MIN_SNR_DB) validBands++;
+  }
+  return { bandPowers, refSnrDb, validBands };
+}
+
+/**
+ * ANSI S3.5 normal-effort speech band power at 1 m, expressed in the kiosk microphone's
+ * mean-square domain: band level = spectrum level + 10·log10(1/3-oct bandwidth) [dB SPL] →
+ * dBFS via the mic sensitivity → mean-square (full-scale sine = 0.5).
+ */
+export function ansiSpeechBandPowers(micSensitivityDbfsAt94Spl: number = DEFAULT_MIC_SENSITIVITY_DBFS_AT_94SPL): Float64Array {
+  const sens = Number.isFinite(micSensitivityDbfsAt94Spl) ? micSensitivityDbfsAt94Spl : DEFAULT_MIC_SENSITIVITY_DBFS_AT_94SPL;
+  const out = new Float64Array(BAND_COUNT);
+  for (let b = 0; b < BAND_COUNT; b++) {
+    const fc = CAL_BAND_FREQS[b];
+    const bwHz = fc * (THIRD_OCT_EDGE - 1 / THIRD_OCT_EDGE);
+    const splDb = ANSI_LTASS_SPECTRUM_DB[b] + 10 * Math.log10(bwHz);
+    const dbfs = splDb - 94 + sens;
+    out[b] = 0.5 * Math.pow(10, dbfs / 10);
   }
   return out;
+}
+
+/** Optional Mode B step-B1 reference for analyzeLeakageProbe (C-C2). */
+export interface LeakageReferenceInput {
+  /** Raw 1 m reference capture (analysed with analyzeReferenceProbe). */
+  refCapturePcm?: Float32Array;
+  /** …or its pre-computed excess band powers P_ref(b) (ReferenceProbeAnalysis.bandPowers). */
+  refBandPowers?: ArrayLike<number>;
+  /** Kiosk mic sensitivity (dBFS @ 94 dB SPL); default DEFAULT_MIC_SENSITIVITY_DBFS_AT_94SPL. */
+  micSensitivityDbfsAt94Spl?: number;
+}
+
+export interface LeakageProbeAnalysis {
+  /** Leakage excess SNR fed to the solver: 2-stage when a usable reference exists, else single-stage. */
+  snrDb: Float32Array;
+  /** Legacy single-stage excess SNR of the phone probe (probe-presence detection). */
+  singleStageSnrDb: Float32Array;
+  /** True when at least one reference band was valid and the 2-stage path was used. */
+  twoStage: boolean;
+  /** TL_b = P_ref(b) − P_rx(b) (dB); NaN for bands without a valid reference. */
+  tlDb: Float32Array;
+  /** Reference SNR (dB) per band; all −20 when no reference was supplied. */
+  refSnrDb: Float32Array;
+  refValidBands: number;
+}
+
+/**
+ * Mode B leakage analysis. Without `ref` this is the legacy single-stage metric (probe excess over
+ * the ambient floor). With a 1 m reference (step B1) every valid band (ref SNR ≥ 10 dB) uses
+ *   TL_b = P_ref(b) − P_rx(b),  S_leak(b) = L_ANSI,normal(b) − TL_b,  SNR_b = S_leak(b) − N_amb(b)
+ * in the single kiosk-mic dBFS domain, which cancels the phone speaker's low-end roll-off and its
+ * model-specific volume. Invalid reference bands fall back conservatively to
+ * max(single-stage SNR, 2-stage SNR of the nearest valid band).
+ */
+export function analyzeLeakageProbeDetailed(
+  rxPcm: Float32Array,
+  ambientInput: AmbientInput,
+  sr: number = CAL_SAMPLE_RATE,
+  ref?: LeakageReferenceInput | null
+): LeakageProbeAnalysis {
+  const { rxP75, noiseP75, safeAmb } = locateProbePowers(rxPcm, ambientInput, sr, LEAK_PROBE_SEC);
+  const rxEx = new Float64Array(BAND_COUNT);
+  const singleStageSnrDb = new Float32Array(BAND_COUNT);
+  for (let b = 0; b < BAND_COUNT; b++) {
+    rxEx[b] = Math.max(0, rxP75[b] - noiseP75[b]);
+    singleStageSnrDb[b] = excessSnrDb(rxEx[b], safeAmb[b]);
+  }
+  const tlDb = new Float32Array(BAND_COUNT).fill(NaN);
+  const refSnrDb = new Float32Array(BAND_COUNT).fill(-20);
+
+  let refPow: ArrayLike<number> | null = null;
+  if (ref?.refBandPowers && ref.refBandPowers.length >= BAND_COUNT) refPow = ref.refBandPowers;
+  else if (ref?.refCapturePcm && ref.refCapturePcm.length > 0) {
+    refPow = analyzeReferenceProbe(ref.refCapturePcm, ambientInput, sr).bandPowers;
+  }
+  if (!refPow) {
+    return { snrDb: Float32Array.from(singleStageSnrDb), singleStageSnrDb, twoStage: false, tlDb, refSnrDb, refValidBands: 0 };
+  }
+
+  const speech = ansiSpeechBandPowers(ref?.micSensitivityDbfsAt94Spl);
+  const twoStageSnr = new Float32Array(BAND_COUNT).fill(NaN);
+  let refValidBands = 0;
+  for (let b = 0; b < BAND_COUNT; b++) {
+    const pRef = Number.isFinite(refPow[b]) ? Math.max(0, refPow[b]) : 0;
+    refSnrDb[b] = excessSnrDb(pRef, safeAmb[b]);
+    if (refSnrDb[b] < LEAK_REF_MIN_SNR_DB) continue;
+    refValidBands++;
+    // Transmission below the noise floor only bounds TL from below: floor P_rx at 1 % of the floor.
+    const pRx = Math.max(rxEx[b], 0.01 * safeAmb[b]);
+    tlDb[b] = 10 * Math.log10(pRef / pRx);
+    const sLeak = speech[b] * Math.pow(10, -tlDb[b] / 10);
+    twoStageSnr[b] = excessSnrDb(sLeak, safeAmb[b]);
+  }
+  if (refValidBands === 0) {
+    return { snrDb: Float32Array.from(singleStageSnrDb), singleStageSnrDb, twoStage: false, tlDb, refSnrDb, refValidBands };
+  }
+  const snrDb = new Float32Array(BAND_COUNT);
+  for (let b = 0; b < BAND_COUNT; b++) {
+    if (Number.isFinite(twoStageSnr[b])) {
+      snrDb[b] = twoStageSnr[b];
+      continue;
+    }
+    // Safe fallback: never report less leakage than either estimate allows.
+    let nearest = NaN;
+    for (let d = 1; d < BAND_COUNT && !Number.isFinite(nearest); d++) {
+      const lo = b - d >= 0 ? twoStageSnr[b - d] : NaN;
+      const hi = b + d < BAND_COUNT ? twoStageSnr[b + d] : NaN;
+      if (Number.isFinite(lo) && Number.isFinite(hi)) nearest = Math.max(lo, hi);
+      else if (Number.isFinite(lo)) nearest = lo;
+      else if (Number.isFinite(hi)) nearest = hi;
+    }
+    snrDb[b] = Math.max(singleStageSnrDb[b], Number.isFinite(nearest) ? nearest : -20);
+  }
+  return { snrDb, singleStageSnrDb, twoStage: true, tlDb, refSnrDb, refValidBands };
+}
+
+/**
+ * Mode B: 15-band through-wall excess SNR (dB) of the LTASS probe above the ambient floor.
+ * The probe window is located inside `rxPcm` (GCC-PHAT onset, else max-excess-energy window),
+ * so no fixed lead-in is assumed. Passing the full AmbientFloorAnalysis supplies a probe-free
+ * 75th-percentile noise baseline; a bare floor array (legacy) falls back to quiet rx frames.
+ * Optional `ref` (C-C2 step B1): see analyzeLeakageProbeDetailed. The 3-argument call is
+ * unchanged (single-stage).
+ */
+export function analyzeLeakageProbe(
+  rxPcm: Float32Array,
+  ambientInput: AmbientInput,
+  sr: number = CAL_SAMPLE_RATE,
+  ref?: LeakageReferenceInput | null
+): Float32Array {
+  return analyzeLeakageProbeDetailed(rxPcm, ambientInput, sr, ref).snrDb;
 }
 
 // ---------------------------------------------------------------------------------------

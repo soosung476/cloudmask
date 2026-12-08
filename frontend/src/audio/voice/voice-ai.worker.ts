@@ -3,11 +3,13 @@
  * Dedicated Web Worker entry for the local voice detection AI (docs/LOCAL_VOICE_AI_DESIGN.md §3).
  *
  *   AudioWorklet ──MessagePort (Float32Array[1024] = mic512 + ref512, Transferable)──▶ this Worker
- *     Stage 2  EchoSuppressor  (GCC-PHAT delay + subband NLMS + residual spectral subtraction)
+ *     Stage 2  EchoSuppressor  (0–500 ms GCC-PHAT delay + 2-filter subband NLMS with γ²_mr DTD
+ *                               + residual spectral subtraction; NLMS bypassed in "ai-degraded")
  *     Gate 0   low-power inference skipping (quiet room → 1 inference / 128 ms)
  *     Stage 3  VoiceDetector   (Silero VAD v5, ONNX Runtime Web, 1-thread WASM SIMD)
  *     Stage 4  BoostController (hysteresis + 160 ms onset + 1.5 s hangover + 1.5 s/6 s envelope)
- *   ──▶ main thread: TELEMETRY at ~10 Hz (every 3 frames = 96 ms), READY, ERROR.
+ *   ──▶ main thread: TELEMETRY at ~10 Hz (every 3 frames = 96 ms, monotonic `seq` for the main
+ *       thread's 500 ms watchdog), READY, ERROR.
  *
  * Privacy: no network or storage APIs are used here except the one-time load of the configured
  * same-origin model URL. Every audio packet is zeroed right after it has been processed.
@@ -54,6 +56,8 @@ export interface PipelineFrameResult {
   floorDb: number;
   delayMs: number;
   delayPmr: number;
+  erleDb: number;
+  echoCoherence: number;
   calibrating: boolean;
   settling: boolean;
   state: SpeechState;
@@ -65,12 +69,16 @@ export interface PipelineFrameResult {
 
 export interface VoiceAiPipelineOptions {
   echo?: EchoSuppressorOptions;
+  /** Start in "ai-degraded" (OS-forced AEC/AGC): NLMS bypassed, boost capped at boostCapDb. */
+  degraded?: boolean;
+  /** Boost ceiling (dB). Default 6.0. */
+  boostCapDb?: number;
 }
 
 export class VoiceAiPipeline {
   readonly detector: VoiceDetector;
   readonly echo: EchoSuppressor;
-  readonly controller = new BoostController();
+  readonly controller: BoostController;
   private lastProb = 0;
   private idleCounter = 0;
   private inferErrors = 0;
@@ -83,6 +91,8 @@ export class VoiceAiPipeline {
   constructor(detector: VoiceDetector, options: VoiceAiPipelineOptions = {}) {
     this.detector = detector;
     this.echo = new EchoSuppressor(options.echo);
+    this.controller = new BoostController({ boostCapDb: options.boostCapDb });
+    if (options.degraded) this.echo.setLinearBypass(true);
     this.result = {
       boostDb: 0,
       targetDb: 0,
@@ -95,6 +105,8 @@ export class VoiceAiPipeline {
       floorDb: -140,
       delayMs: 0,
       delayPmr: 0,
+      erleDb: 0,
+      echoCoherence: 0,
       calibrating: true,
       settling: false,
       state: "IDLE",
@@ -118,6 +130,17 @@ export class VoiceAiPipeline {
 
   notifyVolumeChange(): void {
     this.echo.noteVolumeChange();
+  }
+
+  /** Room EQ / masker offset / reverb / preference profile changed: re-converge (settle). */
+  notifyRoomProfileChange(): void {
+    this.echo.noteRoomProfileChange();
+  }
+
+  /** "ai-degraded" toggle: bypass the linear NLMS and cap the boost (boostCapDb, default 6.0). */
+  setDegraded(degraded: boolean, boostCapDb?: number): void {
+    this.echo.setLinearBypass(degraded);
+    this.controller.setBoostCap(boostCapDb ?? 6.0);
   }
 
   get isDisposed(): boolean {
@@ -193,6 +216,8 @@ export class VoiceAiPipeline {
       calibrating: aec.calibrating,
       settling: aec.settling,
       dtSec: VOICE_FRAME_SEC,
+      echoCoherence: aec.echoCoherence,
+      erleDb: aec.erleDb,
     });
 
     const r = this.result;
@@ -207,6 +232,8 @@ export class VoiceAiPipeline {
     r.floorDb = aec.floorDb;
     r.delayMs = aec.delayMs;
     r.delayPmr = aec.delayPmr;
+    r.erleDb = aec.erleDb;
+    r.echoCoherence = aec.echoCoherence;
     r.calibrating = aec.calibrating;
     r.settling = aec.settling;
     r.state = b.state;
@@ -257,6 +284,11 @@ function startWorker(scope: DedicatedWorkerGlobalScope): void {
   let pipeline: VoiceAiPipeline | null = null;
   /** Latest room-calibration delay hint (survives an INIT that is still loading the detector). */
   let delayHintMs: number | null = null;
+  /** Latest SET_DEGRADED (also survives an INIT that is still loading the detector). */
+  let degraded = false;
+  let boostCapDb: number | undefined;
+  /** Monotonic TELEMETRY sequence (main-thread watchdog). */
+  let telemetrySeq = 0;
   let framePort: MessagePort | null = null;
   const queue: Float32Array[] = [];
   /** The running pump loop (shutdown awaits it so no frame is mid-flight during dispose). */
@@ -353,11 +385,13 @@ function startWorker(scope: DedicatedWorkerGlobalScope): void {
       if (frameCount % TELEMETRY_EVERY === 0) {
         post({
           type: "TELEMETRY",
+          seq: ++telemetrySeq,
           boostDb: res.boostDb,
           speechPresence: res.speechPresence,
           speechProb: res.speechProb,
           excessDb: res.excessDb,
           delayMs: res.delayMs,
+          erleDb: res.erleDb,
           calibrating: res.calibrating,
         });
       }
@@ -443,7 +477,11 @@ function startWorker(scope: DedicatedWorkerGlobalScope): void {
       }
       return;
     }
-    pipeline = new VoiceAiPipeline(detector, { echo: { initialDelayMs: delayHintMs ?? undefined } });
+    pipeline = new VoiceAiPipeline(detector, {
+      echo: { initialDelayMs: delayHintMs ?? undefined },
+      degraded,
+      boostCapDb,
+    });
     attachPort(msg.port);
     post({ type: "READY", detectorId: detector.id, initMs: nowMs() - t0 });
   };
@@ -464,6 +502,14 @@ function startWorker(scope: DedicatedWorkerGlobalScope): void {
         break;
       case "VOLUME_CHANGE":
         pipeline?.notifyVolumeChange();
+        break;
+      case "ROOM_PROFILE_CHANGED":
+        pipeline?.notifyRoomProfileChange();
+        break;
+      case "SET_DEGRADED":
+        degraded = !!msg.degraded;
+        boostCapDb = Number.isFinite(msg.boostCapDb) ? msg.boostCapDb : undefined;
+        pipeline?.setDegraded(degraded, boostCapDb);
         break;
       case "STOP":
         await shutdown();

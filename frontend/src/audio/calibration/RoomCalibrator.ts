@@ -9,13 +9,21 @@
  *   AudioWorkletNode ─MessagePort (Float32Array[1024])─▶ room-calibration.worker.ts
  *   AudioWorkletNode output ─▶ GainNode(0) ─▶ ctx.destination   (Safari keeps ticking)
  *
- * Flow: Worker → host suspend → worklet module → mic → pilot auto-level → ambient (5 s) →
- * dual ESS → [Mode B: awaiting placement → leakage (7.5 s)] → MIC RELEASED → SOLVE →
- * preview_ab_tuning (draft audible immediately) → commit() / abort().
+ * Flow: Worker → host suspend → worklet module → mic → ambient (5 s, occupancy guard — before any
+ * probe sound) → pilot auto-level (≤ 70 dBA SPL cap, stop at SNR ≥ 25 dB) → dual ESS →
+ * [Mode B: awaiting placement (mic gated) → optional 1 m reference (step B1) → leakage (7.5 s)]
+ * → MIC RELEASED → SOLVE → preview_ab_tuning (draft audible immediately) → commit() / abort().
+ *
+ * Session lifetime (C-C4) is split in two:
+ *   ① measurement lease (mic ON): hard cap 180 s from start() + independent per-stage local
+ *      deadlines (awaiting_mic 30 s, ambient 12 s, pilot 15 s, sweep 25 s, placement 60 s,
+ *      leakage 20 s) enforced by the kiosk itself, even when the server link is gone;
+ *   ② tuning draft (mic OFF): 600 s TTL from the moment the draft becomes audible.
  *
  * Privacy (§7.1): getUserMedia is only ever called from start(); every exit path (completion,
- * cancel, error, tab hidden / pagehide, 120 s TTL) runs the idempotent releaseMicAndWorklet() +
- * cleanupSession(); the mic is stopped BEFORE solving and before any preview. Only scalar
+ * cancel, error, tab hidden / pagehide in ANY active stage, lease / stage deadline / draft TTL)
+ * runs the idempotent releaseMicAndWorklet() + cleanupSession(); the mic is stopped BEFORE
+ * solving and before any preview. Only scalar
  * results ever cross the Worker boundary; the Worker acknowledges its PCM wipe (ABORTED) before
  * it is terminated (≤ 150 ms).
  *
@@ -24,8 +32,11 @@
  * start() also awaits any in-flight teardown before suspending the host again.
  * ===================================================================================== */
 
-import { generateDualEssSequence } from "./probeGenerator";
+import { ESS_DEFAULT_OPTIONS, generateDualEssSequence } from "./probeGenerator";
 import {
+  DEFAULT_MIC_SENSITIVITY_DBFS_AT_94SPL,
+  MEAN_SQUARE_TO_DBFS_DB,
+  PROBE_SPL_HARD_CAP_DB,
   type CalibrationMode,
   type PreferenceFeedback,
   type PreferenceTuneState,
@@ -67,10 +78,30 @@ export interface RoomCalibratorCallbacks {
 
 export interface RoomCalibrationStartOptions {
   clinicCategory?: string;
+  /** Kiosk mic sensitivity (dBFS @ 94 dB SPL) when the device is identified; default −26. */
+  micSensitivityDbfsAt94Spl?: number;
 }
 
-/** Whole-session watchdog (renewed once when the draft preview starts and on each tuning tap). */
-export const SESSION_TTL_MS = 120_000;
+/** ① Measurement lease hard cap (mic ON), from start() until the mic is released. */
+export const MEASUREMENT_LEASE_MAX_MS = 180_000;
+/** ② Tuning draft TTL (mic OFF), from the moment the draft preview becomes audible. */
+export const TUNING_DRAFT_TTL_MS = 600_000;
+/** Kiosk-local per-stage deadlines (independent of the server). */
+export const STAGE_DEADLINES_MS: Readonly<Partial<Record<CalibrationStage, number>>> = Object.freeze({
+  awaiting_mic: 30_000,
+  measuring_ambient: 12_000,
+  pilot: 15_000,
+  measuring_sweep: 25_000,
+  awaiting_room_placement: 60_000,
+  measuring_leakage: 20_000,
+  solving: 20_000,
+});
+
+export interface RoomCalibratorTiming {
+  measurementLeaseMs: number;
+  tuningDraftTtlMs: number;
+  stageDeadlinesMs: Partial<Record<CalibrationStage, number>>;
+}
 
 const WORKLET_URL = "/worklets/voice-capture.worklet.js?v=1";
 const WORKLET_NAME = "cloudmask-voice-capture";
@@ -82,18 +113,35 @@ const SOLVE_TIMEOUT_MS = 15_000;
 /** M3: how long teardown waits for the Worker's ABORTED (PCM wiped) ack before terminate(). */
 export const WORKER_ABORT_ACK_MS = 150;
 
-// §4.1 auto-level pilot.
+// §4.1 auto-level pilot (C-C1 hearing safety).
 const PILOT_SEC = 0.8;
 const PILOT_LEAD_SEC = 0.25;
 const PILOT_START_DBFS = -24;
 const PILOT_MAX_DBFS = -15;
+const PILOT_MIN_DBFS = -60;
 const PILOT_STEP_DB = 6;
-const PILOT_MAX_ADJUSTMENTS = 2;
-const PILOT_CLIP_PEAK = 0.708; // −3 dBFS
+const PILOT_MAX_ADJUSTMENTS = 3;
+const PILOT_CLIP_PEAK = 0.708; // −3 dBFS (ADC clipping only — NOT a hearing-safety limit)
+/** Legacy level gate, used only when the Worker reports no SNR (no ambient floor yet). */
 const PILOT_MIN_RMS_DB = -52;
-/** M5: pilot fade-out and the settle gap (Bluetooth latency + room tail) before the ambient floor. */
+/** Stop raising the pilot once the overall band SNR reaches this (dB). */
+export const PILOT_TARGET_SNR_DB = 25;
+/** Below this SNR (dB) at the highest safe level the speaker is "not heard". */
+const PILOT_MIN_SNR_DB = 10;
+/** Safety margin (dB) kept below the SPL hard cap when attenuating / raising. */
+const PILOT_SPL_MARGIN_DB = 1;
+/**
+ * The ESS is louder than the pink pilot at the same probe gain: ESS RMS (amplitude/√2) re. the
+ * −24 dBFS pilot. The SPL cap is enforced on the LOUDEST probe, i.e. pilot SPL + this offset.
+ */
+const ESS_OVER_PILOT_DB = 20 * Math.log10(ESS_DEFAULT_OPTIONS.amplitude / Math.SQRT2) - PILOT_START_DBFS;
+/** M5: pilot fade-out and the settle gap (Bluetooth latency + room tail) before the sweep. */
 const PILOT_FADE_SEC = 0.025;
 const PILOT_SETTLE_MS = 800;
+/** Lets the host's fade-to-silence and the mic's start-up transient settle before the floor. */
+const AMBIENT_SETTLE_MS = 300;
+/** Mode B step B1 capture window (phone: 1 s countdown + chirp marker + 3 s LTASS + slack). */
+const REFERENCE_SEC = 6.0;
 
 const AMBIENT_SEC = 5.0;
 const AMBIENT_RETRIES = 1;
@@ -273,9 +321,20 @@ export class RoomCalibrator {
   private pending: PendingReply | null = null;
 
   // Session control.
-  private ttlTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly timing: RoomCalibratorTiming;
+  /** ① Measurement lease watchdog (mic ON, hard cap). */
+  private leaseTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Kiosk-local deadline of the current stage. */
+  private stageTimer: ReturnType<typeof setTimeout> | null = null;
+  /** ② Tuning draft TTL (mic OFF). */
+  private draftTimer: ReturnType<typeof setTimeout> | null = null;
   private progressTimer: ReturnType<typeof setInterval> | null = null;
   private placement: { resolve: () => void; reject: (err: CalibrationError) => void } | null = null;
+  /** True while the Mode B step-B1 reference capture is running (inside awaiting_room_placement). */
+  private referenceActive = false;
+  private micSensitivityDb = DEFAULT_MIC_SENSITIVITY_DBFS_AT_94SPL;
+  /** Last estimated SPL (dB) of the loudest probe at the accepted pilot level (diagnostics). */
+  private probeSplDb: number | null = null;
   private visibilityBound = false;
   private pagehideBound = false;
 
@@ -283,9 +342,14 @@ export class RoomCalibrator {
   private tuneState: PreferenceTuneState | null = null;
   private previewMode: "calibrated" | "bypass" = "calibrated";
 
-  constructor(host: CalibrationAudioHost, callbacks: RoomCalibratorCallbacks) {
+  constructor(host: CalibrationAudioHost, callbacks: RoomCalibratorCallbacks, timing?: Partial<RoomCalibratorTiming>) {
     this.host = host;
     this.cb = callbacks;
+    this.timing = {
+      measurementLeaseMs: timing?.measurementLeaseMs ?? MEASUREMENT_LEASE_MAX_MS,
+      tuningDraftTtlMs: timing?.tuningDraftTtlMs ?? TUNING_DRAFT_TTL_MS,
+      stageDeadlinesMs: { ...STAGE_DEADLINES_MS, ...(timing?.stageDeadlinesMs ?? {}) },
+    };
   }
 
   get stage(): CalibrationStage {
@@ -305,6 +369,11 @@ export class RoomCalibrator {
     return this.tuneState;
   }
 
+  /** Estimated SPL (dB, ≤ 70) of the loudest probe at the accepted pilot level; null before. */
+  get estimatedProbeSplDb(): number | null {
+    return this.probeSplDb;
+  }
+
   /* ================================================================== public API */
 
   /**
@@ -321,8 +390,15 @@ export class RoomCalibrator {
     this.tuneState = null;
     this.previewMode = "calibrated";
     this.probeGainDb = 0;
+    this.probeSplDb = null;
+    this.referenceActive = false;
+    const sens = opts?.micSensitivityDbfsAt94Spl;
+    this.micSensitivityDb =
+      typeof sens === "number" && Number.isFinite(sens)
+        ? Math.max(-50, Math.min(-10, sens))
+        : DEFAULT_MIC_SENSITIVITY_DBFS_AT_94SPL;
     this.setStage("awaiting_mic", 0);
-    this.armTtl(gen);
+    this.armLease(gen);
     this.bindVisibility();
     try {
       await this.runMeasurement(gen);
@@ -332,9 +408,48 @@ export class RoomCalibrator {
     }
   }
 
+  /**
+   * Mode B step B1 (optional, recommended): the phone plays its 3 s LTASS reference 1 m in front
+   * of the kiosk. The mic gate opens only for this window and closes again afterwards; the Worker
+   * keeps the reference band powers P_ref (scalars) so the following leakage capture is scored as
+   * TL = P_ref − P_rx. Resolves true when ≥ 1 band had a usable (≥ 10 dB SNR) reference.
+   */
+  async startReferenceCapture(): Promise<boolean> {
+    if (this._stage !== "awaiting_room_placement" || !this.placement || this.referenceActive) return false;
+    const gen = this.gen;
+    this.referenceActive = true;
+    try {
+      this.ensureVisible(gen);
+      this.setMicEnabled(true);
+      this.setStage("awaiting_room_placement", 0.75, "reference");
+      const reply = this.expect(gen, "LEAKAGE_REF_RESULT", REFERENCE_SEC * 1000 + CAPTURE_RESULT_MARGIN_MS);
+      this.startCapture("leakage_ref", REFERENCE_SEC);
+      const r = await reply;
+      this.ensureCurrent(gen);
+      const ok = r.validBands > 0;
+      this.setStage("awaiting_room_placement", 0.75, ok ? "reference_ok" : "reference_weak");
+      return ok;
+    } catch (err) {
+      if (gen !== this.gen) return false;
+      const calErr = toCalibrationError(err);
+      if (calErr.code === "CLIPPING" || calErr.code === "NO_SIGNAL") {
+        this.setStage("awaiting_room_placement", 0.75, "reference_weak");
+        return false;
+      }
+      await this.failSession(calErr);
+      return false;
+    } finally {
+      if (gen === this.gen) {
+        this.referenceActive = false;
+        // Back to waiting for placement: nothing is measured while the admin walks away.
+        if (this._stage === "awaiting_room_placement") this.setMicEnabled(false);
+      }
+    }
+  }
+
   /** Mode B: the admin placed the phone in the counselling room — begin the 7.5 s leakage window. */
   startLeakageCapture(): boolean {
-    if (this._stage !== "awaiting_room_placement" || !this.placement) return false;
+    if (this._stage !== "awaiting_room_placement" || !this.placement || this.referenceActive) return false;
     const p = this.placement;
     this.placement = null;
     this.setMicEnabled(true); // M2: re-arm the mic muted during placement
@@ -346,19 +461,16 @@ export class RoomCalibrator {
   preview(which: "calibrated" | "bypass"): void {
     if (this._stage !== "preview_ab_tuning" || !this.tuneState) return;
     this.previewMode = which;
-    this.armTtl(this.gen);
     this.host.setCalibrationPreview(which === "bypass" ? "bypass" : this.tuneState.profile, 0.4);
   }
 
   applyFeedback(feedback: PreferenceFeedback): void {
     if (this._stage !== "preview_ab_tuning") return;
-    this.armTtl(this.gen);
     this.postWorker({ type: "APPLY_FEEDBACK", feedback });
   }
 
   resetTuning(): void {
     if (this._stage !== "preview_ab_tuning") return;
-    this.armTtl(this.gen);
     this.postWorker({ type: "RESET_TUNING" });
   }
 
@@ -490,12 +602,13 @@ export class RoomCalibrator {
     // 6) Capture graph.
     this.buildCaptureGraph(ctx, stream, channel);
 
-    // 7) Pilot auto-level guard (faded out, then a settle gap for BT latency + room tail).
+    // 7) Ambient floor + occupancy guard FIRST: an occupied room is abandoned before any probe
+    //    sound, and the floor gives the pilot its SNR stop rule.
+    await this.runAmbient(gen);
+
+    // 8) Pilot auto-level guard (≤ 70 dBA, faded out, then a settle gap for BT latency + tail).
     await this.runPilot(gen);
     await this.sleepMs(gen, PILOT_SETTLE_MS);
-
-    // 8) Ambient floor.
-    await this.runAmbient(gen);
 
     // 9) Dual ESS sweep.
     await this.runSweep(gen);
@@ -503,8 +616,9 @@ export class RoomCalibrator {
     // 10) Mode B leakage.
     if (this.mode === "dual") await this.runLeakage(gen);
 
-    // 11) PRIVACY: mic + worklet gone before solving / previewing.
+    // 11) PRIVACY: mic + worklet gone before solving / previewing → the measurement lease ends.
     this.releaseMicAndWorklet();
+    this.clearLease();
     this.setStage("solving", 0.9);
     const solved = this.expect(gen, "SOLVE_RESULT", SOLVE_TIMEOUT_MS);
     const referenceGainDb = this.referenceGainDb();
@@ -525,10 +639,17 @@ export class RoomCalibrator {
     const lease = this.leaseToken;
     this.hostSuspended = false;
     this.leaseToken = undefined;
-    await this.host.resumeAfterCalibration(lease);
+    try {
+      await withTimeout(this.host.resumeAfterCalibration(lease), 5000);
+    } catch (err) {
+      if (err instanceof TimeoutError) {
+        throw new CalibrationError("TIMEOUT", "Audio output resume timed out after calibration");
+      }
+      throw toCalibrationError(err, "WORKER_FAIL");
+    }
     this.ensureCurrent(gen);
     this.setStage("preview_ab_tuning", 1);
-    this.armTtl(gen);
+    this.armDraftTtl(gen);
     this.cb.onDraftReady(result.tuneState.profile, result.tuneState);
   }
 
@@ -572,12 +693,19 @@ export class RoomCalibrator {
     node.port.postMessage(toWorklet, [channel.port1]);
   }
 
+  /**
+   * C-C1 hearing-safe auto-level. The mic level is mapped to SPL with the (conservative default)
+   * sensitivity: estSpl = rmsDbfs − sensitivity + 94. The loudest probe (ESS, +ESS_OVER_PILOT_DB)
+   * must stay ≤ 70 dB SPL: above it the pilot is attenuated immediately (SAFETY_SPL_EXCEEDED once
+   * the retries are spent). The level is raised only while SNR < 25 dB AND the SPL headroom
+   * allows it — never past the cap, never once the SNR target is met.
+   */
   private async runPilot(gen: number): Promise<void> {
     let levelDb = PILOT_START_DBFS;
     const sampleRate = this.ctx?.sampleRate ?? 48000;
     for (let adjustments = 0; ; ) {
       this.ensureVisible(gen);
-      this.setStage("pilot", 0.02 + 0.03 * adjustments, `${levelDb} dBFS`);
+      this.setStage("pilot", 0.3 + 0.01 * adjustments, `${levelDb.toFixed(1)} dBFS`);
       const pilot = pinkPilot(PILOT_LEAD_SEC + PILOT_SEC + 0.25, levelDb, sampleRate);
       const startAt = this.playProbe(pilot, 1);
       // Start capturing once the pilot is surely audible (output latency).
@@ -588,37 +716,99 @@ export class RoomCalibrator {
       this.ensureCurrent(gen);
       await this.fadeOutProbes(gen, PILOT_FADE_SEC);
 
+      const probeSpl = this.estimateEssSplDb(r.rmsDb, r.snrDb);
+
       if (r.peakAbs > PILOT_CLIP_PEAK) {
-        if (adjustments < PILOT_MAX_ADJUSTMENTS) {
-          levelDb -= PILOT_STEP_DB;
+        const splCut =
+          Number.isFinite(probeSpl) && probeSpl > PROBE_SPL_HARD_CAP_DB
+            ? Math.ceil(probeSpl - PROBE_SPL_HARD_CAP_DB + PILOT_SPL_MARGIN_DB)
+            : 0;
+        const cut = Math.max(PILOT_STEP_DB, splCut);
+        if (adjustments < PILOT_MAX_ADJUSTMENTS && levelDb - cut >= PILOT_MIN_DBFS) {
+          levelDb -= cut;
           adjustments++;
           continue;
         }
         throw new CalibrationError("CLIPPING", `Microphone overload (peak ${r.peakAbs.toFixed(3)})`);
       }
-      if (r.rmsDb < PILOT_MIN_RMS_DB) {
-        if (adjustments < PILOT_MAX_ADJUSTMENTS && levelDb < PILOT_MAX_DBFS) {
-          levelDb = Math.min(levelDb + PILOT_STEP_DB, PILOT_MAX_DBFS);
+
+      if (!(probeSpl <= PROBE_SPL_HARD_CAP_DB)) {
+        const cut = Math.max(1, Math.ceil(probeSpl - PROBE_SPL_HARD_CAP_DB + PILOT_SPL_MARGIN_DB));
+        if (adjustments < PILOT_MAX_ADJUSTMENTS && Number.isFinite(cut) && levelDb - cut >= PILOT_MIN_DBFS) {
+          levelDb -= cut;
           adjustments++;
           continue;
         }
-        throw new CalibrationError("NO_SIGNAL", `Speaker not heard (${r.rmsDb.toFixed(1)} dBFS)`);
+        throw new CalibrationError(
+          "SAFETY_SPL_EXCEEDED",
+          `Probe would exceed ${PROBE_SPL_HARD_CAP_DB} dBA at the listening point (est. ${probeSpl.toFixed(1)} dB SPL) — ` +
+            "lower the speaker volume or move the kiosk further from the speaker"
+        );
       }
+
+      const snr = typeof r.snrDb === "number" && Number.isFinite(r.snrDb) ? r.snrDb : undefined;
+      const enough = snr !== undefined ? snr >= PILOT_TARGET_SNR_DB : r.rmsDb >= PILOT_MIN_RMS_DB;
+      if (!enough) {
+        const headroom = PROBE_SPL_HARD_CAP_DB - PILOT_SPL_MARGIN_DB - probeSpl;
+        const step = Math.min(PILOT_STEP_DB, PILOT_MAX_DBFS - levelDb, headroom);
+        if (adjustments < PILOT_MAX_ADJUSTMENTS && step >= 1) {
+          levelDb += step;
+          adjustments++;
+          continue;
+        }
+        const usable = snr !== undefined && snr >= PILOT_MIN_SNR_DB;
+        if (!usable) {
+          throw new CalibrationError(
+            "NO_SIGNAL",
+            snr !== undefined
+              ? `Speaker not heard above the room noise (SNR ${snr.toFixed(1)} dB at the safe level)`
+              : `Speaker not heard (${r.rmsDb.toFixed(1)} dBFS)`
+          );
+        }
+      }
+      this.probeSplDb = probeSpl;
       this.probeGainDb = levelDb - PILOT_START_DBFS;
       return;
     }
   }
 
+  /** Mean-square mic level (dB) → estimated SPL (dB) via the mic sensitivity (AES17 dBFS). */
+  private estimateSplDb(rmsDb: number): number {
+    return rmsDb + MEAN_SQUARE_TO_DBFS_DB - this.micSensitivityDb + 94;
+  }
+
+  /**
+   * Predicted total SPL during the ESS sweep. In noisy rooms (pilot SNR < 15 dB), separates
+   * ambient vs pilot power via R = 10^(snrDb/10) so background noise is not scaled by
+   * ESS_OVER_PILOT_DB; at high SNR (≥ 15 dB) the pilot dominates and adds ESS_OVER_PILOT_DB.
+   */
+  private estimateEssSplDb(pilotTotalRmsDb: number, snrDb?: number): number {
+    if (!Number.isFinite(pilotTotalRmsDb)) return Infinity;
+    if (typeof snrDb === "number" && Number.isFinite(snrDb) && snrDb < 15) {
+      const ratio = Math.pow(10, Math.max(-20, snrDb) / 10);
+      const essRatio = Math.pow(10, ESS_OVER_PILOT_DB / 10);
+      const deltaDb = 10 * Math.log10((1 + ratio * essRatio) / (1 + ratio));
+      return this.estimateSplDb(pilotTotalRmsDb) + deltaDb;
+    }
+    return this.estimateSplDb(pilotTotalRmsDb) + ESS_OVER_PILOT_DB;
+  }
+
   private async runAmbient(gen: number): Promise<void> {
+    this.setStage("measuring_ambient", 0.05);
+    await this.sleepMs(gen, AMBIENT_SETTLE_MS);
     for (let attempt = 0; ; attempt++) {
       this.ensureVisible(gen);
-      this.setStage("measuring_ambient", 0.1, attempt > 0 ? "retry" : undefined);
-      this.startProgress(gen, "measuring_ambient", 0.1, 0.35, AMBIENT_SEC);
+      this.setStage("measuring_ambient", 0.05, attempt > 0 ? "retry" : undefined);
+      this.startProgress(gen, "measuring_ambient", 0.05, 0.3, AMBIENT_SEC);
       const reply = this.expect(gen, "AMBIENT_RESULT", AMBIENT_SEC * 1000 + CAPTURE_RESULT_MARGIN_MS);
       this.startCapture("ambient", AMBIENT_SEC);
       const r = await reply;
       this.stopProgress();
       this.ensureCurrent(gen);
+      // §4.1 occupancy guard: someone is talking — stop before any probe is played.
+      if (r.speechDetected === true) {
+        throw new CalibrationError("OCCUPIED_ROOM", "Speech detected in the room — calibrate only when the room is empty");
+      }
       if (r.isSteady) return;
       if (!(r.overallDb > -110)) throw new CalibrationError("NO_SIGNAL", "Microphone delivers digital silence");
       if (attempt >= AMBIENT_RETRIES) {
@@ -874,7 +1064,10 @@ export class RoomCalibrator {
   /* ================================================================== timers & status */
 
   private setStage(stage: CalibrationStage, progress: number, detail?: string): void {
+    const changed = stage !== this._stage;
     this._stage = stage;
+    // Per-stage deadline runs from stage ENTRY (same-stage updates — retries, details — keep it).
+    if (changed) this.armStageDeadline(stage);
     this.cb.onStatus(stage, Math.min(1, Math.max(0, progress)), detail);
   }
 
@@ -896,13 +1089,47 @@ export class RoomCalibrator {
     this.progressTimer = null;
   }
 
-  private armTtl(gen: number): void {
-    if (this.ttlTimer !== null) clearTimeout(this.ttlTimer);
-    this.ttlTimer = setTimeout(() => {
-      this.ttlTimer = null;
+  private armLease(gen: number): void {
+    this.clearLease();
+    const ms = this.timing.measurementLeaseMs;
+    this.leaseTimer = setTimeout(() => {
+      this.leaseTimer = null;
       if (gen !== this.gen || !this.isActive) return;
-      void this.failSession(new CalibrationError("TIMEOUT", "Calibration session expired (120 s)"));
-    }, SESSION_TTL_MS);
+      void this.failSession(
+        new CalibrationError("TIMEOUT", `Measurement lease expired (${Math.round(ms / 1000)} s, microphone closed)`)
+      );
+    }, ms);
+  }
+
+  private clearLease(): void {
+    if (this.leaseTimer !== null) clearTimeout(this.leaseTimer);
+    this.leaseTimer = null;
+  }
+
+  /** (Re)arms the kiosk-local deadline of `stage` (cleared for stages without one). */
+  private armStageDeadline(stage: CalibrationStage): void {
+    if (this.stageTimer !== null) clearTimeout(this.stageTimer);
+    this.stageTimer = null;
+    const ms = this.timing.stageDeadlinesMs[stage];
+    if (!(typeof ms === "number" && ms > 0) || TERMINAL_STAGES.includes(stage)) return;
+    const gen = this.gen;
+    this.stageTimer = setTimeout(() => {
+      this.stageTimer = null;
+      if (gen !== this.gen || this._stage !== stage || !this.isActive) return;
+      void this.failSession(
+        new CalibrationError("TIMEOUT", `Stage ${stage} deadline expired (${Math.round(ms / 1000)} s)`)
+      );
+    }, ms);
+  }
+
+  private armDraftTtl(gen: number): void {
+    if (this.draftTimer !== null) clearTimeout(this.draftTimer);
+    const ms = this.timing.tuningDraftTtlMs;
+    this.draftTimer = setTimeout(() => {
+      this.draftTimer = null;
+      if (gen !== this.gen || this._stage !== "preview_ab_tuning") return;
+      void this.failSession(new CalibrationError("TIMEOUT", `Tuning draft expired (${Math.round(ms / 60_000)} min)`));
+    }, ms);
   }
 
   /** Resolves once ctx.currentTime ≥ t (wall-clock approximation), then checks the session. */
@@ -928,10 +1155,16 @@ export class RoomCalibrator {
     if (isDocumentHidden()) throw new CalibrationError("ABORTED", "Tab hidden during microphone capture");
   }
 
+  /** C-C4: hiding the kiosk tab aborts EVERY active stage (measurement lease and tuning draft). */
   private readonly onVisibilityChange = (): void => {
     if (!isDocumentHidden()) return;
-    if (!this.isActive || !this.isMicActive) return;
-    void this.failSession(new CalibrationError("ABORTED", "Tab hidden during microphone capture"));
+    if (!this.isActive) return;
+    void this.failSession(
+      new CalibrationError(
+        "ABORTED",
+        this.isMicActive ? "Tab hidden during microphone capture" : "Tab hidden during calibration"
+      )
+    );
   };
 
   private readonly onPageHide = (): void => {
@@ -1097,8 +1330,12 @@ export class RoomCalibrator {
    */
   private cleanupSession(): Promise<void> {
     this.stopProgress();
-    if (this.ttlTimer !== null) clearTimeout(this.ttlTimer);
-    this.ttlTimer = null;
+    this.clearLease();
+    if (this.stageTimer !== null) clearTimeout(this.stageTimer);
+    this.stageTimer = null;
+    if (this.draftTimer !== null) clearTimeout(this.draftTimer);
+    this.draftTimer = null;
+    this.referenceActive = false;
     this.unbindVisibility();
     this.rejectPending(new CalibrationError("ABORTED", "Session ended"));
     const worker = this.worker;

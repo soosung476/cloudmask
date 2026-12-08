@@ -2,6 +2,8 @@ import asyncio
 import json
 import logging
 import math
+import secrets
+import time
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,7 +18,13 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import selectinload
 
-from app.api.serializers import filter_calibration_profile, paired_device_id, zone_sync_payload
+from app.api.serializers import (
+    calibration_measurement_hash,
+    calibration_profile_hash,
+    filter_calibration_profile,
+    paired_device_id,
+    zone_sync_payload,
+)
 from app.api.v1.routes import router as v1_router
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal, check_db, engine, init_db
@@ -27,6 +35,7 @@ from app.services.plans import effective_tier, get_plan_config
 from app.services.scheduler import run_scheduler_loop
 from app.ws.manager import (
     AUDIO_STATES,
+    SENSOR_MODES,
     WS_CLOSE_UNAUTHORIZED,
     WS_CLOSE_UNPAIRED,
     CalibrationSession,
@@ -188,9 +197,14 @@ async def _load_zone_with_clinic(db, zone_id: str, clinic_id: str | None = None)
 
 async def _handle_kiosk_heartbeat(websocket: WebSocket, device_id: str, msg: dict) -> bool:
     """Process a HEARTBEAT. Returns False if the socket must be closed (device revoked)."""
-    audio_state = msg.get("audio_state") if msg.get("audio_state") in AUDIO_STATES else None
+    raw_audio_state = msg.get("audio_state")
+    audio_state = raw_audio_state if isinstance(raw_audio_state, str) and raw_audio_state in AUDIO_STATES else None
     fft_active = msg.get("fft_active") if isinstance(msg.get("fft_active"), bool) else None
     is_playing = msg.get("is_playing") if isinstance(msg.get("is_playing"), bool) else None
+    # V-M1: optional non-audio voice-sensor telemetry relayed to DEVICE_STATUS.
+    raw_sensor_mode = msg.get("sensor_mode")
+    sensor_mode = raw_sensor_mode if isinstance(raw_sensor_mode, str) and raw_sensor_mode in SENSOR_MODES else None
+    fallback_reason = msg.get("fallback_reason") if isinstance(msg.get("fallback_reason"), str) else None
 
     zone_id: str | None = None
     clinic_id: str | None = None
@@ -207,7 +221,14 @@ async def _handle_kiosk_heartbeat(websocket: WebSocket, device_id: str, msg: dic
         await db.commit()
 
     ws_manager.bind_kiosk(device_id, clinic_id, zone_id)
-    ws_manager.update_kiosk_live(device_id, audio_state=audio_state, fft_active=fft_active, is_playing=is_playing)
+    ws_manager.update_kiosk_live(
+        device_id,
+        audio_state=audio_state,
+        fft_active=fft_active,
+        is_playing=is_playing,
+        sensor_mode=sensor_mode,
+        fallback_reason=fallback_reason,
+    )
 
     await websocket.send_json({"type": "HEARTBEAT_ACK", "server_time": datetime.now(timezone.utc).isoformat()})
 
@@ -338,23 +359,35 @@ async def _handle_kiosk_calibration_status(device_id: str, msg: dict) -> None:
             "detail": detail,
         },
     )
-    if session.mode == "dual" and stage == "measuring_leakage" and not session.probe_sent:
+    if session.mode == "dual" and stage == "measuring_leakage":
         # Mode B: the phone that confirmed room placement plays the LTASS probe — exactly once per
         # leakage round, however many 250 ms progress ticks the kiosk reports in this stage.
-        session.probe_sent = True
-        try:
-            await session.remote_ws.send_json(
-                {
-                    "type": "CALIBRATION_PLAY_PROBE",
-                    "zone_id": session.zone_id,
-                    "session_id": session.session_id,
-                    "duration_ms": CALIBRATION_PROBE_DURATION_MS,
-                }
-            )
-        except Exception:  # initiating remote vanished; its own handler cleans up
-            logger.info("Could not deliver CALIBRATION_PLAY_PROBE for zone %s", session.zone_id)
+        await _deliver_play_probe(session)
     if stage in CALIBRATION_TERMINAL_STAGES:
         ws_manager.cancel_calibration(session.zone_id, session.session_id)
+
+
+async def _deliver_play_probe(session: CalibrationSession) -> None:
+    """Send CALIBRATION_PLAY_PROBE once per leakage round to the session's (live) owner phone.
+
+    While the owner phone is in its reconnect grace window nothing is sent; the probe goes out
+    when the phone resumes (see `_adopt_or_reject`).
+    """
+    if session.probe_sent or session.in_remote_grace:
+        return
+    session.probe_sent = True
+    try:
+        await session.remote_ws.send_json(
+            {
+                "type": "CALIBRATION_PLAY_PROBE",
+                "zone_id": session.zone_id,
+                "session_id": session.session_id,
+                "duration_ms": CALIBRATION_PROBE_DURATION_MS,
+            }
+        )
+    except Exception:  # owner phone vanished; its disconnect handler starts the grace window
+        session.probe_sent = False
+        logger.info("Could not deliver CALIBRATION_PLAY_PROBE for zone %s", session.zone_id)
 
 
 async def _handle_kiosk_calibration_result(device_id: str, msg: dict) -> None:
@@ -383,9 +416,18 @@ async def _handle_kiosk_calibration_result(device_id: str, msg: dict) -> None:
         logger.exception("Could not resolve tier for calibration result")
         return
     filtered = filter_calibration_profile(dto.model_dump(mode="json"), tier)
+    if ws_manager.get_calibration(session.zone_id, session.session_id) is not session:
+        return  # cancelled/superseded while the tier lookup awaited
 
-    # The session stays alive for A/B preview & tuning until committed via PUT or cancelled.
-    ws_manager.touch_calibration(session.zone_id, session.session_id)
+    # Measuring lease ends; the draft stays alive for A/B preview & tuning (600 s) until it is
+    # committed via PUT or cancelled. The server records what it validated (hash + measurement
+    # fingerprint + draft copy for reconnect recovery).
+    ws_manager.enter_tuning(
+        session,
+        calibration_profile_hash(filtered),
+        measurement_hash=calibration_measurement_hash(filtered),
+        draft_profile=filtered,
+    )
     await ws_manager.broadcast_to_remotes(
         session.clinic_id,
         {
@@ -525,7 +567,13 @@ def _request_id(msg: dict):
 
 
 async def _remote_calibration_session(
-    websocket: WebSocket, clinic_id: str, msg: dict, request_id, require_session_id: bool = True
+    websocket: WebSocket,
+    clinic_id: str,
+    msg: dict,
+    request_id,
+    require_session_id: bool = True,
+    owner_user_id: str | None = None,
+    deliver_probe: bool = True,
 ) -> CalibrationSession | None:
     """Resolve the caller's active session or reply with COMMAND_ERROR. Never leaks other tenants'."""
     zone_id = msg.get("zone_id")
@@ -549,10 +597,48 @@ async def _remote_calibration_session(
             )
         )
         return None
+    if owner_user_id is not None and not await _adopt_or_reject(
+        websocket, session, owner_user_id, request_id, deliver_probe=deliver_probe
+    ):
+        return None
     return session
 
 
-async def _handle_calibration_start(websocket: WebSocket, clinic_id: str, msg: dict) -> None:
+async def _adopt_or_reject(
+    websocket: WebSocket,
+    session: CalibrationSession,
+    user_id: str,
+    request_id,
+    *,
+    deliver_probe: bool = True,
+) -> bool:
+    """Owner binding (C-H6): only the starting phone — or, within the Mode B / tuning grace
+    window, a reconnected phone of the same user — may drive the session. Others get 403."""
+    if session.remote_ws is websocket and not session.in_remote_grace:
+        return True
+    if (
+        session.in_remote_grace
+        and session.owner_user_id
+        and secrets.compare_digest(session.owner_user_id.encode("utf-8"), user_id.encode("utf-8"))
+    ):
+        ws_manager.adopt_remote(session, websocket)
+        if deliver_probe and session.phase == "measuring" and session.mode == "dual" and session.stage == "measuring_leakage":
+            await _deliver_play_probe(session)  # the round started while the phone was away
+        return True
+    await websocket.send_json(
+        _command_error(
+            "이 공간 보정 세션을 시작한 기기만 제어할 수 있습니다.",
+            "not_session_owner",
+            request_id,
+            session.zone_id,
+            session.session_id,
+        )
+        | {"status": 403}
+    )
+    return False
+
+
+async def _handle_calibration_start(websocket: WebSocket, clinic_id: str, user_id: str, msg: dict) -> None:
     request_id = _request_id(msg)
     zone_id = msg.get("zone_id")
     if not isinstance(zone_id, str) or not zone_id:
@@ -588,8 +674,23 @@ async def _handle_calibration_start(websocket: WebSocket, clinic_id: str, msg: d
         )
         return
 
+    allowed, retry_after = ws_manager.allow_calibration_start(zone_id)
+    if not allowed:
+        await websocket.send_json(
+            _command_error(
+                "공간 보정 시작 요청이 너무 잦습니다. 잠시 후 다시 시도해 주세요.",
+                "rate_limited",
+                request_id,
+                zone_id,
+            )
+            | {"retry_after": math.ceil(retry_after)}
+        )
+        return
+
     await ws_manager.sweep_expired_calibrations()
-    session, previous = ws_manager.start_calibration(clinic_id, zone_id, device_id, websocket, mode)
+    session, previous = ws_manager.start_calibration(
+        clinic_id, zone_id, device_id, websocket, mode, owner_user_id=user_id
+    )
     if previous is not None:
         # Always ABORT the old session on its kiosk first (even the same device), so the kiosk
         # releases the old measurement before it receives the new CALIBRATION_START.
@@ -624,9 +725,9 @@ async def _handle_calibration_start(websocket: WebSocket, clinic_id: str, msg: d
     )
 
 
-async def _handle_calibration_leakage_ready(websocket: WebSocket, clinic_id: str, msg: dict) -> None:
+async def _handle_calibration_leakage_ready(websocket: WebSocket, clinic_id: str, user_id: str, msg: dict) -> None:
     request_id = _request_id(msg)
-    session = await _remote_calibration_session(websocket, clinic_id, msg, request_id)
+    session = await _remote_calibration_session(websocket, clinic_id, msg, request_id, owner_user_id=user_id)
     if session is None:
         return
     if session.mode != "dual":
@@ -647,9 +748,8 @@ async def _handle_calibration_leakage_ready(websocket: WebSocket, clinic_id: str
             )
         )
         return
-    # The phone that confirmed placement (inside the counseling room) is the one that plays the
-    # probe — the admin may have switched phones; both belong to the same clinic.
-    session.remote_ws = websocket
+    # Only the owner phone gets here (possibly re-bound after a grace-window reconnect); it is the
+    # one inside the counseling room that plays the probe.
     # Claim the stage before awaiting so a duplicate LEAKAGE_READY is rejected; new round → new probe.
     session.stage = "measuring_leakage"
     session.probe_sent = False
@@ -671,9 +771,9 @@ async def _handle_calibration_leakage_ready(websocket: WebSocket, clinic_id: str
         )
 
 
-async def _handle_calibration_preview(websocket: WebSocket, clinic_id: str, msg: dict) -> None:
+async def _handle_calibration_preview(websocket: WebSocket, clinic_id: str, user_id: str, msg: dict) -> None:
     request_id = _request_id(msg)
-    session = await _remote_calibration_session(websocket, clinic_id, msg, request_id)
+    session = await _remote_calibration_session(websocket, clinic_id, msg, request_id, owner_user_id=user_id)
     if session is None:
         return
     profile = msg.get("profile")
@@ -716,7 +816,8 @@ async def _handle_calibration_preview(websocket: WebSocket, clinic_id: str, msg:
         )
 
 
-async def _handle_calibration_abort(websocket: WebSocket, clinic_id: str, msg: dict) -> None:
+async def _handle_calibration_abort(websocket: WebSocket, clinic_id: str, user_id: str, msg: dict) -> None:
+    # Emergency stop stays open to any admin socket of the same clinic (no owner check).
     request_id = _request_id(msg)
     session = await _remote_calibration_session(websocket, clinic_id, msg, request_id, require_session_id=False)
     if session is None:
@@ -724,24 +825,82 @@ async def _handle_calibration_abort(websocket: WebSocket, clinic_id: str, msg: d
     await ws_manager.abort_zone_calibration(session.zone_id, reason="remote_abort")
 
 
+async def _handle_calibration_resume(websocket: WebSocket, clinic_id: str, user_id: str, msg: dict) -> None:
+    """Owner phone reconnected (C-C5): re-bind the session and report where it stands."""
+    request_id = _request_id(msg)
+    session = await _remote_calibration_session(
+        websocket, clinic_id, msg, request_id, owner_user_id=user_id, deliver_probe=False
+    )
+    if session is None:
+        return
+    resumed: dict = {
+        "type": "CALIBRATION_RESUMED",
+        "request_id": request_id,
+        "zone_id": session.zone_id,
+        "session_id": session.session_id,
+        "mode": session.mode,
+        "stage": session.stage,
+        "phase": session.phase,
+    }
+    if session.phase == "tuning" and session.draft_profile is not None:
+        resumed["draft_profile"] = session.draft_profile
+    await websocket.send_json(resumed)
+    if session.phase == "measuring" and session.mode == "dual" and session.stage == "measuring_leakage":
+        await _deliver_play_probe(session)
+
+
 _CALIBRATION_REMOTE_HANDLERS = {
     "CALIBRATION_START": _handle_calibration_start,
     "CALIBRATION_LEAKAGE_READY": _handle_calibration_leakage_ready,
     "CALIBRATION_PREVIEW": _handle_calibration_preview,
     "CALIBRATION_ABORT": _handle_calibration_abort,
+    "CALIBRATION_RESUME": _handle_calibration_resume,
 }
+
+# Strong refs for in-flight grace timers (asyncio only keeps weak refs to tasks).
+_grace_timers: set[asyncio.Task] = set()
+
+
+async def _remote_grace_timer(session: CalibrationSession, delay: float) -> None:
+    await asyncio.sleep(delay)
+    # Announces with session.expire_reason ("remote_disconnected") if the owner never came back.
+    await ws_manager.sweep_expired_calibrations()
+
+
+def _schedule_grace_timer(session: CalibrationSession) -> None:
+    delay = max(0.0, session.expires_at - time.monotonic()) + 0.05
+    task = asyncio.get_running_loop().create_task(_remote_grace_timer(session, delay))
+    session.grace_task = task
+    _grace_timers.add(task)
+    task.add_done_callback(_grace_timers.discard)
+
+
+async def _authenticate_remote(token: str | None, ticket: str | None) -> tuple[str, str] | None:
+    """(user_id, clinic_id) from a one-time ws-ticket (preferred) or a legacy `?token=` JWT."""
+    if ticket:
+        return ws_manager.consume_ws_ticket(ticket)
+    if not token:
+        return None
+    payload = decode_access_token(token)
+    if not payload or not payload.get("clinic_id") or not payload.get("sub"):
+        return None
+    return str(payload["sub"]), str(payload["clinic_id"])
 
 
 @app.websocket("/ws/remote")
-async def remote_ws(websocket: WebSocket, token: str = Query(...)) -> None:
-    payload = decode_access_token(token)
-    if not payload or not payload.get("clinic_id") or not payload.get("sub"):
+async def remote_ws(
+    websocket: WebSocket,
+    token: str | None = Query(default=None),
+    ticket: str | None = Query(default=None),
+) -> None:
+    identity = await _authenticate_remote(token, ticket)
+    if identity is None:
         await _reject_ws(websocket, "invalid access token")
         return
-    clinic_id = str(payload["clinic_id"])
+    user_id, clinic_id = identity
     async with AsyncSessionLocal() as db:
         owned = (
-            await db.execute(select(Clinic.id).where(Clinic.id == clinic_id, Clinic.owner_id == str(payload["sub"])))
+            await db.execute(select(Clinic.id).where(Clinic.id == clinic_id, Clinic.owner_id == user_id))
         ).scalar_one_or_none()
     if not owned:
         await _reject_ws(websocket, "clinic access denied")
@@ -769,7 +928,7 @@ async def remote_ws(websocket: WebSocket, token: str = Query(...)) -> None:
             elif msg_type == "PING":
                 await websocket.send_json({"type": "PONG", "server_time": datetime.now(timezone.utc).isoformat()})
             elif msg_type in _CALIBRATION_REMOTE_HANDLERS:
-                await _CALIBRATION_REMOTE_HANDLERS[msg_type](websocket, clinic_id, msg)
+                await _CALIBRATION_REMOTE_HANDLERS[msg_type](websocket, clinic_id, user_id, msg)
             # Unknown message types are ignored for forward compatibility.
     except (WebSocketDisconnect, RuntimeError):
         pass
@@ -778,6 +937,10 @@ async def remote_ws(websocket: WebSocket, token: str = Query(...)) -> None:
     finally:
         ws_manager.disconnect_remote(clinic_id, websocket)
         with anyio.CancelScope(shield=True):
-            # Only sessions *this* phone started: the kiosk must release its mic immediately.
-            for session in ws_manager.cancel_calibrations_for_remote(websocket):
+            # Only sessions *this* phone owns. Mode B room placement / leakage rounds get a 15 s
+            # reconnect grace; everything else must release the kiosk mic immediately.
+            cancelled, graced = ws_manager.detach_remote(websocket)
+            for session in graced:
+                _schedule_grace_timer(session)
+            for session in cancelled:
                 await ws_manager.announce_calibration_cancelled(session, "remote_disconnected")

@@ -4,9 +4,10 @@
  *
  *   voice-capture AudioWorklet ──MessagePort (Float32Array[1024] = mic512 + ref512)──▶ this Worker
  *     pilot    → peak / RMS auto-level guard
- *     ambient  → analyzeAmbientFloor      (1/3-oct robust floor + stationarity)
+ *     ambient  → analyzeAmbientFloor      (1/3-oct robust floor + stationarity + occupancy guard)
  *     sweep    → analyzeEssRir            (dual-ESS Farina RIR, RT60, THD, GCC-PHAT delay)
- *     leakage  → analyzeLeakageProbe      (Mode B through-wall LTASS excess SNR)
+ *     leakage_ref → analyzeReferenceProbe (Mode B step B1: 1 m reference P_ref, scalars only)
+ *     leakage  → analyzeLeakageProbeDetailed (Mode B through-wall SNR; 2-stage TL when P_ref exists)
  *     SOLVE    → DspStiCalibrationSolver + PreferenceTuner (live rescoreProfile)
  *   ──▶ main thread: scalar JSON results only (< 4 KB profile). Raw PCM never leaves this thread.
  *
@@ -20,7 +21,14 @@
  */
 
 import { PreferenceTuner } from "./preferenceTuner";
-import { analyzeAmbientFloor, analyzeEssRir, analyzeLeakageProbe, buildRoomMeasurement } from "./roomAnalyzer";
+import {
+  analyzeAmbientFloor,
+  analyzeEssRir,
+  analyzeLeakageProbeDetailed,
+  analyzeProbeSnr,
+  analyzeReferenceProbe,
+  buildRoomMeasurement,
+} from "./roomAnalyzer";
 import { ANSI_S35_BAND_WEIGHTS, DspStiCalibrationSolver, rescoreProfile } from "./stiSolver";
 import {
   CAL_BAND_COUNT,
@@ -50,7 +58,7 @@ function errMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-const PHASES: readonly CalibrationCapturePhase[] = ["pilot", "ambient", "sweep", "leakage"];
+const PHASES: readonly CalibrationCapturePhase[] = ["pilot", "ambient", "sweep", "leakage_ref", "leakage"];
 
 /**
  * C1 Mode B probe-presence gate. A muted phone leaves the leakage window probe-free, which would
@@ -100,6 +108,8 @@ export class CalibrationWorkerSession {
   private ambient: AmbientFloorAnalysis | null = null;
   private ess: EssRirAnalysis | null = null;
   private leakageSnrDb: Float32Array | null = null;
+  /** Mode B step B1 reference band powers P_ref(b) (scalars; null → single-stage leakage). */
+  private leakageRefPowers: Float64Array | null = null;
   private measurement: RoomMeasurement | null = null;
   private tuner: PreferenceTuner | null = null;
 
@@ -151,15 +161,20 @@ export class CalibrationWorkerSession {
       this.fail("WORKER_FAIL", `invalid capture duration: ${String(durationSec)}`);
       return;
     }
-    if (phase === "leakage" && !this.ambient) {
-      this.fail("WORKER_FAIL", "leakage capture requires a prior ambient measurement");
+    if ((phase === "leakage" || phase === "leakage_ref") && !this.ambient) {
+      this.fail("WORKER_FAIL", `${phase} capture requires a prior ambient measurement`);
       return;
     }
     // A new capture always starts from wiped buffers and invalidates any previous solve.
     this.wipe();
     this.measurement = null;
     this.tuner = null;
-    if (phase === "ambient") this.leakageSnrDb = null; // leakage SNR is relative to the floor
+    if (phase === "ambient") {
+      // Leakage SNR and the reference powers are relative to the floor.
+      this.leakageSnrDb = null;
+      this.leakageRefPowers = null;
+    }
+    if (phase === "leakage_ref") this.leakageSnrDb = null; // a new reference precedes a new leakage
     this.phase = phase;
     this.targetSamples = Math.min(CAL_CAPTURE_MAX_SAMPLES, Math.max(1, Math.round(durationSec * CAL_SAMPLE_RATE)));
     this.filled = 0;
@@ -204,6 +219,9 @@ export class CalibrationWorkerSession {
         case "sweep":
           this.finishSweep(n);
           break;
+        case "leakage_ref":
+          this.finishLeakageRef(n);
+          break;
         case "leakage":
           this.finishLeakage(n);
           break;
@@ -224,10 +242,17 @@ export class CalibrationWorkerSession {
       if (a > peak) peak = a;
       sumSq += v * v;
     }
+    // C-C1: SNR re. the ambient floor (measured first) drives the "stop raising at ≥ 25 dB" rule.
+    const snr = this.ambient && n > 0 ? analyzeProbeSnr(this.mic.subarray(0, n), this.ambient, CAL_SAMPLE_RATE) : null;
     this.wipe();
     const ms = n > 0 ? sumSq / n : 0;
     const rmsDb = ms > 0 ? Math.max(-160, 10 * Math.log10(ms)) : -160;
-    this.emit({ type: "PILOT_RESULT", peakAbs: peak, rmsDb });
+    this.emit({
+      type: "PILOT_RESULT",
+      peakAbs: peak,
+      rmsDb,
+      ...(snr ? { snrDb: snr.overallSnrDb, minBandSnrDb: snr.minBandSnrDb } : {}),
+    });
   }
 
   private finishAmbient(n: number): void {
@@ -239,6 +264,7 @@ export class CalibrationWorkerSession {
       overallDb: amb.overallDb,
       stationarityStdDb: amb.stationarityStdDb,
       isSteady: amb.isSteady,
+      speechDetected: amb.speechDetected,
     });
   }
 
@@ -282,6 +308,25 @@ export class CalibrationWorkerSession {
     });
   }
 
+  private finishLeakageRef(n: number): void {
+    const ambient = this.ambient;
+    if (!ambient) {
+      this.wipe();
+      this.fail("WORKER_FAIL", "reference analysis requires a prior ambient measurement");
+      return;
+    }
+    if (this.rejectClipped(n, "reference")) {
+      this.leakageRefPowers = null;
+      return;
+    }
+    const r = analyzeReferenceProbe(this.mic.subarray(0, n), ambient, CAL_SAMPLE_RATE);
+    this.wipe();
+    this.leakageRefPowers = r.validBands > 0 ? Float64Array.from(r.bandPowers) : null;
+    let maxRefSnrDb = -20;
+    for (const v of r.refSnrDb) if (v > maxRefSnrDb) maxRefSnrDb = v;
+    this.emit({ type: "LEAKAGE_REF_RESULT", validBands: r.validBands, maxRefSnrDb });
+  }
+
   private finishLeakage(n: number): void {
     const ambient = this.ambient;
     if (!ambient) {
@@ -293,17 +338,26 @@ export class CalibrationWorkerSession {
       this.leakageSnrDb = null;
       return;
     }
-    const snr = analyzeLeakageProbe(this.mic.subarray(0, n), ambient, CAL_SAMPLE_RATE);
+    const refPowers = this.leakageRefPowers;
+    const a = analyzeLeakageProbeDetailed(
+      this.mic.subarray(0, n),
+      ambient,
+      CAL_SAMPLE_RATE,
+      refPowers ? { refBandPowers: refPowers } : null
+    );
     this.wipe();
-    const ok = snr.length === CAL_BAND_COUNT && snr.every((v) => Number.isFinite(v));
-    const det = ok ? leakageDetectionStats(snr) : { maxBandSnrDb: -20, probeDetected: false };
+    const finite = (x: Float32Array) => x.length === CAL_BAND_COUNT && x.every((v) => Number.isFinite(v));
+    const ok = finite(a.snrDb) && finite(a.singleStageSnrDb);
+    // Probe presence is judged on the phone's raw excess over the floor (independent of TL).
+    const det = ok ? leakageDetectionStats(a.singleStageSnrDb) : { maxBandSnrDb: -20, probeDetected: false };
     // A probe-free window must never feed the solver (it would read as a perfectly insulated room).
-    this.leakageSnrDb = ok && det.probeDetected ? Float32Array.from(snr) : null;
+    this.leakageSnrDb = ok && det.probeDetected ? Float32Array.from(a.snrDb) : null;
     this.emit({
       type: "LEAKAGE_RESULT",
       hasLeakageData: ok,
       probeDetected: det.probeDetected,
       maxBandSnrDb: det.maxBandSnrDb,
+      twoStage: a.twoStage,
     });
   }
 
@@ -399,6 +453,7 @@ export class CalibrationWorkerSession {
     this.ambient = null;
     this.ess = null;
     this.leakageSnrDb = null;
+    this.leakageRefPowers = null;
     this.measurement = null;
     this.tuner = null;
   }

@@ -228,12 +228,15 @@ export function hasBassRollOff(roomResponseRelDb: ArrayLike<number>): boolean {
   return bassRollOffDb(roomResponseRelDb) < -10.0;
 }
 
+/** Single unified distortion threshold (%): classification, derating and tip all switch here. */
+export const THD_LIMIT_PERCENT = 5.0;
+
 /**
  * Distortion volume cap applied to EVERY class once THD > 5%: 80 at 5%, −2 per extra %, ≥ 72.
  * (A full-bass speaker at 5.5% THD still gets ≤ 80.)
  */
 function thdVolumeCap(thd: number): number {
-  return thd > 5.0 ? Math.round(clamp(80 - 2 * (thd - 5), 72, 80)) : 100;
+  return thd > THD_LIMIT_PERCENT ? Math.round(clamp(80 - 2 * (thd - THD_LIMIT_PERCENT), 72, 80)) : 100;
 }
 
 export interface SpeakerClassification {
@@ -241,9 +244,9 @@ export interface SpeakerClassification {
   safeMaxVolume: number;
   /** min(H_rel(160), H_rel(200)) < −10dB. */
   bassRollOff: boolean;
-  /** THD > 6% (§4.2). */
+  /** THD > 5% (§4.2, single unified threshold). */
   highThd: boolean;
-  /** THD > 5% (volume derated, tip emitted). */
+  /** THD > 5% (volume derated, tip emitted) — identical to `highThd` since the 5% unification. */
   moderateThd: boolean;
 }
 
@@ -256,12 +259,13 @@ export function classifySpeaker(
   const h200 = finiteOr(roomResponseRelDb[IDX_200], 0);
   const thd = Math.max(0, finiteOr(thdPercent, 0));
   const bassRollOff = hasBassRollOff(roomResponseRelDb);
-  const highThd = thd > 6.0;
-  const moderateThd = thd > 5.0;
+  const highThd = thd > THD_LIMIT_PERCENT;
+  const moderateThd = highThd;
   const flags = { bassRollOff, highThd, moderateThd };
   const thdCap = thdVolumeCap(thd);
   if (bassRollOff || highThd) {
-    const v = Math.round(clamp(80 - 2 * Math.max(0, thd - 6), 72, 80));
+    // Same 5% knee as thdVolumeCap (80 at 5%, −2 per extra %, ≥ 72): one monotone derating curve.
+    const v = Math.round(clamp(80 - 2 * Math.max(0, thd - THD_LIMIT_PERCENT), 72, 80));
     return { speakerClass: "small_portable", safeMaxVolume: Math.min(v, thdCap), ...flags };
   }
   if (finiteOr(delayMs, 0) >= 75 || h200 < -6) {
@@ -301,10 +305,14 @@ function smoothedResponse(rel: ArrayLike<number>): Float64Array {
   return out;
 }
 
-/** Deepest H_rel (dB) among the analysis bands within ±NULL_GUARD_OCT octaves of `freq`. */
-export function nearestNullDb(roomResponseRelDb: ArrayLike<number>, freq: number): number {
+/**
+ * Deepest H_rel (dB) among the analysis bands within ±NULL_GUARD_OCT octaves of `freq`
+ * (optionally ignoring bands below `minBandHz`, e.g. the speaker's own low-end roll-off).
+ */
+export function nearestNullDb(roomResponseRelDb: ArrayLike<number>, freq: number, minBandHz = 0): number {
   let minH = Infinity;
   for (let b = 0; b < BAND_COUNT; b++) {
+    if (CAL_BAND_FREQS[b] < minBandHz) continue;
     if (Math.abs(Math.log2(CAL_BAND_FREQS[b] / freq)) <= NULL_GUARD_OCT + 1e-9) {
       minH = Math.min(minH, finiteOr(roomResponseRelDb[b], 0));
     }
@@ -314,6 +322,22 @@ export function nearestNullDb(roomResponseRelDb: ArrayLike<number>, freq: number
 
 function isSmallSpeaker(speakerClass: SpeakerClass, roomResponseRelDb: ArrayLike<number>): boolean {
   return speakerClass === "small_portable" || hasBassRollOff(roomResponseRelDb);
+}
+
+/** Low-end protection taper: full +3.5 dB lift allowed down to this roll-off (dB)… */
+export const LOW_END_TAPER_START_DB = -6.0;
+/** …linearly reduced to 0 dB at this roll-off (= the small-speaker boundary, so no −10 dB cliff). */
+export const LOW_END_TAPER_END_DB = -10.0;
+
+/**
+ * Continuous 200 Hz boost ceiling (§4.4 step 1, P1): roll-off r = min(H_rel(160), H_rel(200)) — the
+ * same metric that defines `hasBassRollOff` — maps r ≥ −6 → +3.5 dB, r ∈ [−6, −10] → linear
+ * 3.5 → 0 dB, r ≤ −10 → 0 dB. Replaces the former −9.9 dB → +1.0 / −10.1 dB → 0 step.
+ */
+export function lowEndBoostCapDb(roomResponseRelDb: ArrayLike<number>): number {
+  const r = bassRollOffDb(roomResponseRelDb);
+  const t = clamp((r - LOW_END_TAPER_END_DB) / (LOW_END_TAPER_START_DB - LOW_END_TAPER_END_DB), 0, 1);
+  return CAL_BOUNDS.eqGainMax * t;
 }
 
 /** Cut-first asymmetric 6-band EQ (§4.4 step 1). */
@@ -331,8 +355,21 @@ export function computeRoomEqBands(roomResponseRelDb: ArrayLike<number>, speaker
     // Dips: take the shallower of raw vs smoothed (narrow standing-wave nulls are not boosted).
     const delta = peak > 0 ? peak : Math.max(raw, sampleResponse(smooth, freq));
     let g = delta > 0 ? Math.max(CAL_BOUNDS.eqGainMin, -0.8 * delta) : Math.min(CAL_BOUNDS.eqGainMax, -0.45 * delta);
-    // A band next to a deep standing-wave null only gets a token lift (the null cannot be filled).
-    if (nearestNullDb(roomResponseRelDb, freq) < NULL_DEPTH_DB) g = Math.min(g, NULL_PROXIMITY_BOOST_MAX_DB);
+    if (freq === 200) {
+      // The speaker's own monotonic roll-off (160/200 Hz) is governed by the continuous low-end
+      // taper; genuine standing-wave nulls (from 250 Hz up, or a sharp 200 Hz dip ≥ 3 dB below
+      // 160 Hz) keep the hard anti-null cap.
+      g = Math.min(g, lowEndBoostCapDb(roomResponseRelDb));
+      const h160 = finiteOr(roomResponseRelDb[IDX_160], 0);
+      const h200 = finiteOr(roomResponseRelDb[IDX_200], 0);
+      const is200Null = h200 < NULL_DEPTH_DB && h200 < h160 - 3.0;
+      if (is200Null || nearestNullDb(roomResponseRelDb, freq, 250) < NULL_DEPTH_DB) {
+        g = Math.min(g, NULL_PROXIMITY_BOOST_MAX_DB);
+      }
+    } else if (nearestNullDb(roomResponseRelDb, freq) < NULL_DEPTH_DB) {
+      // A band next to a deep standing-wave null only gets a token lift (the null cannot be filled).
+      g = Math.min(g, NULL_PROXIMITY_BOOST_MAX_DB);
+    }
     if (small && freq === 200) g = Math.min(g, 0);
     if (small && freq === 360) g = Math.min(g, CAL_BOUNDS.smallSpeaker360Max);
     if (freq === 3200) g = Math.min(g, CAL_BOUNDS.eqHarshMax);
@@ -1718,7 +1755,7 @@ export function buildTips(m: RoomMeasurement, profile: RoomCalibrationProfile): 
   if (m.ambientIsSteady === false) tips.push("ambient_noise_unsteady");
   // Wall placement only helps a speaker that actually lacks bass (not a THD-only verdict).
   if (m.roomResponseRelDb && hasBassRollOff(m.roomResponseRelDb)) tips.push("small_speaker_wall_placement");
-  if (d.thd_percent > 5.0) tips.push("speaker_distortion_volume_capped");
+  if (d.thd_percent > THD_LIMIT_PERCENT) tips.push("speaker_distortion_volume_capped");
   if (d.room_rt60_sec > 0.85) tips.push("high_reverb_piano_tamed");
   if (d.is_bluetooth) tips.push("bluetooth_delay_detected");
   return tips.slice(0, 3);

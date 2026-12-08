@@ -12,7 +12,7 @@ ThemeOverride = Literal["auto", "light", "dark"]
 PlanTier = Literal["trial", "solo", "clinic"]
 EffectiveTierLiteral = Literal["trial", "solo", "clinic", "expired"]
 BillingCycle = Literal["monthly", "yearly"]
-KioskAudioState = Literal["running", "locked", "suspended", "unknown"]
+KioskAudioState = Literal["running", "locked", "suspended", "degraded", "unknown"]
 
 _START_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 DayOfWeek = Annotated[int, Field(strict=True, ge=0, le=7)]
@@ -58,6 +58,13 @@ class AuthResponse(BaseModel):
     clinic_id: str
     clinic_name: str
     plan_tier: str
+
+
+class WsTicketResponse(BaseModel):
+    """One-time (single use, short-lived) WebSocket handshake ticket — keeps the JWT out of URLs."""
+
+    ticket: str
+    expires_in: int
 
 
 class ClinicOut(BaseModel):

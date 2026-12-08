@@ -5,6 +5,8 @@ clinic is not entitled to (FFT, schedules, custom branding) are stripped/ignored
 """
 
 import copy
+import hashlib
+import json
 from datetime import timedelta
 
 from sqlalchemy import select
@@ -77,6 +79,41 @@ def filter_calibration_profile(profile: dict | None, tier: str | None) -> dict |
         diagnostics.update(_DUAL_ONLY_DIAGNOSTICS)
         diagnostics["tips"] = []
     return filtered
+
+
+def canonical_profile_json(profile: dict | None) -> str:
+    """Deterministic JSON for profile comparison/hashing (key order & whitespace independent)."""
+    return json.dumps(profile, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def calibration_profile_hash(profile: dict | None) -> str:
+    return hashlib.sha256(canonical_profile_json(profile).encode("utf-8")).hexdigest()
+
+
+_IMMUTABLE_DIAGNOSTIC_KEYS = (
+    "room_rt60_sec",
+    "delay_ms",
+    "is_bluetooth",
+    "thd_percent",
+    "safe_max_volume",
+    "speaker_class",
+    "leakage_type",
+    "estimated_sti_before",
+)
+
+
+def calibration_measurement_hash(profile: dict | None) -> str:
+    """Hash of the immutable measured fields (everything PreferenceTuner is NOT allowed to alter)."""
+    if not isinstance(profile, dict):
+        return calibration_profile_hash(None)
+    diag = profile.get("diagnostics") if isinstance(profile.get("diagnostics"), dict) else {}
+    fingerprint = {
+        "mode": profile.get("mode"),
+        "solver_id": profile.get("solver_id"),
+        "calibrated_at": profile.get("calibrated_at"),
+        "diagnostics": {k: diag.get(k) for k in _IMMUTABLE_DIAGNOSTIC_KEYS},
+    }
+    return hashlib.sha256(canonical_profile_json(fingerprint).encode("utf-8")).hexdigest()
 
 
 def visible_schedules(zone: Zone, tier: str | None = None) -> list[ScheduleOut]:

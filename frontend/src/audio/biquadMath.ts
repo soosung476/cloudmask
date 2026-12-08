@@ -534,8 +534,11 @@ export function computeRoomEqNormTrim(
 export const ROOM_EQ_FREQS = [200, 360, 650, 1150, 2000, 3200] as const;
 /** 6-band room-correction peaking EQ linear Qs (must match CAL_EQ_QS). */
 export const ROOM_EQ_QS = [1.0, 1.2, 1.2, 1.3, 1.3, 1.1] as const;
-/** Upper bound of the speaker→mic acoustic delay hint accepted by the echo suppressor (ms). */
-export const DELAY_HINT_MAX_MS = 300;
+/**
+ * Upper bound of the speaker→mic acoustic delay hint accepted by the echo suppressor (ms).
+ * 0–500 ms search window shared by both design docs (covers 420 ms Bluetooth paths).
+ */
+export const DELAY_HINT_MAX_MS = 500;
 /** Bounds of the room-EQ loudness-normalising trim: [−6, +4] dB (linear). */
 export const ROOM_NORM_TRIM_MIN = Math.pow(10, -6 / 20);
 export const ROOM_NORM_TRIM_MAX = Math.pow(10, 4 / 20);

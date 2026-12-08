@@ -3,6 +3,10 @@
  *
  *  - Farina exponential sine sweep (ESS) 100Hz → 6kHz, 3.0s, 150ms cosine fades, played twice
  *    with a 1.2s reverb-tail gap (8.4s total), plus its −6dB/oct amplitude-tapered inverse.
+ *    Hearing / driver safety (C-C1): the sweep amplitude is smoothly tapered below 200Hz (−12dB at
+ *    100Hz, raised cosine in log-frequency) to avoid small-driver over-excursion; the inverse
+ *    filter carries the exact reciprocal (1/g²) so the deconvolved linear response H_rel is
+ *    unchanged.
  *  - Non-verbal LTASS speech-spectrum probe (ANSI S3.5 spectrum synthesised exactly in the
  *    frequency domain with seeded random phases + 4Hz syllable envelope).
  * ===================================================================================== */
@@ -18,6 +22,10 @@ export interface EssOptions {
   fadeSec: number;
   amplitude: number;
   silenceGapSec: number;
+  /** Low-end taper corner (Hz): full amplitude at/above it. ≤ 0 disables the taper. */
+  lowTaperHz: number;
+  /** Attenuation (dB, ≥ 0) reached one octave below `lowTaperHz`. 0 disables the taper. */
+  lowTaperDb: number;
 }
 
 export const ESS_DEFAULT_OPTIONS: Readonly<EssOptions> = Object.freeze({
@@ -28,10 +36,31 @@ export const ESS_DEFAULT_OPTIONS: Readonly<EssOptions> = Object.freeze({
   fadeSec: 0.15,
   amplitude: 0.25,
   silenceGapSec: 1.2,
+  lowTaperHz: 200,
+  lowTaperDb: 12,
 });
 
 function resolveEss(opts?: Partial<EssOptions>): EssOptions {
   return { ...ESS_DEFAULT_OPTIONS, ...(opts ?? {}) };
+}
+
+/**
+ * Linear low-end taper gain at instantaneous sweep frequency f: 1 at f ≥ fc, 10^(−dB/20) at
+ * f ≤ fc/2, raised cosine in log2(f) in between (smooth, so the stationary-phase mapping between
+ * sweep time and frequency — and hence the inverse-filter compensation — stays exact).
+ */
+export function essLowTaperGain(f: number, o: Pick<EssOptions, "lowTaperHz" | "lowTaperDb">): number {
+  const fc = o.lowTaperHz;
+  const db = o.lowTaperDb;
+  if (!(Number.isFinite(fc) && fc > 0 && Number.isFinite(db) && db > 0) || !(f < fc)) return 1;
+  const x = f <= fc / 2 ? 0 : Math.log2(f / (fc / 2)); // 0 at fc/2 … 1 at fc
+  const att = db * 0.5 * (1 + Math.cos(Math.PI * x)); // db at fc/2 → 0 at fc
+  return Math.pow(10, -att / 20);
+}
+
+/** Instantaneous ESS frequency at sample i: f1·e^{(i/sr)·L/T}. */
+function essInstFreq(i: number, sr: number, f1: number, L: number, T: number): number {
+  return f1 * Math.exp(((i / sr) * L) / T);
 }
 
 /** Farina ESS: s(t) = w(t)·A·sin(ω1·T/L·(e^{tL/T} − 1)), L = ln(f2/f1), Tukey cosine fades. */
@@ -61,7 +90,8 @@ export function generateEssSweep(opts?: Partial<EssOptions>): Float32Array {
       if (i < fadeN) w = 0.5 - 0.5 * Math.cos((Math.PI * i) / fadeN);
       else if (i >= n - fadeN) w = 0.5 - 0.5 * Math.cos((Math.PI * (n - 1 - i)) / fadeN);
     }
-    out[i] = w * o.amplitude * Math.sin(k * (Math.exp((t * L) / T) - 1));
+    const taper = essLowTaperGain(essInstFreq(i, sr, o.f1, L, T), o);
+    out[i] = w * taper * o.amplitude * Math.sin(k * (Math.exp((t * L) / T) - 1));
   }
   return out;
 }
@@ -90,6 +120,8 @@ function dftMagSq(x: Float32Array, f: number, sr: number): number {
  * time; the reversed sweep runs f2 → f1, so amplitude ∝ instantaneous f, i.e. it decays
  * 6dB/oct and cancels the ESS pink |S(f)|² ∝ 1/f). Scaled so |S(f)·S⁻¹(f)| averages 0dB over
  * the 160Hz–4kHz analysis bands (deconvolved h1 of a wire ≈ flat band-limited unit impulse).
+ * The low-end taper g(f) of the sweep appears squared in S·S⁻¹, so the inverse is divided by
+ * g(f)² at the matching (time-reversed) instantaneous frequency → flat linear response.
  */
 export function generateEssInverseFilter(sweep: Float32Array, opts?: Partial<EssOptions>): Float32Array {
   const o = resolveEss(opts);
@@ -100,7 +132,8 @@ export function generateEssInverseFilter(sweep: Float32Array, opts?: Partial<Ess
   const inv = new Float32Array(n);
   for (let i = 0; i < n; i++) {
     const t = i / sr;
-    inv[i] = sweep[n - 1 - i] * Math.exp((-t * L) / T);
+    const g = essLowTaperGain(essInstFreq(n - 1 - i, sr, o.f1, L, T), o);
+    inv[i] = (sweep[n - 1 - i] * Math.exp((-t * L) / T)) / (g * g);
   }
   let acc = 0;
   let cnt = 0;

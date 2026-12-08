@@ -110,13 +110,14 @@ const KEEP_DRAFT_REASONS: ReadonlySet<string> = new Set([
   "kiosk_cancelled",
 ]);
 
-const FEEDBACK_ORDER: readonly PreferenceFeedback[] = [
-  "perfect",
-  "speech_audible",
-  "boomy",
-  "harsh",
-  "piano_calmer",
-  "piano_clearer",
+/**
+ * Bidirectional A/B tuning (Wave 1 PreferenceTuner): each row is an opposing pair so staff can
+ * nudge either way ("speech still audible" ↔ "softer masking", calmer ↔ clearer piano, …).
+ */
+const FEEDBACK_PAIRS: readonly (readonly [PreferenceFeedback, PreferenceFeedback])[] = [
+  ["speech_audible", "masking_softer"],
+  ["piano_calmer", "piano_clearer"],
+  ["boomy", "harsh"],
 ];
 
 const DEFAULT_MAX_ROUNDS = 3;
@@ -1458,22 +1459,31 @@ function TuningPanel({
       {!tuningDone && (
         <>
           <p className="mt-4 text-xs text-[var(--ink-muted)]">{cal.tuningHint}</p>
-          <div className="mt-3 flex flex-wrap gap-2">
-            {FEEDBACK_ORDER.map((fb) => (
-              <button
-                key={fb}
-                type="button"
-                data-feedback={fb}
-                disabled={!sessionLive || tuningBusy}
-                onClick={() => onFeedback(fb)}
-                className={`inline-flex min-h-11 cursor-pointer items-center rounded-full border px-3.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8 ${
-                  fb === "perfect"
-                    ? "border-[#2E7D5B]/40 bg-[#2E7D5B]/10 text-[#2E7D5B] hover:bg-[#2E7D5B]/15"
-                    : "border-[var(--border-hairline)] bg-[#F6F4EF] text-[var(--ink-primary)] hover:bg-[#ECE8DF]"
-                }`}
-              >
-                {cal.feedback[fb]}
-              </button>
+          <div className="mt-3 space-y-2">
+            <button
+              type="button"
+              data-feedback="perfect"
+              disabled={!sessionLive || tuningBusy}
+              onClick={() => onFeedback("perfect")}
+              className="inline-flex min-h-11 w-full cursor-pointer items-center justify-center rounded-full border border-[#2E7D5B]/40 bg-[#2E7D5B]/10 px-3.5 text-xs font-medium text-[#2E7D5B] transition hover:bg-[#2E7D5B]/15 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8"
+            >
+              {cal.feedback.perfect}
+            </button>
+            {FEEDBACK_PAIRS.map(([left, right]) => (
+              <div key={`${left}-${right}`} role="group" className="grid grid-cols-2 gap-2">
+                {[left, right].map((fb) => (
+                  <button
+                    key={fb}
+                    type="button"
+                    data-feedback={fb}
+                    disabled={!sessionLive || tuningBusy}
+                    onClick={() => onFeedback(fb)}
+                    className="inline-flex min-h-11 cursor-pointer items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[#F6F4EF] px-3.5 text-center text-xs font-medium text-[var(--ink-primary)] transition hover:bg-[#ECE8DF] disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8"
+                  >
+                    {cal.feedback[fb]}
+                  </button>
+                ))}
+              </div>
             ))}
           </div>
         </>

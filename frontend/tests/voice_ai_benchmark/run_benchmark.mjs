@@ -1,6 +1,12 @@
 #!/usr/bin/env node
 /**
- * CloudMask local voice-AI synthetic benchmark (docs/LOCAL_VOICE_AI_DESIGN.md §8.1, T1–T6).
+ * CloudMask local voice-AI synthetic benchmark (docs/LOCAL_VOICE_AI_DESIGN.md §8.1).
+ *
+ *   T1–T6  open-loop self-runaway / detection / distractor / volume-step scenarios
+ *   T7     CLOSED LOOP boost → masker → room → mic: silence, speech-then-silence, echo-path change
+ *   T8     420 ms Bluetooth delay (0–500 ms GCC-PHAT range): delay tracking, hint, detection
+ *   T9     BoostController units: hangover without floor, boostCap, stuck-boost safety reset
+ *   T10    "ai-degraded" (NLMS bypass + 2 dB cap)
  *
  * Runs the REAL production pipeline — `VoiceAiPipeline` from voice-ai.worker.ts
  * (EchoSuppressor → Gate 0 → SileroVadDetector(silero_vad_v5.onnx, onnxruntime-web WASM) →
@@ -43,7 +49,9 @@ const FRONTEND = path.resolve(HERE, "..", "..");
 const VOICE_SRC = path.join(FRONTEND, "src", "audio", "voice");
 const BUILD_DIR = path.join(FRONTEND, "node_modules", ".cache", "voice_ai_benchmark");
 const MODEL_PATH = path.join(FRONTEND, "public", "ml", "silero_vad_v5.onnx");
-const WASM_PATH = path.join(FRONTEND, "public", "ml", "ort", "ort-wasm-simd-threaded.wasm");
+/** Versioned ORT runtime (npm run sync:ml) — the same file the browser loads from /ml/ort/1.31.1/. */
+const ORT_VERSION = "1.31.1";
+const WASM_PATH = path.join(FRONTEND, "public", "ml", "ort", ORT_VERSION, "ort-wasm-simd-threaded.wasm");
 const SPEECH_MP3 = path.join(FRONTEND, "public", "audio", "demo", "counseling_speech.mp3");
 
 const FRAME = 512;
@@ -129,12 +137,21 @@ async function loadModules(entry) {
 /**
  * Feed (mic, ref) through a fresh VoiceAiPipeline.
  * hooks.beforeFrame(i, pipeline) runs before frame i (e.g. notifyVolumeChange).
+ * hooks.pipeline: VoiceAiPipelineOptions (delay hint, degraded mode, boost cap).
+ * hooks.loop: CLOSED LOOP — `mic`/`ref` are then the 0 dB-boost base signals: { echo, rest,
+ *   delayMs, gainPerDb }. Every frame the speaker output (ref) is scaled by the controller's
+ *   current boost and the acoustic echo of each sample by the boost that was playing when that
+ *   sample left the speaker (delayMs earlier): boost → masker → room → mic → boost.
  */
 async function runPipeline(mic, ref, hooks = {}) {
   const detector = new SileroVadDetector();
   await detector.init({ modelUrl: "/ml/silero_vad_v5.onnx", modelBytes, wasmBinary });
-  const pipe = new mod.VoiceAiPipeline(detector);
+  const pipe = new mod.VoiceAiPipeline(detector, hooks.pipeline);
+  const loop = hooks.loop;
   const nFrames = Math.floor(Math.min(mic.length, ref.length) / FRAME);
+  const frameGain = loop ? new Float32Array(nFrames) : null;
+  const loopDelay = loop ? Math.round((loop.delayMs / 1000) * SR) : 0;
+  let lastBoost = 0;
   const tr = {
     n: nFrames,
     boost: new Float32Array(nFrames),
@@ -144,14 +161,29 @@ async function runPipeline(mic, ref, hooks = {}) {
     calibrating: new Uint8Array(nFrames),
     active: new Uint8Array(nFrames), // SPEAKING | HANGOVER
     inferred: new Uint8Array(nFrames),
+    coh: new Float32Array(nFrames),
+    erle: new Float32Array(nFrames),
   };
   const m = new Float32Array(FRAME);
   const r = new Float32Array(FRAME);
   for (let i = 0; i < nFrames; i++) {
     hooks.beforeFrame?.(i, pipe);
-    m.set(mic.subarray(i * FRAME, (i + 1) * FRAME));
-    r.set(ref.subarray(i * FRAME, (i + 1) * FRAME));
+    if (loop) {
+      const g = Math.pow(10, (lastBoost * (loop.gainPerDb ?? 1)) / 20);
+      frameGain[i] = g;
+      for (let n = 0; n < FRAME; n++) {
+        const t = i * FRAME + n;
+        const src = Math.floor((t - loopDelay) / FRAME);
+        const ge = src >= 0 ? frameGain[src] : 1;
+        r[n] = ref[t] * g;
+        m[n] = loop.echo[t] * ge + loop.rest[t];
+      }
+    } else {
+      m.set(mic.subarray(i * FRAME, (i + 1) * FRAME));
+      r.set(ref.subarray(i * FRAME, (i + 1) * FRAME));
+    }
     const res = await pipe.processFrame(m, r);
+    lastBoost = res.boostDb;
     tr.boost[i] = res.boostDb;
     tr.prob[i] = res.speechProb;
     tr.excess[i] = res.excessDb;
@@ -159,6 +191,8 @@ async function runPipeline(mic, ref, hooks = {}) {
     tr.calibrating[i] = res.calibrating ? 1 : 0;
     tr.active[i] = res.state !== "IDLE" ? 1 : 0;
     tr.inferred[i] = res.inferred ? 1 : 0;
+    tr.coh[i] = res.echoCoherence;
+    tr.erle[i] = res.erleDb;
     if (res.inferred) inferTimes.push(res.inferMs);
     procTimes.push(res.procMs);
   }
@@ -214,6 +248,11 @@ const maxOf = (a, from = 0, to = a.length) => {
   for (let i = from; i < to; i++) if (a[i] > m) m = a[i];
   return m;
 };
+const meanOf = (a, from = 0, to = a.length) => {
+  let s = 0;
+  for (let i = from; i < to; i++) s += a[i];
+  return to > from ? s / (to - from) : 0;
+};
 const firstNonCal = (tr) => {
   let i = 0;
   while (i < tr.n && tr.calibrating[i]) i++;
@@ -260,7 +299,10 @@ async function T1() {
     const mx = maxOf(tr.boost);
     const act = tr.active.reduce((a, b) => a + b, 0);
     worst = Math.max(worst, mx);
-    parts.push(`${mode}: max ${f2(mx)} dB, active ${act}f, delay ${f2(tr.delayMs[tr.n - 1])} ms${activeSegments(tr)}`);
+    parts.push(
+      `${mode}: max ${f2(mx)} dB, active ${act}f, delay ${f2(tr.delayMs[tr.n - 1])} ms, ERLE ${f2(tr.erle[tr.n - 1])} dB, ` +
+        `γ² ${f2(meanOf(tr.coh, firstNonCal(tr)))}${activeSegments(tr)}`
+    );
   }
   record("T1", "self-runaway, wired 20 ms, 4 modes × 60 s", worst <= 0.2, `max boostDb ${worst.toFixed(3)} dB (≤ 0.2)`, parts.join(" | "));
 }
@@ -289,8 +331,8 @@ async function T2() {
   );
 }
 
-/** Speech-in-self-output scene shared by T3/T4. */
-async function speechScene(speech, talkerFx, snrDb, mode, seed, echoOpts) {
+/** Speech-in-self-output scene shared by T3/T4/T8/T10. */
+async function speechScene(speech, talkerFx, snrDb, mode, seed, echoOpts, hooks = {}) {
   const lead = 6; // s of masker-only before the dialogue (calibration + floor)
   const tail = 4;
   const seconds = lead + speech.length / SR + tail;
@@ -301,25 +343,39 @@ async function speechScene(speech, talkerFx, snrDb, mode, seed, echoOpts) {
   const gain = Math.sqrt((meanSquare(echo) * Math.pow(10, snrDb / 10)) / activeMs(talker));
   for (let i = 0; i < placed.length; i++) placed[i] *= gain;
   mixInto(mic, placed);
-  const tr = await runPipeline(mic, ref);
+  const tr = await runPipeline(mic, ref, hooks);
   const truth = speechFrames(placed, tr.n);
   let tp = 0;
   let pos = 0;
   let fp = 0;
   let neg = 0;
   let vadHit = 0;
+  let cohS = 0;
+  let cohN = 0;
   const s = firstNonCal(tr);
   for (let i = s; i < tr.n; i++) {
     if (truth[i]) {
       pos++;
       tp += tr.active[i];
       vadHit += tr.prob[i] >= 0.42 ? 1 : 0;
+      cohS += tr.coh[i];
     } else {
       neg++;
       fp += tr.active[i];
+      cohN += tr.coh[i];
     }
   }
-  return { tr, tpr: tp / pos, vadTpr: vadHit / pos, peak: maxOf(tr.boost), pos, fpNonSpeech: fp / Math.max(1, neg) };
+  return {
+    tr,
+    tpr: tp / pos,
+    vadTpr: vadHit / pos,
+    peak: maxOf(tr.boost),
+    pos,
+    fpNonSpeech: fp / Math.max(1, neg),
+    cohSpeech: cohS / Math.max(1, pos),
+    cohNoSpeech: cohN / Math.max(1, neg),
+    erle: tr.erle[tr.n - 1],
+  };
 }
 
 async function T3(speech) {
@@ -334,7 +390,7 @@ async function T3(speech) {
     const r = await speechScene(speech, wallTransmit, 3, mode, 300 + k, eo);
     minTpr = Math.min(minTpr, r.tpr);
     minPeak = Math.min(minPeak, r.peak);
-    parts.push(`${label}/${mode}: TPR ${pct(r.tpr)} (raw VAD ${pct(r.vadTpr)}, ${r.pos} speech frames), peak ${f2(r.peak)} dB`);
+    parts.push(`${label}/${mode}: TPR ${pct(r.tpr)} (raw VAD ${pct(r.vadTpr)}, ${r.pos} speech frames), peak ${f2(r.peak)} dB, γ² speech/none ${f2(r.cohSpeech)}/${f2(r.cohNoSpeech)}, ERLE ${f2(r.erle)} dB`);
   }
   record(
     "T3",
@@ -357,7 +413,7 @@ async function T4(speech) {
     const r = await speechScene(speech, nearbyTalker, 6, mode, 400 + k, eo);
     minTpr = Math.min(minTpr, r.tpr);
     minPeak = Math.min(minPeak, r.peak);
-    parts.push(`${label}/${mode}: TPR ${pct(r.tpr)} (raw VAD ${pct(r.vadTpr)}, ${r.pos} speech frames), peak ${f2(r.peak)} dB`);
+    parts.push(`${label}/${mode}: TPR ${pct(r.tpr)} (raw VAD ${pct(r.vadTpr)}, ${r.pos} speech frames), peak ${f2(r.peak)} dB, γ² speech/none ${f2(r.cohSpeech)}/${f2(r.cohNoSpeech)}, ERLE ${f2(r.erle)} dB`);
   }
   record(
     "T4",
@@ -461,6 +517,215 @@ async function T6() {
   );
 }
 
+
+// ---------------------------------------------------------------------------
+// T7 — closed loop (boost → masker → room → mic)
+// ---------------------------------------------------------------------------
+
+/**
+ * Base (0 dB boost) closed-loop scene. `pathChangeAt` (s) swaps the acoustic echo path mid-run
+ * (speaker moved: +6 dB coupling, +6 ms delay, different reflections) WITHOUT any notification.
+ */
+function loopScene(mode, seconds, seed, { delayMs, jitterMs = 0, pathChangeAt = null }) {
+  const ref = makeReference(mode, seconds, seed, MASKER_DB);
+  const echo = roomEcho(ref, { delayMs, jitterMs, gainDb: ECHO_GAIN_DB, seed: seed + 11 });
+  if (pathChangeAt !== null) {
+    const echoB = roomEcho(ref, { delayMs: delayMs + 6, jitterMs, gainDb: ECHO_GAIN_DB + 6, wetDb: -6, seed: seed + 97 });
+    const at = Math.round(pathChangeAt * SR);
+    const xf = Math.round(0.05 * SR);
+    for (let i = at; i < echo.length; i++) {
+      const w = Math.min(1, (i - at) / xf);
+      echo[i] = (1 - w) * echo[i] + w * echoB[i];
+    }
+  }
+  const rest = backgroundNoise(ref.length, seed + 23, BG_DB);
+  return { ref, echo, rest };
+}
+
+async function T7(speech) {
+  const parts = [];
+  let worstSilent = 0;
+  let pass = true;
+  // (a) No talker: the boost must never start feeding on its own output.
+  const silentVariants = [
+    ["cloud", { delayMs: 20 }, "wired", 0.2],
+    ["blue_sky", { delayMs: 20 }, "wired", 0.2],
+    ["canyon", { delayMs: 180, jitterMs: 3 }, "BT180", 0.3],
+    ["cloud", { delayMs: 420, jitterMs: 3 }, "BT420", 0.3],
+    ["deep_sea", { delayMs: 20, pathChangeAt: 25 }, "wired+path-change", 0.3],
+    ["canyon", { delayMs: 180, jitterMs: 3, pathChangeAt: 25 }, "BT180+path-change", 0.3],
+  ];
+  for (const [k, [mode, eo, label, limit]] of silentVariants.entries()) {
+    const sc = loopScene(mode, 60, 700 + k, eo);
+    const tr = await runPipeline(sc.echo, sc.ref, { loop: { echo: sc.echo, rest: sc.rest, delayMs: eo.delayMs } });
+    const mx = maxOf(tr.boost);
+    const act = tr.active.reduce((a, b) => a + b, 0);
+    worstSilent = Math.max(worstSilent, mx);
+    if (mx > limit) pass = false;
+    parts.push(`${label}/${mode}: max ${f2(mx)} dB (≤ ${limit}), active ${act}f, ERLE ${f2(tr.erle[tr.n - 1])} dB${activeSegments(tr, 3)}`);
+  }
+
+  // (b) Real speech pushes the boost up; after the talker stops the loop must release to ~0 and
+  //     never re-trigger on its own (now louder) output.
+  let worstTail = 0;
+  let worstRetrig = 0;
+  let minPeak = Infinity;
+  const speechVariants = [
+    ["cloud", { delayMs: 20 }, "wired"],
+    ["canyon", { delayMs: 180, jitterMs: 3 }, "BT180"],
+  ];
+  for (const [k, [mode, eo, label]] of speechVariants.entries()) {
+    const lead = 6;
+    const tail = 30;
+    const seconds = lead + speech.length / SR + tail;
+    const sc = loopScene(mode, seconds, 720 + k, eo);
+    const talker = nearbyTalker(speech);
+    const placed = new Float32Array(sc.ref.length);
+    mixInto(placed, talker, Math.round(lead * SR));
+    const gain = Math.sqrt((meanSquare(sc.echo) * Math.pow(10, 6 / 10)) / activeMs(talker));
+    for (let i = 0; i < placed.length; i++) sc.rest[i] += placed[i] * gain;
+    const tr = await runPipeline(sc.echo, sc.ref, { loop: { echo: sc.echo, rest: sc.rest, delayMs: eo.delayMs } });
+    const truth = speechFrames(placed, tr.n);
+    let end = 0;
+    for (let i = 0; i < tr.n; i++) if (truth[i]) end = i;
+    const peak = maxOf(tr.boost);
+    const retrigFrom = end + Math.ceil(3 / FRAME_SEC);
+    let retrig = 0;
+    for (let i = retrigFrom; i < tr.n; i++) retrig += tr.active[i];
+    const tailBoost = maxOf(tr.boost, Math.min(tr.n - 1, end + Math.ceil(25 / FRAME_SEC)));
+    minPeak = Math.min(minPeak, peak);
+    worstTail = Math.max(worstTail, tailBoost);
+    worstRetrig = Math.max(worstRetrig, retrig);
+    parts.push(
+      `${label}/${mode} speech: peak ${f2(peak)} dB, boost at end+25 s ${f2(tailBoost)} dB, active frames after end+3 s ${retrig}`
+    );
+  }
+  pass = pass && minPeak >= 3.5 && worstTail <= 0.5 && worstRetrig === 0;
+  record(
+    "T7",
+    "CLOSED LOOP boost→masker→room→mic (silence, speech→silence, echo-path change)",
+    pass,
+    `silent max ${worstSilent.toFixed(3)} dB (wired ≤ 0.2 / BT ≤ 0.3), speech peak ${f2(minPeak)} dB (≥ 3.5), ` +
+      `end+25 s ${worstTail.toFixed(3)} dB (≤ 0.5), re-triggers ${worstRetrig} (= 0)`,
+    parts.join(" | ")
+  );
+}
+
+// ---------------------------------------------------------------------------
+// T8 — 420 ms Bluetooth delay
+// ---------------------------------------------------------------------------
+
+async function T8(speech) {
+  const parts = [];
+  let worstBoost = 0;
+  let worstErr = 0;
+  for (const [k, mode] of ["cloud", "canyon"].entries()) {
+    const { ref, mic } = selfOutput(mode, 60, 800 + k, { delayMs: 420, jitterMs: 3 });
+    const tr = await runPipeline(mic, ref);
+    const s = firstNonCal(tr);
+    let err = 0;
+    for (let i = s; i < tr.n; i++) err = Math.max(err, Math.abs(tr.delayMs[i] - 420));
+    const mx = maxOf(tr.boost);
+    worstBoost = Math.max(worstBoost, mx);
+    worstErr = Math.max(worstErr, err);
+    parts.push(`${mode}: max ${f2(mx)} dB, max |delay−420| ${f2(err)} ms (final ${f2(tr.delayMs[tr.n - 1])} ms)${activeSegments(tr, 3)}`);
+  }
+  // Room-Calibration hint of 420 ms (accepted now that hints go up to 500 ms) → early calibration.
+  const { ref, mic } = selfOutput("deep_sea", 20, 810, { delayMs: 420, jitterMs: 3 });
+  const trH = await runPipeline(mic, ref, { pipeline: { echo: { initialDelayMs: 420 } } });
+  const calEnd = firstNonCal(trH) * FRAME_SEC;
+  let errH = 0;
+  for (let i = firstNonCal(trH); i < trH.n; i++) errH = Math.max(errH, Math.abs(trH.delayMs[i] - 420));
+  worstErr = Math.max(worstErr, errH);
+  worstBoost = Math.max(worstBoost, maxOf(trH.boost));
+  parts.push(`hint 420 ms: calibration done at ${f2(calEnd)} s (≤ 1.2), max |delay−420| ${f2(errH)} ms`);
+  // Detection still works behind a 420 ms echo path.
+  const r = await speechScene(speech, nearbyTalker, 6, "cloud", 820, { delayMs: 420, jitterMs: 3 });
+  parts.push(`speech @420 ms: TPR ${pct(r.tpr)} (raw VAD ${pct(r.vadTpr)}), peak ${f2(r.peak)} dB`);
+  record(
+    "T8",
+    "Bluetooth 420 ms ±3 ms (0–500 ms GCC-PHAT): self-runaway, hint, detection",
+    worstErr <= 5 && worstBoost <= 0.3 && calEnd <= 1.2 && r.tpr >= 0.95 && r.peak >= 3.5,
+    `delay err ${f2(worstErr)} ms (≤ 5), max boostDb ${worstBoost.toFixed(3)} dB (≤ 0.3), hinted cal ${f2(calEnd)} s, ` +
+      `speech TPR ${pct(r.tpr)} (≥ 95%), peak ${f2(r.peak)} dB (≥ 3.5)`,
+    parts.join(" | ")
+  );
+}
+
+// ---------------------------------------------------------------------------
+// T9 — BoostController units (no audio)
+// ---------------------------------------------------------------------------
+
+async function T9() {
+  const { BoostController } = await import(pathToFileURL(path.join(BUILD_DIR, "boostController.mjs")).href);
+  const dt = FRAME_SEC;
+  const drive = (bc, frames, inp) => {
+    let mx = 0;
+    for (let i = 0; i < frames; i++) {
+      const o = bc.update({ lowMidRatio: 3, calibrating: false, settling: false, dtSec: dt, ...inp });
+      mx = Math.max(mx, o.boostDb);
+    }
+    return mx;
+  };
+  const sec = (x) => Math.round(x / dt);
+  const parts = [];
+
+  // (a) A single minimal false onset, then silence: HANGOVER has no floor → stays ≤ 0.2 dB.
+  const a = new BoostController();
+  let mxA = drive(a, 6, { speechProb: 0.45, excessDb: 2.2, echoCoherence: 0.2 });
+  mxA = Math.max(mxA, drive(a, sec(4), { speechProb: 0.1, excessDb: 0, echoCoherence: 0.2 }));
+  parts.push(`single false onset → max ${mxA.toFixed(3)} dB`);
+
+  // (b) Echo-dominant "speech" (γ² 0.8) never onsets.
+  const b = new BoostController();
+  const mxB = drive(b, sec(20), { speechProb: 0.9, excessDb: 12, echoCoherence: 0.8 });
+  parts.push(`echo-coherent p=0.9 → max ${mxB.toFixed(3)} dB`);
+
+  // (c) boostCap 2.0 ("ai-degraded").
+  const c = new BoostController({ boostCapDb: 2.0 });
+  const mxC = drive(c, sec(30), { speechProb: 0.95, excessDb: 15, echoCoherence: 0.2 });
+  parts.push(`cap 2.0 → max ${mxC.toFixed(3)} dB`);
+
+  // (d) Stuck safety: onset with real evidence, then ≥ 5 dB held by echo-like evidence only.
+  const d = new BoostController();
+  drive(d, sec(3), { speechProb: 0.9, excessDb: 14, echoCoherence: 0.2 });
+  drive(d, sec(185), { speechProb: 0.9, excessDb: 14, echoCoherence: 0.8 });
+  const afterReset = drive(d, sec(10), { speechProb: 0.9, excessDb: 14, echoCoherence: 0.8 });
+  const endD = d.boostDb;
+  parts.push(`stuck echo-loop → resets ${d.stuckResetCount}, boost 10 s after ${endD.toFixed(2)} dB (max ${afterReset.toFixed(2)})`);
+
+  // (e) Genuine long conversation (low γ²) is never reset.
+  const e = new BoostController();
+  const mxE = drive(e, sec(200), { speechProb: 0.9, excessDb: 14, echoCoherence: 0.2 });
+  parts.push(`genuine 200 s speech → resets ${e.stuckResetCount}, boost ${e.boostDb.toFixed(2)} dB`);
+
+  record(
+    "T9",
+    "BoostController: hangover floor 0, coherence gate, boostCap, stuck-boost reset",
+    mxA <= 0.2 && mxB === 0 && mxC <= 2.0 + 1e-9 && mxC >= 1.5 && d.stuckResetCount === 1 && endD < 1.0 &&
+      e.stuckResetCount === 0 && mxE >= 5.5,
+    parts.join(", ")
+  );
+}
+
+// ---------------------------------------------------------------------------
+// T10 — "ai-degraded" (OS-forced AEC/AGC): NLMS bypass + 2 dB cap
+// ---------------------------------------------------------------------------
+
+async function T10(speech) {
+  const deg = { pipeline: { degraded: true, boostCapDb: 2.0 } };
+  const { ref, mic } = selfOutput("cloud", 60, 900, { delayMs: 20 });
+  const tr = await runPipeline(mic, ref, deg);
+  const mxSilent = maxOf(tr.boost);
+  const r = await speechScene(speech, nearbyTalker, 6, "blue_sky", 901, { delayMs: 20 }, deg);
+  record(
+    "T10",
+    "ai-degraded: NLMS bypass + boostCap 2 dB",
+    mxSilent <= 0.2 && r.peak <= 2.0 + 1e-9 && r.peak >= 1.0,
+    `silent max ${mxSilent.toFixed(3)} dB (≤ 0.2), speech peak ${f2(r.peak)} dB (1.0–2.0), TPR ${pct(r.tpr)}`
+  );
+}
+
 // ---------------------------------------------------------------------------
 // 6. Main
 // ---------------------------------------------------------------------------
@@ -488,6 +753,10 @@ async function main() {
   if (run("T4")) await T4(speech);
   if (run("T5")) await T5();
   if (run("T6")) await T6();
+  if (run("T7")) await T7(speech);
+  if (run("T8")) await T8(speech);
+  if (run("T9")) await T9();
+  if (run("T10")) await T10(speech);
 
   const meanInfer = inferTimes.reduce((a, b) => a + b, 0) / Math.max(1, inferTimes.length);
   const p95Infer = percentile(inferTimes, 0.95);

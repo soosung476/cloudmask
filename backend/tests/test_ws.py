@@ -243,3 +243,83 @@ def test_zone_update_rest_broadcasts_to_kiosk(client, api, owner):
         assert created.status_code == 201
         sync = kiosk.receive_json()
         assert any(s["start_time"] == "18:30" for s in sync["schedules"])
+
+
+# ── P-H5: one-time ws-ticket ──────────────────────────────────────────────────
+
+
+def test_ws_ticket_is_single_use_and_token_still_supported(client, api, owner):
+    assert client.post(f"{API}/auth/ws-ticket").status_code == 401
+    res = client.post(f"{API}/auth/ws-ticket", headers=owner["headers"])
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["expires_in"] == 30 and len(body["ticket"]) >= 32
+    assert owner["access_token"] not in body["ticket"]
+
+    with client.websocket_connect(f"/ws/remote?ticket={body['ticket']}") as remote:
+        remote.send_json({"type": "PING"})
+        assert remote.receive_json()["type"] == "PONG"
+    # Consumed: replaying the same ticket is rejected.
+    assert_ws_rejected(client, f"/ws/remote?ticket={body['ticket']}")
+    assert_ws_rejected(client, "/ws/remote?ticket=forged-ticket")
+    assert_ws_rejected(client, "/ws/remote")
+
+    # Expired tickets are rejected too.
+    from app.ws.manager import ws_manager
+
+    stale = client.post(f"{API}/auth/ws-ticket", headers=owner["headers"]).json()["ticket"]
+    user_id, clinic_id, _ = ws_manager.ws_tickets[stale]
+    ws_manager.ws_tickets[stale] = (user_id, clinic_id, 0.0)
+    assert_ws_rejected(client, f"/ws/remote?ticket={stale}")
+
+    # Legacy ?token= keeps working (backwards compatible).
+    with client.websocket_connect(f"/ws/remote?token={owner['access_token']}") as remote:
+        remote.send_json({"type": "PING"})
+        assert remote.receive_json()["type"] == "PONG"
+
+
+def test_ws_ticket_cannot_cross_clinics(client, api, owner):
+    from app.ws.manager import ws_manager
+
+    other = api.signup()
+    ticket = client.post(f"{API}/auth/ws-ticket", headers=owner["headers"]).json()["ticket"]
+    _, clinic_id, expiry = ws_manager.ws_tickets[ticket]
+    # A ticket bound to (user, clinic) the user doesn't own is refused at ownership check.
+    ws_manager.ws_tickets[ticket] = (other["user_id"], clinic_id, expiry)
+    assert_ws_rejected(client, f"/ws/remote?ticket={ticket}")
+
+
+# ── V-M1: HEARTBEAT sensor_mode relay ─────────────────────────────────────────
+
+
+def test_heartbeat_sensor_mode_relayed_to_device_status(client, api, owner):
+    reg = api.paired_kiosk(owner["headers"], owner["zone_id"])
+    with client.websocket_connect(f"/ws/remote?token={owner['access_token']}") as remote:
+        with client.websocket_connect(f"/ws/kiosk?token={reg['device_token']}") as kiosk:
+            assert kiosk.receive_json()["type"] == "STATE_SYNC"
+            first = remote.receive_json()
+            assert first["type"] == "DEVICE_STATUS" and "sensor_mode" not in first
+
+            kiosk.send_json(
+                {"type": "HEARTBEAT", "sensor_mode": "fft-fallback", "fallback_reason": "vad_model_load_failed"}
+            )
+            assert kiosk.receive_json()["type"] == "HEARTBEAT_ACK"
+            status = remote.receive_json()
+            assert status["type"] == "DEVICE_STATUS"
+            assert status["sensor_mode"] == "fft-fallback" and status["fallback_reason"] == "vad_model_load_failed"
+
+            # Unknown modes are ignored (last good value kept); unsafe reasons are dropped.
+            kiosk.send_json({"type": "HEARTBEAT", "sensor_mode": "spy", "fallback_reason": "x"})
+            assert kiosk.receive_json()["type"] == "HEARTBEAT_ACK"
+            status = remote.receive_json()
+            assert status["sensor_mode"] == "fft-fallback" and status["fallback_reason"] == "vad_model_load_failed"
+            kiosk.send_json({"type": "HEARTBEAT", "sensor_mode": "ai-degraded", "fallback_reason": "<script>" * 20})
+            assert kiosk.receive_json()["type"] == "HEARTBEAT_ACK"
+            status = remote.receive_json()
+            assert status["sensor_mode"] == "ai-degraded" and status["fallback_reason"] is None
+
+            # A healthy report clears the previous reason.
+            kiosk.send_json({"type": "HEARTBEAT", "sensor_mode": "ai"})
+            assert kiosk.receive_json()["type"] == "HEARTBEAT_ACK"
+            status = remote.receive_json()
+            assert status["sensor_mode"] == "ai" and status["fallback_reason"] is None

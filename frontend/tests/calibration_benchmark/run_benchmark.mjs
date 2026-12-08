@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 /**
- * CloudMask Room Calibration AI synthetic acoustic benchmark (docs/ROOM_CALIBRATION_AI_DESIGN.md §8, C1–C6).
+ * CloudMask Room Calibration AI synthetic acoustic benchmark (docs/ROOM_CALIBRATION_AI_DESIGN.md §8, C1–C6)
+ * + Track B P0/P1: B1 Mode B 2-stage reference (phone roll-off cancellation), B2 per-axis
+ * bidirectional PreferenceTuner, B3 5% THD unification / continuous low-end taper / ESS taper.
  *
  * Runs the REAL production pipeline — probeGenerator → roomAnalyzer (ambient floor, dual-ESS
  * Farina RIR, Mode B leakage) → DspStiCalibrationSolver → PreferenceTuner — on deterministic
@@ -911,6 +913,251 @@ if (want("C6")) {
   checks.push(check(`clampCalibrationProfile adversarial fuzzing (${fuzz.length} cases)`, failed.length === 0, failed.join("; ") || "all ok"));
   row("C6", "clamp fuzzing", `${fuzz.length - failed.length}/${fuzz.length} ok`);
   report("C6", "A/B preference tuner convergence + live rescore + clamp fuzzing", checks, metrics);
+}
+
+// ---- B1 -------------------------------------------------------------------
+if (want("B1")) {
+  // Mode B 2-stage reference (C-C2): a phone whose speaker is −20 dB at 250 Hz (4th-order HP at
+  // 444 Hz) must yield the same TL-based leakage SNR as a flat phone, at any phone volume.
+  const checks = [];
+  const AMB_Q = 0.00005; // very quiet waiting room (≈ 37 dB SPL with the −26 dBFS default mic)
+  const amb = analyzer.analyzeAmbientFloor(toF32(ambientNoise(5 * SR, 7101, AMB_Q)), SR);
+  const flatPhone = (x) => x;
+  const rollPhone = (x) => cascade(x, butter4("highpass", 444));
+  const wall = (x) => scale(cascade(x, butter4("lowpass", 900)), dbToAmp(-14));
+  const ltass3 = Float64Array.from(probe.generateLtassSpeechProbe({ durationSec: 3 }));
+  const ltass6 = Float64Array.from(probe.generateLtassSpeechProbe());
+  const refCap = (phone, gDb, seed) => {
+    const x = ambientNoise(Math.round(6.1 * SR), seed, AMB_Q);
+    const y = scale(phone(ltass3), dbToAmp(gDb));
+    const lead = Math.round(0.8 * SR);
+    for (let i = 0; i < y.length && lead + i < x.length; i++) x[lead + i] += y[i];
+    return toF32(x);
+  };
+  const rxCap = (phone, gDb, seed) => {
+    const x = ambientNoise(Math.round(7.6 * SR), seed, AMB_Q);
+    const y = scale(wall(phone(ltass6)), dbToAmp(gDb));
+    const lead = Math.round(1.0 * SR);
+    for (let i = 0; i < y.length && lead + i < x.length; i++) x[lead + i] += y[i];
+    return toF32(x);
+  };
+  const run = (phone, gDb, seed) =>
+    analyzer.analyzeLeakageProbeDetailed(rxCap(phone, gDb, seed + 1), amb, SR, { refCapturePcm: refCap(phone, gDb, seed) });
+  const roll = run(rollPhone, -20, 7110);
+  const flat = run(flatPhone, -20, 7120);
+  const rollLoud = run(rollPhone, -10, 7130);
+
+  // Ground truth: noise-free wall TL (same 2048-pt bands) + ANSI normal speech at 1 m.
+  const tlTrue = Array.from(meanBands(stftBands(ltass6)), powDb).map((v, b) => v - powDb(meanBands(stftBands(wall(ltass6)))[b]));
+  const speech = analyzer.ansiSpeechBandPowers();
+  const expSnr = tlTrue.map((tl, b) => Math.max(-20, Math.min(40, powDb(speech[b]) - tl - powDb(amb.bandPowers[b]))));
+  const inRange = (b) => expSnr[b] > -15 && expSnr[b] < 35;
+  const errOf = (a) => {
+    let e = 0;
+    let n = 0;
+    for (let b = 0; b < BANDS.length; b++) {
+      if (!inRange(b) || !(a.refSnrDb[b] >= 10)) continue;
+      e = Math.max(e, Math.abs(a.snrDb[b] - expSnr[b]));
+      n++;
+    }
+    return { e, n };
+  };
+  const eFlat = errOf(flat);
+  const eRoll = errOf(roll);
+  const i250 = BANDS.indexOf(250);
+  const bias250Single = roll.singleStageSnrDb[i250] - flat.singleStageSnrDb[i250];
+  const d250 = roll.snrDb[i250] - flat.snrDb[i250];
+  // Volume invariance where the through-wall capture itself is measurable (rx SNR ≥ 6 dB): below
+  // that the p75 excess estimator, not the phone, dominates (reported as dVolAll).
+  let dVol = 0;
+  let dVolBand = 0;
+  let dVolAll = 0;
+  for (let b = 0; b < BANDS.length; b++) {
+    if (!(roll.refSnrDb[b] >= 10 && rollLoud.refSnrDb[b] >= 10 && inRange(b))) continue;
+    const d = Math.abs(rollLoud.snrDb[b] - roll.snrDb[b]);
+    dVolAll = Math.max(dVolAll, d);
+    if (roll.singleStageSnrDb[b] >= 6 && d > dVol) {
+      dVol = d;
+      dVolBand = BANDS[b];
+    }
+  }
+  const invalid = [];
+  let fallbackOk = true;
+  for (let b = 0; b < BANDS.length; b++) {
+    if (roll.refSnrDb[b] < 10) {
+      invalid.push(BANDS[b]);
+      if (!(roll.snrDb[b] >= roll.singleStageSnrDb[b] - 1e-6) || !Number.isNaN(roll.tlDb[b])) fallbackOk = false;
+    }
+  }
+  const rx0 = rxCap(rollPhone, -20, 7111);
+  const legacy3 = analyzer.analyzeLeakageProbe(rx0, amb, SR);
+  const legacyNull = analyzer.analyzeLeakageProbe(rx0, amb, SR, null);
+  const legacyDet = analyzer.analyzeLeakageProbeDetailed(rx0, amb, SR).singleStageSnrDb;
+  const compat = legacy3.every((v, b) => v === legacyNull[b] && v === legacyDet[b]) && legacy3.every((v, b) => v === roll.singleStageSnrDb[b]);
+  const clsTruth = sti.classifyLeakage(Float32Array.from(expSnr));
+  const clsRoll = sti.classifyLeakage(roll.snrDb);
+  const clsFlat = sti.classifyLeakage(flat.snrDb);
+  const clsSingle = sti.classifyLeakage(roll.singleStageSnrDb);
+  // Precomputed P_ref (what the Worker keeps) ≡ raw reference PCM.
+  const refA = analyzer.analyzeReferenceProbe(refCap(rollPhone, -20, 7110), amb, SR);
+  const viaPowers = analyzer.analyzeLeakageProbeDetailed(rxCap(rollPhone, -20, 7111), amb, SR, { refBandPowers: refA.bandPowers });
+  const powersSame = viaPowers.snrDb.every((v, b) => Math.abs(v - roll.snrDb[b]) < 1e-6);
+
+  checks.push(check("flat phone: 2-stage SNR = ANSI speech − true TL − floor (±2 dB, valid bands)", eFlat.e <= 2.0 && eFlat.n >= 6, `max err ${eFlat.e.toFixed(2)} dB over ${eFlat.n} bands`));
+  checks.push(check("250 Hz −20 dB roll-off phone: same accuracy (±2 dB, valid bands)", eRoll.e <= 2.0 && eRoll.n >= 6, `max err ${eRoll.e.toFixed(2)} dB over ${eRoll.n} bands`));
+  checks.push(check("roll-off cancelled at 250 Hz: |Δ(roll − flat)| ≤ 1.5 dB (single-stage bias ≤ −12 dB)", Math.abs(d250) <= 1.5 && bias250Single <= -12, `2-stage Δ ${d250.toFixed(2)} dB vs single-stage Δ ${bias250Single.toFixed(2)} dB`));
+  checks.push(check("phone volume +10 dB: 2-stage SNR invariant (≤ 1.0 dB, bands with rx SNR ≥ 6 dB)", dVol <= 1.0, `${dVol.toFixed(2)} dB @${dVolBand}Hz (all valid bands incl. noise-limited: ${dVolAll.toFixed(2)} dB)`));
+  checks.push(check("ref SNR < 10 dB bands: TL invalid, SNR ≥ single-stage (safe fallback)", fallbackOk, `${invalid.length} invalid: ${invalid.join(",") || "none"}`));
+  // Forced invalid reference at 160/200 Hz (e.g. a phone with no output there) → TL NaN and the
+  // conservative fallback max(single-stage, nearest valid 2-stage band).
+  const weakRef = Float64Array.from(refA.bandPowers);
+  weakRef[0] = 0;
+  weakRef[1] = 0;
+  const weak = analyzer.analyzeLeakageProbeDetailed(rxCap(rollPhone, -20, 7111), amb, SR, { refBandPowers: weakRef });
+  const fbExp = [0, 1].map((b) => Math.max(weak.singleStageSnrDb[b], weak.snrDb[2]));
+  const forcedOk =
+    weak.twoStage && Number.isNaN(weak.tlDb[0]) && Number.isNaN(weak.tlDb[1]) && weak.refValidBands === 13 &&
+    Math.abs(weak.snrDb[0] - fbExp[0]) < 1e-6 && Math.abs(weak.snrDb[1] - fbExp[1]) < 1e-6;
+  checks.push(check("forced invalid 160/200 Hz ref → TL NaN, SNR = max(single-stage, nearest valid)", forcedOk, `160: ${weak.snrDb[0].toFixed(2)} (single ${weak.singleStageSnrDb[0].toFixed(2)}, 250Hz ${weak.snrDb[2].toFixed(2)})`));
+  checks.push(check("leakage class: 2-stage roll-off = flat = truth", clsRoll === clsTruth && clsFlat === clsTruth, `truth ${clsTruth}, roll ${clsRoll}, flat ${clsFlat} (single-stage roll ${clsSingle})`));
+  checks.push(check("refBandPowers ≡ refCapturePcm; 3-arg / null calls = legacy single-stage", powersSame && compat && roll.twoStage && !analyzer.analyzeLeakageProbeDetailed(rx0, amb, SR).twoStage, `powers ${powersSame}, compat ${compat}`));
+  report("B1", "Mode B 2-stage reference (P_ref − P_rx) cancels a 250 Hz −20 dB phone roll-off", checks, {
+    expSnr: expSnr.map(f2),
+    roll: Array.from(roll.snrDb, f2),
+    flat: Array.from(flat.snrDb, f2),
+    single: Array.from(roll.singleStageSnrDb, f2),
+    refSnr: Array.from(roll.refSnrDb, f2),
+  });
+  row("B1", "2-stage max err flat / roll-off", `${eFlat.e.toFixed(2)} / ${eRoll.e.toFixed(2)} dB`);
+  row("B1", "250 Hz roll − flat: 2-stage / single", `${d250.toFixed(2)} / ${bias250Single.toFixed(2)} dB`);
+  row("B1", "volume +10 dB Δ (rx≥6dB / all)", `${dVol.toFixed(2)} / ${dVolAll.toFixed(2)} dB, invalid ref: ${invalid.join(",") || "none"}`);
+  row("B1", "class truth / 2-stage / single-stage", `${clsTruth} / ${clsRoll} / ${clsSingle}`);
+}
+
+// ---- B2 -------------------------------------------------------------------
+if (want("B2")) {
+  const checks = [];
+  const rirB = makeRir({ rt60: 0.6, seed: 7201, tailDb: -6 });
+  const { amb, ess } = measureRoom((x) => delay(convolve(x, rirB), Math.round(0.02 * SR)), 7201);
+  const mB = buildMeasurement("single", amb, ess, null);
+  const base = solve(mB).profile;
+  const rescore = (p) => sti.rescoreProfile(mB, p, "counseling", SR);
+  const TOL = 0.15;
+  const fb = (axis, err) =>
+    axis === "masking" ? (err > 0 ? "speech_audible" : "masking_softer") : axis === "warmth" ? (err > 0 ? "harsh" : "boomy") : err > 0 ? "piano_clearer" : "piano_calmer";
+  const drive = (target) => {
+    const t = new tuner.PreferenceTuner(base, rescore);
+    let st = t.getState();
+    const viol = [];
+    while (!st.done) {
+      const errs = Object.entries(target).map(([a, v]) => [a, v - st.axes[a]]);
+      errs.sort((x, y) => Math.abs(y[1]) - Math.abs(x[1]));
+      const [axis, err] = errs[0];
+      st = t.applyFeedback(Math.abs(err) <= TOL ? "perfect" : fb(axis, err));
+      viol.push(...boundViolations(st.profile));
+      if (st.profile.diagnostics.privacy_grade !== sti.stiToPrivacyGrade(st.profile.diagnostics.estimated_sti_after)) viol.push("stale grade");
+    }
+    const err = Math.max(...Object.entries(target).map(([a, v]) => Math.abs(v - st.axes[a])));
+    return { st, err, viol };
+  };
+  const multi = drive({ masking: 0.6, warmth: -0.6, piano: 0.6 });
+  // Former shared global schedule (η by round): 0.55, 0.35, 0.20 → (0.55, −0.35, 0.20).
+  const shared = Math.max(Math.abs(0.6 - 0.55), Math.abs(-0.6 + 0.35), Math.abs(0.6 - 0.2));
+  checks.push(check("multi-axis (0.6, −0.6, 0.6): max error ≤ 0.25 in ≤ 3 rounds", multi.err <= 0.25 && multi.st.round <= 3, `err ${multi.err.toFixed(3)} after ${multi.st.round} rounds [${multi.st.history.join(",")}] (shared-η schedule: ${shared.toFixed(2)})`));
+  checks.push(check("per-axis steps each 1 (independent η = 0.55)", JSON.stringify(multi.st.axisSteps) === JSON.stringify({ masking: 1, warmth: 1, piano: 1 }), JSON.stringify(multi.st.axisSteps)));
+  const softer = drive({ masking: -0.5 });
+  checks.push(check("bidirectional masking: target −0.5 via masking_softer (err ≤ 0.15)", softer.err <= 0.15 && softer.st.history[0] === "masking_softer", `err ${softer.err.toFixed(3)} [${softer.st.history.join(",")}]`));
+  const t2 = new tuner.PreferenceTuner(base, rescore);
+  t2.applyFeedback("speech_audible");
+  t2.applyFeedback("speech_audible");
+  const back = t2.applyFeedback("masking_softer");
+  checks.push(check("overshoot correction: +0.55 +0.35 −0.20 = 0.70 (axis η schedule)", Math.abs(back.axes.masking - 0.7) < 1e-9, back.axes.masking));
+  const louder = tuner.applyPreferenceAxes(base, { masking: 0.5, warmth: 0, piano: 0 }, rescore);
+  const quieter = tuner.applyPreferenceAxes(base, { masking: -0.5, warmth: 0, piano: 0 }, rescore);
+  checks.push(check("masking_softer lowers masking_level / texture (≤ base ≤ stronger)", quieter.recommended.masking_level <= base.recommended.masking_level && base.recommended.masking_level <= louder.recommended.masking_level && quieter.masker_offsets.texture_rel_db_delta <= louder.masker_offsets.texture_rel_db_delta, `L ${quieter.recommended.masking_level} / ${base.recommended.masking_level} / ${louder.recommended.masking_level}`));
+  const allViol = [...multi.viol, ...softer.viol, ...boundViolations(quieter), ...boundViolations(louder)];
+  checks.push(check("bounds + live grade on every tuned preview", allViol.length === 0, allViol.slice(0, 3).join("; ") || "ok"));
+  report("B2", "Bidirectional per-axis PreferenceTuner (independent η_axis)", checks, { multi: multi.st.axes, history: multi.st.history, shared });
+  row("B2", "(0.6,−0.6,0.6) err / rounds", `${multi.err.toFixed(2)} / ${multi.st.round} (shared η ${shared.toFixed(2)})`);
+  row("B2", "masking → −0.5 via masking_softer", `err ${softer.err.toFixed(2)}`);
+}
+
+// ---- B3 -------------------------------------------------------------------
+if (want("B3")) {
+  const checks = [];
+  // (1) 5% THD unification: class / highThd / derating / tip all switch at exactly 5%.
+  const flatRel = new Float32Array(BANDS.length);
+  const at = (thd) => sti.classifySpeaker(flatRel, thd, 10);
+  const below = at(4.99);
+  const above = at(5.01);
+  checks.push(check("THD 4.99% → full_range, highThd false; 5.01% → small_portable, highThd true", below.speakerClass === "full_range" && !below.highThd && above.speakerClass === "small_portable" && above.highThd && above.moderateThd === above.highThd, `${below.speakerClass}/${below.highThd} → ${above.speakerClass}/${above.highThd}`));
+  let mono = true;
+  let prev = Infinity;
+  let maxJump = 0;
+  for (let t = 0; t <= 12.0001; t += 0.05) {
+    const v = at(t).safeMaxVolume;
+    if (v > prev) mono = false;
+    if (t > 5.0 && prev !== Infinity && prev <= 80) maxJump = Math.max(maxJump, prev - v);
+    prev = v;
+  }
+  const s55 = at(5.5).safeMaxVolume;
+  const s60 = at(6.0).safeMaxVolume;
+  const s65 = at(6.5).safeMaxVolume;
+  checks.push(check("safe_max_volume monotone in THD, single 5% knee (80 − 2·(THD−5), ≤ 1/0.5%)", mono && maxJump <= 1 && at(5.01).safeMaxVolume === 80 && s55 === 79 && s60 === 78 && s65 === 77, `5.5:${s55} 6.0:${s60} 6.5:${s65}, max step ${maxJump}`));
+  const rirT = makeRir({ rt60: 0.45, seed: 7301, tailDb: -6 });
+  const { amb: ambT, ess: essT } = measureRoom((x) => delay(convolve(x, rirT), Math.round(0.02 * SR)), 7301);
+  const mT = buildMeasurement("single", ambT, essT, null);
+  const p49 = solve({ ...mT, thdPercent: 4.9 }).profile.diagnostics;
+  const p51 = solve({ ...mT, thdPercent: 5.1 }).profile.diagnostics;
+  checks.push(check("solver tip & class switch at 5% (4.9 → none, 5.1 → capped small_portable)", !p49.tips.includes("speaker_distortion_volume_capped") && p51.tips.includes("speaker_distortion_volume_capped") && p51.speaker_class === "small_portable" && p51.safe_max_volume <= 80, `${p49.speaker_class}/${p49.safe_max_volume} → ${p51.speaker_class}/${p51.safe_max_volume}`));
+
+  // (2) Continuous low-end taper of the 200 Hz EQ band (no −10 dB cliff).
+  const g200 = (r) => {
+    const rel = new Float32Array(BANDS.length);
+    rel[0] = r;
+    rel[1] = r;
+    const cls = sti.classifySpeaker(rel, 0, 10).speakerClass;
+    return sti.computeRoomEqBands(rel, cls).find((b) => b.freq === 200).gain_db;
+  };
+  let maxStep = 0;
+  let capOk = true;
+  let lastG = g200(-3);
+  for (let r = -3.05; r >= -13; r -= 0.05) {
+    const g = g200(r);
+    maxStep = Math.max(maxStep, Math.abs(g - lastG));
+    const rel = new Float32Array(BANDS.length);
+    rel[0] = r;
+    rel[1] = r;
+    if (g > sti.lowEndBoostCapDb(rel) + 0.005) capOk = false;
+    lastG = g;
+  }
+  const cliff = Math.abs(g200(-9.9) - g200(-10.1));
+  checks.push(check("200 Hz gain continuous over roll-off −3…−13 dB (step ≤ 0.1 dB per 0.05 dB)", maxStep <= 0.1, `max step ${maxStep.toFixed(3)} dB`));
+  checks.push(check("−9.9 vs −10.1 dB: |Δg200| ≤ 0.2 dB (was 1.0 dB cliff); ≤ taper cap; 0 at ≤ −10", cliff <= 0.2 && capOk && g200(-10.5) === 0 && g200(-12) === 0, `Δ ${cliff.toFixed(3)} dB, g(−6) ${g200(-6)}, g(−8) ${g200(-8)}, g(−9.9) ${g200(-9.9)}`));
+
+  // (3) ESS ≤ 200 Hz taper: −12 dB at 100 Hz, exact inverse pairing → H_rel unchanged.
+  const tg = (f) => 20 * Math.log10(probe.essLowTaperGain(f, probe.ESS_DEFAULT_OPTIONS));
+  checks.push(check("ESS taper: −12 dB @100 Hz, −6 dB @141 Hz, 0 dB ≥ 200 Hz (default ON)", Math.abs(tg(100) + 12) < 1e-9 && Math.abs(tg(100 * Math.SQRT2) + 6) < 1e-6 && tg(200) === 0 && tg(1000) === 0, `${tg(100).toFixed(2)} / ${tg(141.42).toFixed(2)} / ${tg(200)}`));
+  const spkT = (x) => delay(convolve(cascade(x, butter4("highpass", 120)), rirT), Math.round(0.02 * SR));
+  const essWith = (opts) => {
+    const seq = probe.generateDualEssSequence(opts);
+    const ref = Float64Array.from(seq.signal);
+    const wet = spkT(scale(ref, REF_VOLUME_GAIN));
+    const n = ref.length + Math.round(0.5 * SR);
+    const mic = ambientNoise(n, 7302, AMBIENT_RMS);
+    for (let i = 0; i < n && i < wet.length; i++) mic[i] += SPEAKER_COUPLING * wet[i];
+    return analyzer.analyzeEssRir(toF32(mic), toF32(ref), SR, opts);
+  };
+  const eOn = essWith({});
+  const eOff = essWith({ lowTaperDb: 0 });
+  const dRel = Math.max(...Array.from(eOn.roomResponseRelDb, (v, b) => Math.abs(v - eOff.roomResponseRelDb[b])));
+  checks.push(check("tapered vs untapered ESS: H_rel identical (≤ 0.5 dB all 15 bands), both valid", dRel <= 0.5 && eOn.isValid && eOff.isValid, `max |ΔH_rel| ${dRel.toFixed(3)} dB (H160 ${eOn.roomResponseRelDb[0].toFixed(2)} vs ${eOff.roomResponseRelDb[0].toFixed(2)})`));
+  checks.push(check("tapered RT60 / delay unchanged (≤ 5% / 0.1 ms)", Math.abs(eOn.roomRt60Sec / eOff.roomRt60Sec - 1) <= 0.05 && Math.abs(eOn.delayMs - eOff.delayMs) <= 0.1, `${eOn.roomRt60Sec.toFixed(3)} vs ${eOff.roomRt60Sec.toFixed(3)} s`));
+  checks.push(check("DELAY_HINT_MAX_MS = 500 (0–500 ms window, covers 420 ms BT)", bm.DELAY_HINT_MAX_MS === 500, bm.DELAY_HINT_MAX_MS));
+  report("B3", "5% THD unification · continuous low-end taper · ESS ≤200 Hz taper accuracy", checks, { maxStep, cliff, dRel });
+  row("B3", "safe_max @5.5/6.0/6.5% THD", `${s55} / ${s60} / ${s65}`);
+  row("B3", "g200 cliff −9.9→−10.1 / max step", `${cliff.toFixed(3)} / ${maxStep.toFixed(3)} dB`);
+  row("B3", "ESS taper max |ΔH_rel|", `${dRel.toFixed(3)} dB`);
 }
 
 // ---------------------------------------------------------------------------

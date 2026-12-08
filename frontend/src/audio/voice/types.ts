@@ -14,7 +14,18 @@ export const VOICE_FRAME_SEC = VOICE_FRAME_SIZE / VOICE_SAMPLE_RATE;
 /** Worklet → Worker packet length: [mic(512), ref(512)]. */
 export const VOICE_PACKET_SIZE = VOICE_FRAME_SIZE * 2;
 
-export type SensorEngineMode = "off" | "ai" | "fft-fallback";
+/**
+ * "ai-degraded": the OS forced echoCancellation / autoGainControl on the raw capture, so the linear
+ * NLMS is bypassed (VAD + residual-coupling only) and the boost is capped at DEGRADED_BOOST_CAP_DB.
+ */
+export type SensorEngineMode = "off" | "ai" | "ai-degraded" | "fft-fallback";
+
+/** Default adaptive-boost ceiling (dB). */
+export const DEFAULT_BOOST_CAP_DB = 6.0;
+/** Boost ceiling (dB) in "ai-degraded" mode and for the wired LocalFftSensor fallback. */
+export const DEGRADED_BOOST_CAP_DB = 2.0;
+/** Accepted Room-Calibration acoustic delay hint range (ms, exclusive) — GCC-PHAT searches 0–500 ms. */
+export const VOICE_DELAY_HINT_MAX_MS = 500;
 
 // ---------------------------------------------------------------------------
 // Stage 3 — swappable detector interface (Phase 1 Silero → Phase 2 TinyML)
@@ -98,6 +109,13 @@ export interface EchoFrameStats {
   calibrating: boolean;
   /** True briefly after a volume step / delay jump: no new speech onset may be confirmed. */
   settling: boolean;
+  /** Speech-band echo return loss enhancement of the linear stage (mic vs residual, smoothed), dB. */
+  erleDb: number;
+  /**
+   * Mic-power-weighted speech-band mic–ref magnitude-squared coherence γ²_mr ∈ [0, 1].
+   * High (> 0.5) = the mic is dominated by our own (echo) output; near-end speech lowers it.
+   */
+  echoCoherence: number;
 }
 
 export interface EchoFrameResult extends EchoFrameStats {
@@ -128,6 +146,10 @@ export interface BoostInput {
   settling: boolean;
   /** Frame duration (s). Always the audio frame duration, never wall-clock. */
   dtSec: number;
+  /** Echo coherence γ²_mr of the frame (EchoFrameStats.echoCoherence). Omitted → 0 (no echo gate). */
+  echoCoherence?: number;
+  /** Linear-stage ERLE (dB) so negative-SNR speech after strong NLMS is not blocked by raw γ²_mr. */
+  erleDb?: number;
 }
 
 export interface BoostOutput {
@@ -141,8 +163,11 @@ export interface BoostOutput {
 // Worker protocol
 // ---------------------------------------------------------------------------
 
-/** Main → Worklet (AudioWorkletNode.port). */
-export type MainToWorkletMessage = { type: "INIT_PORT"; port: MessagePort } | { type: "STOP" };
+/**
+ * Main → Worklet (AudioWorkletNode.port). The worklet starts DISARMED: it posts no frame (and keeps
+ * its buffers zeroed) until it receives ARM, which the main thread sends right after Worker READY.
+ */
+export type MainToWorkletMessage = { type: "INIT_PORT"; port: MessagePort } | { type: "ARM" } | { type: "STOP" };
 
 /** Main → Worker. */
 export type MainToWorkerMessage =
@@ -154,8 +179,14 @@ export type MainToWorkerMessage =
       sampleRate: number;
       /** Room-calibration acoustic delay hint (ms) seeding the echo alignment. */
       delayHintMs?: number;
+      /** Room-calibration reverberation time (s). */
+      rt60Sec?: number;
     }
   | { type: "RECALIBRATE" }
+  /** OS forced AEC/AGC → bypass the linear NLMS and cap the boost (false restores normal mode). */
+  | { type: "SET_DEGRADED"; degraded: boolean; boostCapDb: number }
+  /** Room EQ / masker offset / reverb / preference profile changed → re-converge (settle). */
+  | { type: "ROOM_PROFILE_CHANGED"; rt60Sec?: number }
   /** Room-calibration delay hint update (`null` clears it). */
   | { type: "DELAY_HINT"; delayMs: number | null }
   | { type: "VOLUME_CHANGE" }
@@ -168,11 +199,14 @@ export type WorkerToMainMessage =
   | { type: "READY"; detectorId: string; initMs: number }
   | {
       type: "TELEMETRY";
+      /** Strictly increasing per Worker session (main-thread 500 ms watchdog). */
+      seq: number;
       boostDb: number;
       speechPresence: number;
       speechProb: number;
       excessDb: number;
       delayMs: number;
+      erleDb: number;
       calibrating: boolean;
     }
   | { type: "ERROR"; code: WorkerErrorCode; message: string };
