@@ -565,6 +565,11 @@
         "Turn up your phone's media volume (unmute it)"
       ],
       "placementStartBtn": "Ready · Play test sound",
+      "refHint": "Optional: before walking into the room, hold the phone 1 m in front of the tablet for a more accurate wall-isolation result.",
+      "refMeasureBtn": "Measure 1 m reference (recommended)",
+      "refMeasuring": "Measuring 1 m reference…",
+      "refDoneOk": "Reference captured",
+      "refDoneWeak": "Reference too weak · retry or continue",
       "probePlayingTitle": "Playing a test sound from this phone",
       "probePlayingHint": "It plays for about 6 seconds. This phone records nothing.",
       "abortBtn": "Stop",

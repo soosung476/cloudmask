@@ -565,6 +565,11 @@
         "폰의 미디어 볼륨을 켜 주세요 (무음 해제)"
       ],
       "placementStartBtn": "준비 완료 · 테스트 소리 재생",
+      "refHint": "선택: 상담실로 가기 전, 태블릿 1m 앞에서 폰을 들고 측정하면 벽 차음 결과가 더 정확해집니다.",
+      "refMeasureBtn": "1m 기준 소리 측정 (권장)",
+      "refMeasuring": "1m 기준 소리 측정 중…",
+      "refDoneOk": "기준 측정 완료",
+      "refDoneWeak": "기준 소리가 약해요 · 다시 시도하거나 그대로 진행",
       "probePlayingTitle": "이 폰에서 테스트 소리를 재생하는 중",
       "probePlayingHint": "약 6초간 재생됩니다. 폰은 아무것도 녹음하지 않습니다.",
       "abortBtn": "중단",

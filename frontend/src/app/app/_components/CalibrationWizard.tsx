@@ -123,6 +123,8 @@ const FEEDBACK_PAIRS: readonly (readonly [PreferenceFeedback, PreferenceFeedback
 const DEFAULT_MAX_ROUNDS = 3;
 /** C-C5: matches the server's remote-disconnect grace window before it cancels the session. */
 const RESUME_GRACE_MS = 15_000;
+/** Step-B1: give up waiting for the kiosk's reference_ok/weak (3 s capture + Worker margin). */
+const REFERENCE_RESULT_TIMEOUT_MS = 12_000;
 const EQ_MIN_DB = -6;
 const EQ_MAX_DB = 3.5;
 
@@ -280,6 +282,8 @@ export function CalibrationWizard({
   const [failure, setFailure] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [leakageReadySent, setLeakageReadySent] = useState(false);
+  /** Mode B Step-B1 (optional 1 m reference) status, driven by the kiosk's STATUS detail. */
+  const [refStatus, setRefStatus] = useState<"idle" | "running" | "ok" | "weak">("idle");
   const [probe, setProbe] = useState<ProbeUi>({ status: "idle" });
   const [tuned, setTuned] = useState<ZoneCalibrationProfile | null>(null);
   const [round, setRound] = useState(0);
@@ -321,8 +325,22 @@ export function CalibrationWizard({
   /** C-C5: pending give-up timer while the remote socket is down during a live session. */
   const resumeGraceTimerRef = useRef<number | null>(null);
   const onGraceExpiredRef = useRef<() => void>(() => undefined);
+  /**
+   * C-C5: an ABORT the user requested while the socket was down. Flushed as soon as the socket
+   * reconnects (or on unmount if it is open by then) so the kiosk mic is never left running.
+   */
+  const pendingAbortRef = useRef<{ zoneId: string; sessionId: string } | null>(null);
+  /** Step-B1 safety net: the kiosk never reported a reference result → unblock the UI. */
+  const refTimeoutRef = useRef<number | null>(null);
 
   /* ---------------- low-level session helpers ---------------- */
+
+  const clearRefTimeout = useCallback(() => {
+    if (refTimeoutRef.current !== null) {
+      window.clearTimeout(refTimeoutRef.current);
+      refTimeoutRef.current = null;
+    }
+  }, []);
 
   const clearResumeGrace = useCallback(() => {
     if (resumeGraceTimerRef.current !== null) {
@@ -345,14 +363,19 @@ export function CalibrationWizard({
     startingRef.current = false;
     setSessionLive(false);
     clearResumeGrace();
+    clearRefTimeout();
     disposePlayer();
-  }, [clearResumeGrace, disposePlayer]);
+  }, [clearRefTimeout, clearResumeGrace, disposePlayer]);
 
   /** Cancel the live session on the kiosk (mic closes immediately) and forget it. */
   const abortSession = useCallback(() => {
     startAttemptRef.current += 1;
     const sid = sessionIdRef.current;
-    if (sid) sendCalibrationCommand({ type: "CALIBRATION_ABORT", zone_id: zoneId, session_id: sid });
+    if (sid) {
+      const sent = sendCalibrationCommand({ type: "CALIBRATION_ABORT", zone_id: zoneId, session_id: sid });
+      // Offline close (C-C5): remember it and flush on reconnect instead of silently dropping it.
+      if (!sent) pendingAbortRef.current = { zoneId, sessionId: sid };
+    }
     endSessionLocal();
   }, [endSessionLocal, sendCalibrationCommand, zoneId]);
 
@@ -362,6 +385,8 @@ export function CalibrationWizard({
     setFailure(null);
     setNotice(null);
     setLeakageReadySent(false);
+    setRefStatus("idle");
+    clearRefTimeout();
     setProbe({ status: "idle" });
     setTuned(null);
     setRound(0);
@@ -409,6 +434,8 @@ export function CalibrationWizard({
   const startSession = async (m: CalibrationMode) => {
     if (startingRef.current || !canStart || (m === "dual" && !dualAllowed)) return;
     if (sessionIdRef.current) abortSession();
+    // A new CALIBRATION_START supersedes (and server-side aborts) any older session of this zone.
+    pendingAbortRef.current = null;
     resetSessionUi();
     setMode(m);
     setPhase("starting");
@@ -494,7 +521,7 @@ export function CalibrationWizard({
 
   const handleLeakageReady = () => {
     const sid = sessionIdRef.current;
-    if (!sid || leakageReadySent) return;
+    if (!sid || leakageReadySent || refStatus === "running" || probe.status === "playing") return;
     // 1) Synchronous gesture work first — no await before this line on iOS Safari.
     unlockAudio();
     // 2) Fetch the probe player chunk now so it is ready when CALIBRATION_PLAY_PROBE arrives.
@@ -509,23 +536,50 @@ export function CalibrationWizard({
     setLeakageReadySent(true);
   };
 
-  const playProbe = async (sid: string, durationMs: number) => {
-    setProbe({ status: "playing", progress: 0 });
+  /** Step-B1 (optional): the phone stands 1 m in front of the kiosk and plays a 3 s reference. */
+  const handleReferenceReady = () => {
+    const sid = sessionIdRef.current;
+    if (!sid || leakageReadySent || refStatus === "running") return;
+    // Same iOS gesture rules as Leakage Ready: unlock synchronously, then warm the player.
+    unlockAudio();
+    if (!playerPromiseRef.current) void loadPlayer();
+    const ok = sendCalibrationCommand({ type: "CALIBRATION_REFERENCE_READY", zone_id: zoneId, session_id: sid });
+    if (!ok) {
+      setNotice(cal.cancelReasons.remote_disconnected);
+      return;
+    }
+    setNotice(null);
+    setRefStatus("running");
+    clearRefTimeout();
+    // The kiosk normally answers with reference_ok / reference_weak in ~3–5 s; never block B2 forever.
+    refTimeoutRef.current = window.setTimeout(() => {
+      refTimeoutRef.current = null;
+      setRefStatus((s) => (s === "running" ? "idle" : s));
+    }, REFERENCE_RESULT_TIMEOUT_MS);
+  };
+
+  /**
+   * Plays the LTASS probe. `kind: "reference"` is the Step-B1 3 s reference: it never touches the
+   * B2 leakage-probe UI (`probe`) nor its single-fire guard.
+   */
+  const playProbe = async (sid: string, durationMs: number, kind: "probe" | "reference" = "probe") => {
+    const report: (next: ProbeUi) => void = kind === "probe" ? setProbe : () => undefined;
+    report({ status: "playing", progress: 0 });
     const player = await (playerPromiseRef.current ?? loadPlayer());
     if (closedRef.current || sessionIdRef.current !== sid) return;
     if (!player) {
-      setProbe({ status: "error" });
+      report({ status: "error" });
       return;
     }
     try {
       await player.play({
         durationSec: Number.isFinite(durationMs) && durationMs > 0 ? durationMs / 1000 : undefined,
-        onProgress: (fraction) => setProbe({ status: "playing", progress: clamp01(fraction) }),
+        onProgress: (fraction) => report({ status: "playing", progress: clamp01(fraction) }),
       });
-      setProbe({ status: "done" });
+      report({ status: "done" });
     } catch (err) {
       const aborted = err instanceof Error && err.name === "AbortError";
-      if (!aborted) setProbe({ status: "error" });
+      if (!aborted) report({ status: "error" });
     } finally {
       if (playerRef.current === player) disposePlayer();
     }
@@ -649,6 +703,13 @@ export function CalibrationWizard({
         }
         if (msg.stage === "applied") return true;
         if (phaseRef.current === "review") return true; // the draft is already on screen
+        if (msg.stage === "awaiting_room_placement") {
+          // Step-B1 result from the kiosk (the stage itself does not change).
+          if (msg.detail === "reference_ok" || msg.detail === "reference_weak") {
+            clearRefTimeout();
+            setRefStatus(msg.detail === "reference_ok" ? "ok" : "weak");
+          }
+        }
         setStage(msg.stage);
         setProgress(Math.max(0, Math.min(100, msg.progress)));
         if (phaseRef.current === "starting") setPhase("running");
@@ -659,6 +720,12 @@ export function CalibrationWizard({
         if (probePlayedSessionRef.current === msg.session_id) return true;
         probePlayedSessionRef.current = msg.session_id;
         void playProbe(msg.session_id, msg.duration_ms);
+        return true;
+      }
+      case "CALIBRATION_PLAY_REFERENCE": {
+        // Step-B1 reference (owner only): no probePlayedSessionRef — that guards the B2 probe.
+        if (msg.session_id !== sessionIdRef.current) return false;
+        void playProbe(msg.session_id, msg.duration_ms, "reference");
         return true;
       }
       case "CALIBRATION_RESULT": {
@@ -717,7 +784,12 @@ export function CalibrationWizard({
     if (!sessionGone) {
       setNotice(text);
       // e.g. LEAKAGE_READY refused (invalid_stage): let the admin tap Ready again.
-      if (stage === "awaiting_room_placement") setLeakageReadySent(false);
+      if (stage === "awaiting_room_placement") {
+        setLeakageReadySent(false);
+        // …or a refused REFERENCE_READY: unblock both buttons.
+        clearRefTimeout();
+        setRefStatus((s) => (s === "running" ? "idle" : s));
+      }
     } else if (phaseRef.current === "review") {
       endSessionLocal();
       setNotice(text);
@@ -791,6 +863,18 @@ export function CalibrationWizard({
     else if (!was) onReconnectedRef.current();
   }, [connected]);
   useEffect(() => clearResumeGrace, [clearResumeGrace]);
+  useEffect(() => clearRefTimeout, [clearRefTimeout]);
+
+  // C-C5: flush an ABORT requested while offline as soon as the socket is back.
+  useEffect(() => {
+    const pending = pendingAbortRef.current;
+    if (!connected || !pending) return;
+    if (
+      sendCalibrationCommand({ type: "CALIBRATION_ABORT", zone_id: pending.zoneId, session_id: pending.sessionId })
+    ) {
+      pendingAbortRef.current = null;
+    }
+  }, [connected, sendCalibrationCommand]);
 
   // Mode B: warm the probe-player chunk while the admin walks into the counseling room.
   useEffect(() => {
@@ -807,6 +891,7 @@ export function CalibrationWizard({
     const playerHolder = playerRef;
     const genRef = playerGenRef;
     const ctxRef = audioCtxRef;
+    const pendingAbort = pendingAbortRef;
     closed.current = false;
     return () => {
       closed.current = true;
@@ -815,6 +900,13 @@ export function CalibrationWizard({
         sendCalibrationCommand({ type: "CALIBRATION_ABORT", zone_id: zoneId, session_id: sid });
         sessionRef.current = null;
       }
+      // Last chance for an offline-close ABORT (no-op while still disconnected — the server's
+      // owner grace window then cancels the session and releases the kiosk mic).
+      const pending = pendingAbort.current;
+      if (pending && pending.sessionId !== sid) {
+        sendCalibrationCommand({ type: "CALIBRATION_ABORT", zone_id: pending.zoneId, session_id: pending.sessionId });
+      }
+      pendingAbort.current = null;
       genRef.current += 1;
       playerHolder.current?.dispose();
       playerHolder.current = null;
@@ -980,10 +1072,56 @@ export function CalibrationWizard({
                   </li>
                 ))}
               </ol>
+
+              {/* Step-B1 (optional, recommended): 1 m reference in front of the kiosk. */}
+              <div className="mt-4 rounded-xl border border-dashed border-[var(--border-hairline)] bg-[#F6F4EF] p-3">
+                <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">{cal.refHint}</p>
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <button
+                    id="cal-reference-ready"
+                    type="button"
+                    onClick={handleReferenceReady}
+                    disabled={refStatus === "running"}
+                    aria-busy={refStatus === "running"}
+                    className={GHOST_BTN}
+                  >
+                    {refStatus === "running" ? (
+                      <LoaderCircle className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                    ) : (
+                      <Mic className="h-4 w-4" aria-hidden="true" />
+                    )}
+                    {refStatus === "running" ? cal.refMeasuring : cal.refMeasureBtn}
+                  </button>
+                  <span aria-live="polite" className="contents">
+                    {refStatus === "ok" && (
+                      <span
+                        data-testid="cal-reference-status"
+                        data-status="ok"
+                        className="inline-flex items-center gap-1 rounded-full bg-[#E3EFE6] px-2.5 py-1 text-[11px] font-semibold text-[#2E6B45]"
+                      >
+                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                        {cal.refDoneOk}
+                      </span>
+                    )}
+                    {refStatus === "weak" && (
+                      <span
+                        data-testid="cal-reference-status"
+                        data-status="weak"
+                        className="inline-flex items-center gap-1 rounded-full bg-[#F6E9DF] px-2.5 py-1 text-[11px] font-semibold text-[#9E6B4D]"
+                      >
+                        <CircleAlert className="h-3.5 w-3.5" aria-hidden="true" />
+                        {cal.refDoneWeak}
+                      </span>
+                    )}
+                  </span>
+                </div>
+              </div>
+
               <button
                 id="calibration-leakage-ready"
                 type="button"
                 onClick={handleLeakageReady}
+                disabled={refStatus === "running" || probe.status === "playing"}
                 className={`${PRIMARY_BTN} mt-4 w-full`}
               >
                 <AudioLines className="h-4 w-4" aria-hidden="true" />

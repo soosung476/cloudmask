@@ -272,6 +272,17 @@ export interface CalibrationLeakageReadyCommand {
   request_id?: string;
 }
 
+/**
+ * Remote → Server: Mode B Step-B1 (optional) — the phone stands 1 m in front of the kiosk; the
+ * kiosk captures a 3 s reference while the phone plays it (answered by CALIBRATION_PLAY_REFERENCE).
+ */
+export interface CalibrationReferenceReadyCommand {
+  type: "CALIBRATION_REFERENCE_READY";
+  zone_id: string;
+  session_id: string;
+  request_id?: string;
+}
+
 /** Remote → Server: A/B listening ("off" = saved profile, "bypass" = stock presets). */
 export interface CalibrationPreviewCommand {
   type: "CALIBRATION_PREVIEW";
@@ -299,6 +310,7 @@ export interface CalibrationResumeCommand {
 
 export type RemoteCalibrationCommand =
   | CalibrationStartCommand
+  | CalibrationReferenceReadyCommand
   | CalibrationLeakageReadyCommand
   | CalibrationPreviewCommand
   | CalibrationAbortCommand
@@ -326,6 +338,14 @@ export interface CalibrationStatusMessage {
 /** Server → the initiating Remote: play the ~6s LTASS probe from this phone (Mode B; no recording). */
 export interface CalibrationPlayProbeMessage {
   type: "CALIBRATION_PLAY_PROBE";
+  zone_id: string;
+  session_id: string;
+  duration_ms: number;
+}
+
+/** Server → the owner Remote: play the 3 s LTASS reference 1 m in front of the kiosk (Mode B Step-B1). */
+export interface CalibrationPlayReferenceMessage {
+  type: "CALIBRATION_PLAY_REFERENCE";
   zone_id: string;
   session_id: string;
   duration_ms: number;
@@ -363,6 +383,7 @@ export type RemoteCalibrationServerMessage =
   | CalibrationStartedMessage
   | CalibrationStatusMessage
   | CalibrationPlayProbeMessage
+  | CalibrationPlayReferenceMessage
   | CalibrationResultMessage
   | CalibrationCancelledMessage
   | CalibrationResumedMessage;
@@ -389,6 +410,13 @@ export interface KioskCalibrationStartLeakageMessage {
   session_id: string;
 }
 
+/** Server → Kiosk: Mode B Step-B1 — capture the phone's 3 s reference played 1 m in front. */
+export interface CalibrationStartReferenceMessage {
+  type: "CALIBRATION_START_REFERENCE";
+  zone_id: string;
+  session_id: string;
+}
+
 /** Server → Kiosk: A/B preview via `engine.setCalibrationPreview` (profile | "off" | "bypass"). */
 export interface KioskCalibrationPreviewMessage {
   type: "CALIBRATION_PREVIEW";
@@ -411,6 +439,7 @@ export type KioskServerMessage =
   | { type: "HEARTBEAT_ACK"; server_time?: string }
   | KioskCalibrationStartMessage
   | KioskCalibrationStartLeakageMessage
+  | CalibrationStartReferenceMessage
   | KioskCalibrationPreviewMessage
   | KioskCalibrationAbortMessage;
 

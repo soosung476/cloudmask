@@ -83,7 +83,8 @@ interface UseRemoteSocketOptions {
   onCommandError?: (err: RemoteCommandError) => void;
   /**
    * Every Room Calibration server message: CALIBRATION_STARTED (also resolves `startCalibration`),
-   * CALIBRATION_STATUS, CALIBRATION_PLAY_PROBE, CALIBRATION_RESULT and CALIBRATION_CANCELLED.
+   * CALIBRATION_STATUS, CALIBRATION_PLAY_PROBE, CALIBRATION_PLAY_REFERENCE (owner only),
+   * CALIBRATION_RESULT, CALIBRATION_CANCELLED and CALIBRATION_RESUMED.
    * Broadcasts reach every admin socket of the clinic, so callers must filter by `session_id`.
    */
   onCalibrationMessage?: (msg: RemoteCalibrationServerMessage) => void;
@@ -94,7 +95,18 @@ interface UseRemoteSocketOptions {
   onCalibrationError?: (err: RemoteCommandError) => void;
   /** Socket rejected with 4401: caller should refresh the access token (which re-runs the hook). */
   onUnauthorized: () => void;
+  /**
+   * C-C5: cap reconnect backoff at `FAST_RECONNECT_MAX_MS` (e.g. while a calibration session is
+   * active, so Mode B's 15 s owner grace window is not eaten by exponential backoff). Read through
+   * a ref — toggling it never tears down an open socket.
+   */
+  fastReconnect?: boolean;
 }
+
+/** Upper bound on the reconnect delay while `fastReconnect` is on. */
+export const FAST_RECONNECT_MAX_MS = 1500;
+/** Upper bound honoured for a ws-ticket 429 `Retry-After`. */
+const MAX_RETRY_AFTER_SEC = 60;
 
 function newRequestId(): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) return crypto.randomUUID();
@@ -119,13 +131,20 @@ export function useRemoteSocket({
   onCalibrationMessage,
   onCalibrationError,
   onUnauthorized,
+  fastReconnect = false,
 }: UseRemoteSocketOptions) {
   const [connection, setConnection] = useState<{ token: string | null; open: boolean }>({
     token: null,
     open: false,
   });
   const wsRef = useRef<WebSocket | null>(null);
+  const fastReconnectRef = useRef(fastReconnect);
+  useEffect(() => {
+    fastReconnectRef.current = fastReconnect;
+  }, [fastReconnect]);
   const pendingRef = useRef(new Map<string, PendingCommand>());
+  /** Offline CALIBRATION_ABORT commands survive CalibrationWizard unmount and flush on reconnect. */
+  const pendingAbortsRef = useRef<RemoteCalibrationCommand[]>([]);
   const handlersRef = useRef({
     onZoneSync,
     onDeviceStatus,
@@ -164,9 +183,16 @@ export function useRemoteSocket({
       }
     };
 
-    const scheduleReconnect = () => {
+    const scheduleReconnect = (overrideMs?: number, allowFast = true) => {
       if (disposed || stopped || reconnectTimer !== null) return;
-      const delay = backoffDelay(attempt);
+      const backoff = backoffDelay(attempt);
+      const fastJittered = Math.round(FAST_RECONNECT_MAX_MS * (0.75 + Math.random() * 0.25));
+      const delay =
+        overrideMs !== undefined
+          ? overrideMs
+          : allowFast && (fastReconnectRef.current || pendingAbortsRef.current.length > 0)
+            ? Math.min(backoff, fastJittered)
+            : backoff;
       attempt += 1;
       reconnectTimer = window.setTimeout(() => {
         reconnectTimer = null;
@@ -223,6 +249,7 @@ export function useRemoteSocket({
         }
         case "CALIBRATION_STATUS":
         case "CALIBRATION_PLAY_PROBE":
+        case "CALIBRATION_PLAY_REFERENCE":
         case "CALIBRATION_RESULT":
         case "CALIBRATION_CANCELLED":
         case "CALIBRATION_RESUMED":
@@ -261,7 +288,16 @@ export function useRemoteSocket({
           handlersRef.current.onUnauthorized();
           return;
         }
-        // Network / 5xx / 429: back off and retry.
+        if (err instanceof ApiError && err.status === 429) {
+          if (typeof err.retryAfterSec === "number" && Number.isFinite(err.retryAfterSec) && err.retryAfterSec > 0) {
+            // Rate-limited: honour the server's Retry-After (capped) instead of hammering it.
+            scheduleReconnect(Math.min(MAX_RETRY_AFTER_SEC, Math.ceil(err.retryAfterSec)) * 1000, false);
+          } else {
+            scheduleReconnect(undefined, false);
+          }
+          return;
+        }
+        // Network / 5xx: back off and retry.
         scheduleReconnect();
         return;
       }
@@ -280,6 +316,17 @@ export function useRemoteSocket({
       ws.onopen = () => {
         if (disposed || socket !== ws) return;
         attempt = 0;
+        const aborts = pendingAbortsRef.current;
+        if (aborts.length > 0) {
+          pendingAbortsRef.current = [];
+          for (const cmd of aborts) {
+            try {
+              ws.send(JSON.stringify(cmd));
+            } catch {
+              // socket dropped immediately; onclose handles reconnect
+            }
+          }
+        }
         setConnection({ token, open: true });
       };
       ws.onmessage = (event) => {
@@ -418,11 +465,23 @@ export function useRemoteSocket({
    */
   const sendCalibrationCommand = useCallback((cmd: RemoteCalibrationCommand): boolean => {
     const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      if (cmd.type === "CALIBRATION_ABORT") {
+        // Deduplicate by zone_id+session_id so repeated offline clicks queue once.
+        const exists = pendingAbortsRef.current.some(
+          (c) => c.type === "CALIBRATION_ABORT" && c.zone_id === cmd.zone_id && c.session_id === cmd.session_id
+        );
+        if (!exists) pendingAbortsRef.current.push(cmd);
+      }
+      return false;
+    }
     try {
       ws.send(JSON.stringify(cmd));
       return true;
     } catch {
+      if (cmd.type === "CALIBRATION_ABORT") {
+        pendingAbortsRef.current.push(cmd);
+      }
       return false;
     }
   }, []);

@@ -64,6 +64,8 @@ CALIBRATION_STAGES = frozenset(
 CALIBRATION_TERMINAL_STAGES = frozenset({"applied", "cancelled", "error"})
 CALIBRATION_DETAIL_MAX_CHARS = 240
 CALIBRATION_PROBE_DURATION_MS = 6000
+# Mode B Step-B1: optional 3 s LTASS reference played by the phone 1 m in front of the kiosk.
+CALIBRATION_REFERENCE_DURATION_MS = 3000
 # Raw frame cap enforced before JSON parsing (calibration profiles are ≤ 8 KB serialized).
 WS_MAX_MESSAGE_BYTES = 65536
 
@@ -95,6 +97,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Retry-After"],
 )
 
 
@@ -771,6 +774,61 @@ async def _handle_calibration_leakage_ready(websocket: WebSocket, clinic_id: str
         )
 
 
+async def _handle_calibration_reference_ready(
+    websocket: WebSocket, clinic_id: str, user_id: str, msg: dict
+) -> None:
+    """Mode B Step-B1 (optional): the owner phone stands 1 m in front of the kiosk and plays a
+    3 s LTASS reference while the kiosk captures it. The stage stays awaiting_room_placement so
+    CALIBRATION_LEAKAGE_READY works with or without this step."""
+    request_id = _request_id(msg)
+    session = await _remote_calibration_session(websocket, clinic_id, msg, request_id, owner_user_id=user_id)
+    if session is None:
+        return
+    if session.mode != "dual":
+        await websocket.send_json(
+            _command_error(
+                "듀얼 기기 세션이 아닙니다.", "invalid_mode", request_id, session.zone_id, session.session_id
+            )
+        )
+        return
+    if session.phase != "measuring" or session.stage != "awaiting_room_placement":
+        await websocket.send_json(
+            _command_error(
+                "1m 기준 측정은 방 안 배치 확인 단계에서만 가능합니다.",
+                "invalid_stage",
+                request_id,
+                session.zone_id,
+                session.session_id,
+            )
+        )
+        return
+    live = ws_manager.kiosk_live(session.device_id)
+    delivered = False
+    if live is not None and live.zone_id == session.zone_id:
+        ws_manager.touch_calibration(session.zone_id, session.session_id)
+        delivered = await ws_manager.send_to_kiosk(
+            session.device_id,
+            {"type": "CALIBRATION_START_REFERENCE", "zone_id": session.zone_id, "session_id": session.session_id},
+        )
+    if not delivered:
+        if ws_manager.cancel_calibration(session.zone_id, session.session_id) is not None:
+            await ws_manager.announce_calibration_cancelled(session, "kiosk_offline", notify_kiosk=False)
+        await websocket.send_json(
+            _command_error(
+                "대기실 태블릿이 오프라인입니다.", "kiosk_offline", request_id, session.zone_id, session.session_id
+            )
+        )
+        return
+    await websocket.send_json(
+        {
+            "type": "CALIBRATION_PLAY_REFERENCE",
+            "zone_id": session.zone_id,
+            "session_id": session.session_id,
+            "duration_ms": CALIBRATION_REFERENCE_DURATION_MS,
+        }
+    )
+
+
 async def _handle_calibration_preview(websocket: WebSocket, clinic_id: str, user_id: str, msg: dict) -> None:
     request_id = _request_id(msg)
     session = await _remote_calibration_session(websocket, clinic_id, msg, request_id, owner_user_id=user_id)
@@ -851,6 +909,7 @@ async def _handle_calibration_resume(websocket: WebSocket, clinic_id: str, user_
 
 _CALIBRATION_REMOTE_HANDLERS = {
     "CALIBRATION_START": _handle_calibration_start,
+    "CALIBRATION_REFERENCE_READY": _handle_calibration_reference_ready,
     "CALIBRATION_LEAKAGE_READY": _handle_calibration_leakage_ready,
     "CALIBRATION_PREVIEW": _handle_calibration_preview,
     "CALIBRATION_ABORT": _handle_calibration_abort,

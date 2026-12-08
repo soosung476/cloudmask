@@ -341,11 +341,40 @@ export function lowEndBoostCapDb(roomResponseRelDb: ArrayLike<number>): number {
   return CAL_BOUNDS.eqGainMax * t;
 }
 
-/** Cut-first asymmetric 6-band EQ (§4.4 step 1). */
+/** Joint overlap-compensation refinement (C-H3): damped projected fixed-point iterations. */
+const EQ_JOINT_ITERATIONS = 6;
+const EQ_JOINT_DAMPING = 0.5;
+
+/** Cascaded 6-band peaking-EQ response (dB) at each EQ centre frequency. */
+function cascadedEqAtCentresDb(gains: readonly number[]): number[] {
+  const coeffs = CAL_EQ_FREQS.map((freq, j) =>
+    biquadCoefficients({ type: "peaking", freq, q: CAL_EQ_QS[j], gainDb: gains[j] }, CAL_SAMPLE_RATE)
+  );
+  return CAL_EQ_FREQS.map((freq) => {
+    const w = (2 * Math.PI * freq) / CAL_SAMPLE_RATE;
+    let magSq = 1;
+    for (const c of coeffs) magSq *= biquadMagSq(c, w);
+    return 10 * Math.log10(Math.max(1e-30, magSq));
+  });
+}
+
+/**
+ * Cut-first asymmetric 6-band EQ (§4.4 step 1).
+ *
+ * Per-band targets and hard ceilings follow the cut-first / anti-null / 200 Hz room-null /
+ * continuous low-end taper / small-speaker / harshness rules. Because the peaking skirts of
+ * adjacent bands overlap, setting each gain to its own target over-cuts (or over-boosts) broad
+ * features by 1.5–2.5 dB; the gains are therefore jointly refined (C-H3) so the ACTUAL cascaded
+ * response at every centre frequency matches the (capped) target, while each gain stays inside
+ * [eqGainMin, its hard ceiling] and between 0 and its own target. An isolated band has no
+ * neighbour skirt, so it is unchanged.
+ */
 export function computeRoomEqBands(roomResponseRelDb: ArrayLike<number>, speakerClass: SpeakerClass): RoomEqBand[] {
   const smooth = smoothedResponse(roomResponseRelDb);
   const small = isSmallSpeaker(speakerClass, roomResponseRelDb);
-  return CAL_EQ_FREQS.map((freq, j): RoomEqBand => {
+  const lo = CAL_BOUNDS.eqGainMin;
+  const hi: number[] = [];
+  const target = CAL_EQ_FREQS.map((freq, j): number => {
     const raw = sampleResponse(roomResponseRelDb, freq);
     // Peaks (cut-first): strongest analysis band within ±¼ octave of the EQ centre, so a
     // resonance falling between two 1/3-octave bands is not under-estimated by interpolation.
@@ -355,28 +384,48 @@ export function computeRoomEqBands(roomResponseRelDb: ArrayLike<number>, speaker
     }
     // Dips: take the shallower of raw vs smoothed (narrow standing-wave nulls are not boosted).
     const delta = peak > 0 ? peak : Math.max(raw, sampleResponse(smooth, freq));
-    let g = delta > 0 ? Math.max(CAL_BOUNDS.eqGainMin, -0.8 * delta) : Math.min(CAL_BOUNDS.eqGainMax, -0.45 * delta);
+    const desired = delta > 0 ? -0.8 * delta : -0.45 * delta;
+    let ceil: number = CAL_BOUNDS.eqGainMax;
     if (freq === 200) {
       // The speaker's own monotonic roll-off (160/200 Hz) is governed by the continuous low-end
       // taper; genuine standing-wave nulls (from 250 Hz up, or a sharp 200 Hz dip ≥ 3 dB below
       // 160 Hz) keep the hard anti-null cap.
-      g = Math.min(g, lowEndBoostCapDb(roomResponseRelDb));
+      ceil = Math.min(ceil, lowEndBoostCapDb(roomResponseRelDb));
       const h160 = finiteOr(roomResponseRelDb[IDX_160], 0);
       const h200 = finiteOr(roomResponseRelDb[IDX_200], 0);
       const is200Null = h200 < NULL_DEPTH_DB && h200 < h160 - 3.0;
       if (is200Null || nearestNullDb(roomResponseRelDb, freq, 250) < NULL_DEPTH_DB) {
-        g = Math.min(g, NULL_PROXIMITY_BOOST_MAX_DB);
+        ceil = Math.min(ceil, NULL_PROXIMITY_BOOST_MAX_DB);
       }
     } else if (nearestNullDb(roomResponseRelDb, freq) < NULL_DEPTH_DB) {
       // A band next to a deep standing-wave null only gets a token lift (the null cannot be filled).
-      g = Math.min(g, NULL_PROXIMITY_BOOST_MAX_DB);
+      ceil = Math.min(ceil, NULL_PROXIMITY_BOOST_MAX_DB);
     }
-    if (small && freq === 200) g = Math.min(g, 0);
-    if (small && freq === 360) g = Math.min(g, CAL_BOUNDS.smallSpeaker360Max);
-    if (freq === 3200) g = Math.min(g, CAL_BOUNDS.eqHarshMax);
-    if (freq === 2000) g = Math.min(g, REFINE_2000_MAX_DB);
-    return { freq, q: CAL_EQ_QS[j], gain_db: round(g + 0, 2) };
+    if (small && freq === 200) ceil = Math.min(ceil, 0);
+    if (small && freq === 360) ceil = Math.min(ceil, CAL_BOUNDS.smallSpeaker360Max);
+    if (freq === 3200) ceil = Math.min(ceil, CAL_BOUNDS.eqHarshMax);
+    if (freq === 2000) ceil = Math.min(ceil, REFINE_2000_MAX_DB);
+    hi[j] = Math.max(lo, ceil);
+    // The target is the per-band desire already inside its hard limits, so the cascaded response
+    // (not just the band's own gain) never exceeds an anti-null / harshness / small-speaker cap.
+    return clamp(desired, lo, hi[j]);
   });
+
+  // Projection box per band: [lo_j, hi_j] ∩ [min(0, target_j), max(0, target_j)]. Overlap
+  // compensation may only SHRINK a band toward 0 (adjacent same-sign skirts add up), never flip its
+  // sign or exceed its own target, so: cut-first holds (no boost where a cut / flat is wanted), a
+  // flat band stays exactly 0 (an isolated band sees no neighbour skirt → identical, after the
+  // 2-decimal rounding, to the independent design), every hard cap holds, and the box is continuous in target_j.
+  const boxLo = target.map((t) => Math.max(lo, Math.min(0, t)));
+  const boxHi = target.map((t, j) => Math.min(hi[j], Math.max(0, t)));
+  const g = target.map((t, j) => clamp(t, boxLo[j], boxHi[j]));
+  for (let it = 0; it < EQ_JOINT_ITERATIONS; it++) {
+    const actual = cascadedEqAtCentresDb(g);
+    for (let j = 0; j < g.length; j++) {
+      g[j] = clamp(g[j] + EQ_JOINT_DAMPING * (target[j] - actual[j]), boxLo[j], boxHi[j]);
+    }
+  }
+  return CAL_EQ_FREQS.map((freq, j): RoomEqBand => ({ freq, q: CAL_EQ_QS[j], gain_db: round(g[j] + 0, 2) }));
 }
 
 // ---------------------------------------------------------------------------------------

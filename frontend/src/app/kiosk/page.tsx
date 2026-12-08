@@ -752,6 +752,14 @@ export default function KioskPage() {
           calibratorRef.current?.startLeakageCapture();
           return;
         }
+        case "CALIBRATION_START_REFERENCE": {
+          // Mode B Step-B1 (optional): capture the phone's 3 s reference played 1 m in front.
+          const session = remoteSessionRef.current;
+          if (!session || session.sessionId !== msg.session_id || session.serverAborted) return;
+          const cal = calibratorRef.current;
+          if (cal) void cal.startReferenceCapture().catch(() => undefined);
+          return;
+        }
         case "CALIBRATION_PREVIEW": {
           const session = remoteSessionRef.current;
           if (!session || session.sessionId !== msg.session_id || session.serverAborted || !engine) return;
@@ -794,6 +802,7 @@ export default function KioskPage() {
       if (
         msg.type === "CALIBRATION_START" ||
         msg.type === "CALIBRATION_START_LEAKAGE" ||
+        msg.type === "CALIBRATION_START_REFERENCE" ||
         msg.type === "CALIBRATION_PREVIEW" ||
         msg.type === "CALIBRATION_ABORT"
       ) {

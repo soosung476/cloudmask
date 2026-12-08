@@ -8,6 +8,7 @@
  *   T9     BoostController units: hangover without floor, boostCap, stuck-boost safety reset
  *   T10    "ai-degraded" (NLMS bypass + 2 dB cap)
  *   T11    reverberant waiting room (RT60 0.85 s, 96 ms echo tail): RT60-adaptive NLMS (8 taps)
+ *   T12    +50 ppm render/capture clock drift (echo 20 → 23 ms over 60 s): fractional drift tracking
  *
  * Runs the REAL production pipeline — `VoiceAiPipeline` from voice-ai.worker.ts
  * (EchoSuppressor → Gate 0 → SileroVadDetector(silero_vad_v5.onnx, onnxruntime-web WASM) →
@@ -205,6 +206,7 @@ async function runPipeline(mic, ref, hooks = {}) {
   }
   if (pipe.consecutiveInferErrors > 0) throw new Error("inference errors during run");
   tr.nlmsTaps = pipe.echo.nlmsTaps;
+  tr.driftPpm = pipe.echo.clockDriftPpm ?? 0;
   await pipe.dispose();
   return tr;
 }
@@ -260,13 +262,31 @@ function longReverbEcho(ref, { delayMs, rt60, tailMs = 96, wetDb = 0, seed }) {
   return scaleInPlace(echo, Math.sqrt(meanSquare(ref) / Math.max(meanSquare(echo), 1e-20)) * dbToAmp(ECHO_GAIN_DB));
 }
 
-function selfOutput(mode, seconds, seed, { delayMs, jitterMs = 0, refGain = null, longRt60 = null }) {
+/**
+ * Render/capture clock drift (T12): resamples the captured echo so its delay grows linearly by
+ * `ppm` (+50 ppm → +0.8 samples/s, +3 ms after 60 s), linear fractional-sample interpolation.
+ */
+function clockDrift(x, ppm) {
+  const eps = ppm * 1e-6;
+  const n = x.length;
+  const y = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const pos = i - eps * i;
+    const i0 = Math.floor(pos);
+    const fr = pos - i0;
+    if (i0 >= 0 && i0 + 1 < n) y[i] = x[i0] * (1 - fr) + x[i0 + 1] * fr;
+  }
+  return y;
+}
+
+function selfOutput(mode, seconds, seed, { delayMs, jitterMs = 0, refGain = null, longRt60 = null, driftPpm = 0 }) {
   const ref = makeReference(mode, seconds, seed, MASKER_DB);
   if (refGain) for (let i = 0; i < ref.length; i++) ref[i] *= refGain(i);
-  const echo =
+  let echo =
     longRt60 !== null
       ? longReverbEcho(ref, { delayMs, rt60: longRt60, seed: seed + 11 })
       : roomEcho(ref, { delayMs, jitterMs, gainDb: ECHO_GAIN_DB, seed: seed + 11 });
+  if (driftPpm) echo = clockDrift(echo, driftPpm);
   const mic = Float32Array.from(echo);
   mixInto(mic, backgroundNoise(mic.length, seed + 23, BG_DB));
   return { ref, echo, mic };
@@ -837,6 +857,55 @@ async function T11(speech) {
 }
 
 // ---------------------------------------------------------------------------
+// T12 — +50 ppm render/capture clock drift (V-H1 fractional drift tracking)
+// ---------------------------------------------------------------------------
+
+async function T12(speech) {
+  const PPM = 50;
+  const BASE_MS = 20;
+  const eo = { delayMs: BASE_MS, driftPpm: PPM };
+  /** True echo delay (ms) at the end of frame i. */
+  const trueDelayMs = (i) => BASE_MS + PPM * 1e-3 * (((i + 1) * FRAME) / SR);
+  const tail10 = (tr) => meanOf(tr.erle, Math.max(0, tr.n - Math.ceil(10 / FRAME_SEC)));
+  const parts = [];
+
+  // (a) 60 s of masker only while the echo delay ramps 20 → 23 ms.
+  let worstBoost = 0;
+  let worstErr = 0;
+  let minErle = Infinity;
+  for (const [k, mode] of ["cloud", "blue_sky"].entries()) {
+    const { ref, mic } = selfOutput(mode, 60, 1200 + k, eo);
+    const tr = await runPipeline(mic, ref);
+    const mx = maxOf(tr.boost);
+    const err = Math.abs(tr.delayMs[tr.n - 1] - trueDelayMs(tr.n - 1));
+    const erle = tail10(tr);
+    worstBoost = Math.max(worstBoost, mx);
+    worstErr = Math.max(worstErr, err);
+    minErle = Math.min(minErle, erle);
+    parts.push(
+      `${mode}: max ${f2(mx)} dB, final delay ${f2(tr.delayMs[tr.n - 1])} ms (true ${f2(trueDelayMs(tr.n - 1))}, ` +
+        `err ${f2(err)}), drift est ${f2(tr.driftPpm)} ppm, ERLE(last 10 s) ${f2(erle)} dB${activeSegments(tr, 3)}`
+    );
+  }
+
+  // (b) Nearby talker while the clock drifts, SNR +6 dB.
+  const r = await speechScene(speech, nearbyTalker, 6, "canyon", 1210, eo);
+  parts.push(
+    `speech: TPR ${pct(r.tpr)} (raw VAD ${pct(r.vadTpr)}, ${r.pos} speech frames), peak ${f2(r.peak)} dB, ` +
+      `drift est ${f2(r.tr.driftPpm)} ppm, ERLE ${f2(r.erle)} dB`
+  );
+
+  record(
+    "T12",
+    `+${PPM} ppm clock drift over 60 s (echo ${BASE_MS} → ${BASE_MS + 3} ms): fractional drift tracking`,
+    worstBoost <= 0.2 && worstErr <= 3 && minErle >= 6 && r.tpr >= 0.9 && r.peak >= 2.0,
+    `silent max ${worstBoost.toFixed(3)} dB (≤ 0.2), final delay err ${f2(worstErr)} ms (≤ 3), ERLE ${f2(minErle)} dB (≥ 6), ` +
+      `speech TPR ${pct(r.tpr)} (≥ 90%), peak ${f2(r.peak)} dB (≥ 2.0)`,
+    parts.join(" | ")
+  );
+}
+
+// ---------------------------------------------------------------------------
 // 6. Main
 // ---------------------------------------------------------------------------
 
@@ -868,6 +937,7 @@ async function main() {
   if (run("T9")) await T9();
   if (run("T10")) await T10(speech);
   if (run("T11")) await T11(speech);
+  if (run("T12")) await T12(speech);
 
   const meanInfer = inferTimes.reduce((a, b) => a + b, 0) / Math.max(1, inferTimes.length);
   const p95Infer = percentile(inferTimes, 0.95);

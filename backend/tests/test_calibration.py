@@ -1115,6 +1115,90 @@ def test_other_socket_cannot_hijack_leakage_ready_or_preview(client, api, owner,
     assert zid not in ws_manager.calibration_sessions
 
 
+def test_mode_b_optional_reference_capture_relay(client, api, owner, live):
+    """C-C2 Step-B1: the owner phone plays a 3 s reference 1 m in front of the kiosk (optional)."""
+    initiator, kiosk, zid = live["remote"], live["kiosk"], owner["zone_id"]
+    sid = start(initiator, kiosk, zid, "dual")
+
+    # Too early: the kiosk is still measuring ambient/sweep.
+    initiator.send_json({"type": "CALIBRATION_REFERENCE_READY", "zone_id": zid, "session_id": sid, "request_id": "e"})
+    err = initiator.receive_json()
+    assert err["type"] == "COMMAND_ERROR" and err["code"] == "invalid_stage" and err["request_id"] == "e"
+
+    with client.websocket_connect(f"/ws/remote?token={owner['access_token']}") as observer:
+        _status(kiosk, sid, "awaiting_room_placement", 65)
+        assert recv_type(initiator, "CALIBRATION_STATUS")["stage"] == "awaiting_room_placement"
+        assert recv_type(observer, "CALIBRATION_STATUS")["stage"] == "awaiting_room_placement"
+
+        # A non-owner socket of the same clinic is rejected and nothing reaches the kiosk.
+        observer.send_json({"type": "CALIBRATION_REFERENCE_READY", "zone_id": zid, "session_id": sid, "request_id": "o"})
+        err = observer.receive_json()
+        assert err["code"] == "not_session_owner" and err["status"] == 403 and err["request_id"] == "o"
+        sync_kiosk(kiosk, initiator, observer)
+
+        initiator.send_json({"type": "CALIBRATION_REFERENCE_READY", "zone_id": zid, "session_id": sid, "request_id": "ref"})
+        cmd = recv_type(kiosk, "CALIBRATION_START_REFERENCE")
+        assert cmd == {"type": "CALIBRATION_START_REFERENCE", "zone_id": zid, "session_id": sid}
+        play = recv_type(initiator, "CALIBRATION_PLAY_REFERENCE")
+        assert play == {
+            "type": "CALIBRATION_PLAY_REFERENCE",
+            "zone_id": zid,
+            "session_id": sid,
+            "duration_ms": 3000,
+        }
+        ping(observer)  # the observer never got the reference cue
+        session = ws_manager.get_calibration(zid, sid)
+        assert session.stage == "awaiting_room_placement" and session.probe_sent is False
+
+        # The kiosk reports the reference result without leaving room placement.
+        kiosk.send_json(
+            {
+                "type": "CALIBRATION_STATUS",
+                "session_id": sid,
+                "stage": "awaiting_room_placement",
+                "progress": 65,
+                "detail": "reference_ok",
+            }
+        )
+        assert recv_type(initiator, "CALIBRATION_STATUS")["detail"] == "reference_ok"
+        assert recv_type(observer, "CALIBRATION_STATUS")["detail"] == "reference_ok"
+
+        # B2 still transitions cleanly and the leakage probe is delivered once to the owner only.
+        initiator.send_json({"type": "CALIBRATION_LEAKAGE_READY", "zone_id": zid, "session_id": sid})
+        assert recv_type(kiosk, "CALIBRATION_START_LEAKAGE")["session_id"] == sid
+        assert ws_manager.get_calibration(zid, sid).stage == "measuring_leakage"
+        _status(kiosk, sid, "measuring_leakage", 70)
+        assert recv_type(initiator, "CALIBRATION_STATUS")["stage"] == "measuring_leakage"
+        assert initiator.receive_json()["type"] == "CALIBRATION_PLAY_PROBE"
+        assert recv_type(observer, "CALIBRATION_STATUS")["stage"] == "measuring_leakage"
+        ping(observer)
+
+        # Reference is no longer allowed once B2 started.
+        initiator.send_json({"type": "CALIBRATION_REFERENCE_READY", "zone_id": zid, "session_id": sid, "request_id": "late"})
+        err = initiator.receive_json()
+        assert err["code"] == "invalid_stage" and err["request_id"] == "late"
+
+    # Mode A sessions reject the B1 reference step.
+    sid_a = start(initiator, kiosk, zid, "single", request_id="r2")
+    initiator.send_json({"type": "CALIBRATION_REFERENCE_READY", "zone_id": zid, "session_id": sid_a, "request_id": "a"})
+    err = recv_type(initiator, "COMMAND_ERROR")
+    assert err["code"] == "invalid_mode" and err["request_id"] == "a" and err["session_id"] == sid_a
+
+
+def test_mode_b_reference_ready_to_offline_kiosk_cancels_session(client, api, owner, live, monkeypatch):
+    remote, kiosk, zid = live["remote"], live["kiosk"], owner["zone_id"]
+    sid = start(remote, kiosk, zid, "dual")
+    _status(kiosk, sid, "awaiting_room_placement", 65)
+    assert recv_type(remote, "CALIBRATION_STATUS")["stage"] == "awaiting_room_placement"
+    # Simulate the kiosk socket having gone stale for this zone.
+    monkeypatch.setattr(ws_manager, "kiosk_live", lambda _device_id: None)
+    remote.send_json({"type": "CALIBRATION_REFERENCE_READY", "zone_id": zid, "session_id": sid, "request_id": "x"})
+    assert recv_type(remote, "CALIBRATION_CANCELLED")["reason"] == "kiosk_offline"
+    err = recv_type(remote, "COMMAND_ERROR")
+    assert err["code"] == "kiosk_offline" and err["request_id"] == "x"
+    assert ws_manager.get_calibration(zid, sid) is None
+
+
 def test_sweep_expired_calibrations_announces():
     mgr = ConnectionManager()
     phone, kiosk = _FakeWs(), _FakeWs()

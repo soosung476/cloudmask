@@ -103,7 +103,8 @@ export interface RoomCalibratorTiming {
   stageDeadlinesMs: Partial<Record<CalibrationStage, number>>;
 }
 
-const WORKLET_URL = "/worklets/voice-capture.worklet.js?v=1";
+/** Same cache-busting version as AdaptiveVoiceSensor (6.2 kHz anti-alias LPF worklet). */
+const WORKLET_URL = "/worklets/voice-capture.worklet.js?v=3";
 const WORKLET_NAME = "cloudmask-voice-capture";
 const WORKLET_TIMEOUT_MS = 8000;
 const WORKER_READY_TIMEOUT_MS = 5000;

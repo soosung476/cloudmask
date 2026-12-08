@@ -57,11 +57,14 @@ export function getWsBaseUrl(): string {
 export class ApiError extends Error {
   status: number;
   code?: string;
-  constructor(status: number, message: string, code?: string) {
+  /** Seconds from a `Retry-After` header on HTTP 429 (P-H5); undefined when absent/invalid. */
+  retryAfterSec?: number;
+  constructor(status: number, message: string, code?: string, retryAfterSec?: number) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    if (retryAfterSec !== undefined) this.retryAfterSec = retryAfterSec;
   }
 }
 
@@ -155,19 +158,38 @@ async function rawRequest<T>(path: string, options: RequestOptions = {}): Promis
     return undefined as T;
   }
 
+  const retryAfterSec = res.status === 429 ? parseRetryAfter(res.headers.get("Retry-After")) : undefined;
   const text = await res.text();
   let data: { detail?: unknown; code?: string } | null = null;
   if (text) {
     try {
       data = JSON.parse(text);
     } catch {
-      throw new ApiError(res.status, `서버 응답 오류 (${res.status}): ${text.slice(0, 140)}`);
+      throw new ApiError(
+        res.status,
+        `서버 응답 오류 (${res.status}): ${text.slice(0, 140)}`,
+        undefined,
+        retryAfterSec,
+      );
     }
   }
   if (!res.ok) {
-    throw new ApiError(res.status, formatDetail(data?.detail) || "요청을 처리하지 못했습니다.", data?.code);
+    throw new ApiError(
+      res.status,
+      formatDetail(data?.detail) || "요청을 처리하지 못했습니다.",
+      data?.code,
+      retryAfterSec,
+    );
   }
   return data as T;
+}
+
+/** Numeric-seconds `Retry-After` only (the HTTP-date form is ignored). */
+function parseRetryAfter(value: string | null): number | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed || !/^\d+(\.\d+)?$/.test(trimmed)) return undefined;
+  const sec = Number(trimmed);
+  return Number.isFinite(sec) ? sec : undefined;
 }
 
 function formatDetail(detail: unknown): string {

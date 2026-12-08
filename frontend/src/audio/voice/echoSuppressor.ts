@@ -11,6 +11,9 @@
  *     cross-spectra accumulated over frames), during the 1.5 s calibration and every 2 s during
  *     non-speech frames with an audible reference. Accepted only when the peak-to-mean ratio (PMR)
  *     is high; small moves are smoothed, large moves (Bluetooth reconnect) need two agreeing windows.
+ *     Render/capture clock drift (USB / BT DAC, ±50 ppm) is learned from the slope of successive
+ *     estimates and followed every frame with a fractional-sample (linear-interpolated) reference
+ *     lag, so a drifting echo never forces a discrete realignment / NLMS weight reset.
  *  3. 256-pt STFT (√Hann analysis + synthesis = Hann, 50 % overlap, 128-sample hop, 129 bins):
  *     per-bin 4-tap (32 ms; 6 / 8 taps = 48 / 64 ms in reverberant rooms via setRt60()) complex
  *     NLMS on the delay-aligned reference as a two-filter (MDF-style) pair:
@@ -72,6 +75,29 @@ const DELAY_MARGIN = 96; // 6 ms
 const DELAY_LEAD_MIN = 32; // 2 ms: about to become non-causal
 const DELAY_LEAD_MAX = 192; // 12 ms: wasting tap span on pre-echo
 const DELAY_RESET_STEP = 48; // 3 ms
+
+/**
+ * Clock-drift tracking (V-H1). A USB / Bluetooth DAC whose clock runs ±50 ppm off the capture
+ * clock makes the echo delay ramp linearly (≈ 0.8 samples/s @ 16 kHz). The applied alignment lag
+ * `dFrac` is continuous (linear fractional-sample interpolation of the reference ring) and advances
+ * every frame at the estimated drift rate together with τ, so the lead τ − dFrac stays put and the
+ * echo never walks out of the [DELAY_LEAD_MIN, DELAY_LEAD_MAX] band (→ no realignment / weight
+ * reset). The drift is the slope between successive near GCC-PHAT estimates spaced ≥ 2 s apart;
+ * slopes beyond ±DRIFT_MAX_PPM (Bluetooth jitter: ±3 ms sinusoids reach ±2500 ppm) are rejected,
+ * so oscillatory jitter averages out to ≈ 0 ppm while a genuine linear ramp is tracked.
+ */
+const DRIFT_MAX_PPM = 150;
+const DRIFT_ALPHA = 0.25;
+const DRIFT_MIN_DT_SAMPLES = 32000; // ≥ 2 s between drift slope samples
+/** |drift| below this (ppm, ≈ 0.03 samples/s) is treated as 0 when advancing the alignment. */
+const DRIFT_APPLY_MIN_PPM = 2;
+/**
+ * Gentle re-centering of the lead (absorbs a residual drift-estimate error): when |τ − MARGIN −
+ * dFrac| exceeds the deadband, dFrac slews toward it by at most this many samples per frame
+ * (0.5 samples/s ≈ 31 ppm) — far below what the subband NLMS tracks without noticing.
+ */
+const LEAD_CENTER_DEADBAND = 32; // 2 ms (BT jitter wobble stays inside → no motion)
+const LEAD_CENTER_SLEW = 0.016;
 
 // ---- Calibration / settling --------------------------------------------------
 const CALIBRATION_FRAMES = Math.ceil(1.5 / FRAME_SEC); // 47
@@ -254,7 +280,16 @@ export class EchoSuppressor {
   private windowFrames = 0;
   private tau = 0; // estimated true delay (samples, fractional)
   private hasDelay = false;
-  private dUsed = 0; // applied alignment delay (samples)
+  private dUsed = 0; // applied alignment delay, rounded (samples) — lead-band bookkeeping
+  /** Applied alignment delay (samples, fractional): the reference is read at this lag. */
+  private dFrac = 0;
+  /** Estimated render/capture clock drift (ppm, + = echo delay grows), clamped ±DRIFT_MAX_PPM. */
+  private driftPpm = 0;
+  /** Anchor (window-center frame, raw GCC τ) of the last drift slope sample; -1 = none. */
+  private lastDelayTrackFrame = -1;
+  private lastDelayTrackTau = 0;
+  /** frameIndex of the first frame accumulated into the current GCC window (-1 = empty). */
+  private accStartFrame = -1;
   private pendingFar: number | null = null;
   private lastPmr = 0;
   private readonly gccPmrMin: number;
@@ -372,6 +407,11 @@ export class EchoSuppressor {
     return this.calibrating;
   }
 
+  /** Estimated render/capture clock drift (ppm) applied to the delay alignment (diagnostics). */
+  get clockDriftPpm(): number {
+    return this.driftPpm;
+  }
+
   /**
    * Seeds the alignment delay from an external measurement (Room Calibration AI). Valid hints
    * (0 < ms < 500) set τ / dUsed immediately; GCC-PHAT keeps refining it afterwards. `null` clears
@@ -388,6 +428,8 @@ export class EchoSuppressor {
     this.tau = (ms * SR) / 1000;
     this.hasDelay = true;
     this.pendingFar = null;
+    // τ was set externally: the drift slope anchor no longer belongs to this delay track.
+    this.lastDelayTrackFrame = -1;
     const nextD = Math.max(0, Math.round(this.tau) - DELAY_MARGIN);
     const step = Math.abs(nextD - this.dUsed);
     if (step === 0) return;
@@ -396,6 +438,7 @@ export class EchoSuppressor {
     const lead = Math.round(this.tau) - this.dUsed;
     if (lead >= DELAY_LEAD_MIN && lead <= DELAY_LEAD_MAX) return;
     this.dUsed = nextD;
+    this.dFrac = nextD;
     if (step >= DELAY_RESET_STEP) {
       // Weights were converged for the old alignment: restart them and re-converge quickly.
       this.resetAdaptiveFilter();
@@ -420,6 +463,8 @@ export class EchoSuppressor {
     this.tau = 0;
     this.hasDelay = false;
     this.dUsed = 0;
+    this.dFrac = 0;
+    this.resetDriftTracking();
     this.pendingFar = null;
     this.lastPmr = 0;
     this.anaMic.fill(0);
@@ -465,6 +510,8 @@ export class EchoSuppressor {
     this.beginCalibration();
     this.fastCouplingLeft = FAST_COUPLING_FRAMES;
     this.pendingFar = null;
+    // Device change / user request: the render clock may differ → re-learn the drift.
+    this.resetDriftTracking();
     this.resetGcc();
   }
 
@@ -558,12 +605,27 @@ export class EchoSuppressor {
 
     // ---- Stage 2A: GCC-PHAT delay tracking ----
     this.trackDelay(mic, T, refRawDb, ctl);
+    // Clock-drift tracking: τ and the applied lag advance smoothly at the estimated drift rate.
+    if (!this.calibrating && this.hasDelay) this.advanceDrift();
 
-    // Delay-aligned reference for this frame.
+    // Delay-aligned reference for this frame, read at the continuous lag dFrac (linear
+    // fractional-sample interpolation; an integer lag reads the ring exactly as before).
     const oldest = this.totalRef - REF_RING;
-    for (let i = 0; i < FRAME; i++) {
-      const t = T + i - this.dUsed;
-      this.dref[i] = t >= 0 && t >= oldest ? this.refRing[t % REF_RING] : 0;
+    const d0 = Math.floor(this.dFrac);
+    const frac = this.dFrac - d0;
+    if (frac <= 1e-9) {
+      for (let i = 0; i < FRAME; i++) {
+        const t = T + i - d0;
+        this.dref[i] = t >= 0 && t >= oldest ? this.refRing[t % REF_RING] : 0;
+      }
+    } else {
+      const g0 = 1 - frac;
+      for (let i = 0; i < FRAME; i++) {
+        const t = T + i - d0;
+        const a = t >= 0 && t >= oldest ? this.refRing[t % REF_RING] : 0;
+        const b = t - 1 >= 0 && t - 1 >= oldest ? this.refRing[(t - 1) % REF_RING] : 0;
+        this.dref[i] = g0 * a + frac * b;
+      }
     }
 
     // ---- Stage 2B: STFT subband NLMS + residual spectral subtraction ----
@@ -916,6 +978,64 @@ export class EchoSuppressor {
     this.accIm.fill(0);
     this.accFrames = 0;
     this.windowFrames = 0;
+    this.accStartFrame = -1;
+  }
+
+  private resetDriftTracking(): void {
+    this.driftPpm = 0;
+    this.lastDelayTrackFrame = -1;
+    this.lastDelayTrackTau = 0;
+  }
+
+  /** Center (frameIndex) of the current GCC accumulation window — the time its estimate refers to. */
+  private gccWindowCenter(): number {
+    return this.accStartFrame >= 0 ? 0.5 * (this.accStartFrame + this.frameIndex) : this.frameIndex;
+  }
+
+  /**
+   * Per-frame clock-drift advance (post-calibration): τ and the applied lag move by the estimated
+   * drift, plus a slow slew that re-centres the lead (τ − MARGIN − dFrac) once it leaves the
+   * deadband. Sub-sample per frame → the converged NLMS weights stay valid (no reset).
+   */
+  private advanceDrift(): void {
+    // Estimation noise on a fixed (wired) path stays well under DRIFT_APPLY_MIN_PPM: keep the
+    // integer alignment exact there (re-centering still absorbs any residual).
+    const ppm = Math.abs(this.driftPpm) < DRIFT_APPLY_MIN_PPM ? 0 : this.driftPpm;
+    const step = ppm * 1e-6 * FRAME;
+    this.tau = Math.max(0, Math.min(MAX_DELAY, this.tau + step));
+    let move = step;
+    const err = this.tau - DELAY_MARGIN - this.dFrac;
+    if (err > LEAD_CENTER_DEADBAND) move += Math.min(LEAD_CENTER_SLEW, err - LEAD_CENTER_DEADBAND);
+    else if (err < -LEAD_CENTER_DEADBAND) move -= Math.min(LEAD_CENTER_SLEW, -LEAD_CENTER_DEADBAND - err);
+    if (move === 0) return;
+    this.dFrac = Math.max(0, Math.min(MAX_DELAY, this.dFrac + move));
+    this.dUsed = Math.round(this.dFrac);
+  }
+
+  /** Re-anchors the drift slope at a raw GCC estimate (window center `frame`). */
+  private markDelayTrack(estTau: number, frame: number): void {
+    this.lastDelayTrackFrame = frame;
+    this.lastDelayTrackTau = estTau;
+  }
+
+  /**
+   * Drift slope sample from a near (small-move) GCC estimate. Anchors < 2 s old are kept so the
+   * baseline grows instead; implausible slopes (> ±150 ppm: jitter / outliers) are rejected but
+   * still re-anchor, so oscillatory Bluetooth jitter averages out to ≈ 0 ppm.
+   */
+  private updateDrift(estTau: number, frame: number): void {
+    if (this.lastDelayTrackFrame < 0) {
+      this.markDelayTrack(estTau, frame);
+      return;
+    }
+    const dtSamples = (frame - this.lastDelayTrackFrame) * FRAME;
+    if (dtSamples < DRIFT_MIN_DT_SAMPLES) return;
+    const instPpm = ((estTau - this.lastDelayTrackTau) / dtSamples) * 1e6;
+    if (Number.isFinite(instPpm) && Math.abs(instPpm) <= DRIFT_MAX_PPM) {
+      const next = this.driftPpm + DRIFT_ALPHA * (instPpm - this.driftPpm);
+      this.driftPpm = Math.max(-DRIFT_MAX_PPM, Math.min(DRIFT_MAX_PPM, next));
+    }
+    this.markDelayTrack(estTau, frame);
   }
 
   private resetAdaptiveFilter(): void {
@@ -944,7 +1064,7 @@ export class EchoSuppressor {
             ) {
               this.hintConfirmed = true;
             }
-            this.applyDelay(est.tau, est.pmr, true);
+            this.applyDelay(est.tau, est.pmr, true, this.gccWindowCenter());
           }
         }
       }
@@ -959,7 +1079,7 @@ export class EchoSuppressor {
     if (this.windowFrames >= DELAY_UPDATE_FRAMES) {
       if (this.accFrames >= GCC_MIN_FRAMES_PERIODIC) {
         const est = this.estimateGcc();
-        if (est) this.applyDelay(est.tau, est.pmr, false);
+        if (est) this.applyDelay(est.tau, est.pmr, false, this.gccWindowCenter());
       }
       this.resetGcc();
     }
@@ -968,12 +1088,13 @@ export class EchoSuppressor {
   private finishCalibrationEstimate(): void {
     if (this.accFrames >= GCC_MIN_FRAMES_CAL) {
       const est = this.estimateGcc();
-      if (est) this.applyDelay(est.tau, est.pmr, true);
+      if (est) this.applyDelay(est.tau, est.pmr, true, this.gccWindowCenter());
     }
     this.resetGcc();
   }
 
   private accumulateGcc(mic: Float32Array, T: number): void {
+    if (this.accFrames === 0) this.accStartFrame = this.frameIndex;
     const re = this.gRe;
     const im = this.gIm;
     re.fill(0);
@@ -1042,21 +1163,29 @@ export class EchoSuppressor {
     return { tau: Math.max(0, Math.min(MAX_DELAY, tau)), pmr };
   }
 
-  private applyDelay(newTau: number, pmr: number, direct: boolean): void {
+  /** `frame`: center (frameIndex) of the GCC window the estimate was measured over. */
+  private applyDelay(newTau: number, pmr: number, direct: boolean, frame: number): void {
     this.lastPmr = pmr;
     if (!this.hasDelay || direct) {
       this.tau = newTau;
       this.hasDelay = true;
       this.pendingFar = null;
+      this.markDelayTrack(newTau, frame);
     } else {
       const diff = newTau - this.tau;
       if (Math.abs(diff) <= DELAY_NEAR_SAMPLES) {
+        // Steady operation: learn the drift slope and pull τ smoothly toward the estimate. The
+        // applied lag only follows through advanceDrift() (sub-sample per frame) → no weight reset.
+        this.updateDrift(newTau, frame);
         this.tau += DELAY_SMOOTH * diff;
         this.pendingFar = null;
       } else if (this.pendingFar !== null && Math.abs(newTau - this.pendingFar) <= DELAY_AGREE_SAMPLES) {
         // Two agreeing far estimates: the acoustic path really changed (e.g. BT reconnect).
         this.tau = 0.5 * (newTau + this.pendingFar);
         this.pendingFar = null;
+        // New path (possibly a new device clock): re-learn the drift from here.
+        this.resetDriftTracking();
+        this.markDelayTrack(newTau, frame);
       } else {
         this.pendingFar = newTau;
         return;
@@ -1069,6 +1198,7 @@ export class EchoSuppressor {
     const outOfBand = lead < DELAY_LEAD_MIN || lead > DELAY_LEAD_MAX;
     if (this.calibrating || outOfBand) {
       this.dUsed = nextD;
+      this.dFrac = nextD;
       if (step >= DELAY_RESET_STEP || !this.calibrating) {
         // Realignment under converged weights: restart the adaptive filter and let everything
         // re-converge while new onsets are blocked (no boost spike).

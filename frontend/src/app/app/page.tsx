@@ -408,8 +408,16 @@ function Dashboard({
     for (const l of [...calibrationListenersRef.current]) l.onError(err);
   }, []);
 
+  // Always resolve the latest zone object (STATE_SYNC / DEVICE_STATUS keep it fresh); a deleted
+  // zone simply unmounts the wizard, whose cleanup aborts any live session.
+  const calibrationZone = calibrationTarget
+    ? zones.find((z) => z.id === calibrationTarget.zoneId) ?? null
+    : null;
+
   const { connected, sendZoneCommand, startCalibration, sendCalibrationCommand } = useRemoteSocket({
     token,
+    // C-C5: while the wizard is open, keep reconnect delays short so Mode B's 15 s grace survives.
+    fastReconnect: calibrationZone !== null,
     onZoneSync: (zone) => mergeServerZones([zone]),
     onDeviceStatus: handleDeviceStatus,
     onCommandError: (err) => {
@@ -785,12 +793,6 @@ function Dashboard({
   const goBilling = useCallback(() => setTab("billing"), []);
 
   /* ---------------- render ---------------- */
-
-  // Always resolve the latest zone object (STATE_SYNC / DEVICE_STATUS keep it fresh); a deleted
-  // zone simply unmounts the wizard, whose cleanup aborts any live session.
-  const calibrationZone = calibrationTarget
-    ? zones.find((z) => z.id === calibrationTarget.zoneId) ?? null
-    : null;
 
   const h = t.admin.header;
   const banner = t.admin.banner;

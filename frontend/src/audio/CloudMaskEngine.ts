@@ -114,11 +114,34 @@ const CAL_MIN_MASTER_VOLUME = 55;
  * calibrator), the engine checks that the AudioContext runs, that its clock advances and that the
  * output bus is not digitally silent while masker + volume are active. A fault must persist for
  * OUTPUT_WATCHDOG_FAULT_TICKS consecutive ticks before onOutputDegraded() fires (no flapping on a
- * single late timer); the first healthy tick afterwards fires onOutputRecovered().
+ * single late timer); recovery is symmetric — the same number of consecutive healthy ticks is
+ * required before onOutputRecovered() fires.
+ *
+ * The digital-silence floor is gain-aware: the expected bus level is the nominal masker level
+ * (OUTPUT_WATCHDOG_NOMINAL_DBFS at slider/volume 100) moved by the master (v^1.4) and masking-slider
+ * (n^1.6, conservative vs the n^0.8 masker law + piano) gain laws, and the floor sits
+ * OUTPUT_WATCHDOG_SILENCE_MARGIN_DB below it, clamped to [−108, −85] dBFS. Quiet clinic settings
+ * (e.g. volume 15 / masking 20 → −108) never false-trigger, while a muted / dead renderer
+ * (−∞ or < −108 dBFS) is always caught.
  */
 const OUTPUT_WATCHDOG_INTERVAL_MS = 1000;
 const OUTPUT_WATCHDOG_FAULT_TICKS = 2;
-const OUTPUT_WATCHDOG_SILENCE_DBFS = -95;
+const OUTPUT_WATCHDOG_NOMINAL_DBFS = -22;
+const OUTPUT_WATCHDOG_SILENCE_MARGIN_DB = 45;
+const OUTPUT_WATCHDOG_SILENCE_MIN_DBFS = -108;
+const OUTPUT_WATCHDOG_SILENCE_MAX_DBFS = -85;
+
+/** Gain-aware digital-silence floor (dBFS) for the current master volume / masking slider. */
+function outputWatchdogSilenceFloorDbfs(masterVolume: number, maskingLevel: number): number {
+  const v = Math.max(0, Math.min(100, Number.isFinite(masterVolume) ? masterVolume : 0)) / 100;
+  const m = Math.max(0, Math.min(100, Number.isFinite(maskingLevel) ? maskingLevel : 0)) / 100;
+  if (v <= 0 || m <= 0) return OUTPUT_WATCHDOG_SILENCE_MIN_DBFS;
+  const expectedDb = OUTPUT_WATCHDOG_NOMINAL_DBFS + 20 * 1.4 * Math.log10(v) + 20 * 1.6 * Math.log10(m);
+  return Math.max(
+    OUTPUT_WATCHDOG_SILENCE_MIN_DBFS,
+    Math.min(OUTPUT_WATCHDOG_SILENCE_MAX_DBFS, expectedDb - OUTPUT_WATCHDOG_SILENCE_MARGIN_DB)
+  );
+}
 
 export type OutputDegradedReason = "context_not_running" | "clock_stalled" | "digital_silence";
 
@@ -207,6 +230,8 @@ export class CloudMaskEngine {
   private watchdogTimer: number | null = null;
   private watchdogLastCtxTime = -1;
   private watchdogFaultTicks = 0;
+  /** Consecutive healthy ticks while degraded (symmetric 2-tick recovery hysteresis). */
+  private watchdogHealthyTicks = 0;
   private watchdogDegraded = false;
   private watchdogBuf: Float32Array<ArrayBuffer> | null = null;
   private onOutputDegradedCallback?: (reason: OutputDegradedReason) => void;
@@ -268,6 +293,7 @@ export class CloudMaskEngine {
     if (this.watchdogTimer !== null || this.disposed || typeof window === "undefined") return;
     this.watchdogLastCtxTime = -1;
     this.watchdogFaultTicks = 0;
+    this.watchdogHealthyTicks = 0;
     this.watchdogTimer = window.setInterval(this.watchdogTick, OUTPUT_WATCHDOG_INTERVAL_MS);
   }
 
@@ -278,6 +304,7 @@ export class CloudMaskEngine {
     }
     this.watchdogLastCtxTime = -1;
     this.watchdogFaultTicks = 0;
+    this.watchdogHealthyTicks = 0;
     // An intentional stop is not a fault: clear a pending degraded state silently-but-truthfully.
     if (this.watchdogDegraded) {
       this.watchdogDegraded = false;
@@ -292,6 +319,7 @@ export class CloudMaskEngine {
     if (!ctx || !this.state.isPlaying || this.calibrationHold) {
       this.watchdogLastCtxTime = -1;
       this.watchdogFaultTicks = 0;
+      this.watchdogHealthyTicks = 0;
       if (this.watchdogDegraded) {
         this.watchdogDegraded = false;
         try {
@@ -305,6 +333,7 @@ export class CloudMaskEngine {
     const reason = this.detectOutputFault(ctx);
     if (reason) {
       this.watchdogFaultTicks++;
+      this.watchdogHealthyTicks = 0;
       if (this.watchdogFaultTicks >= OUTPUT_WATCHDOG_FAULT_TICKS && !this.watchdogDegraded) {
         this.watchdogDegraded = true;
         try {
@@ -320,12 +349,20 @@ export class CloudMaskEngine {
     } else {
       this.watchdogFaultTicks = 0;
       if (this.watchdogDegraded) {
-        this.watchdogDegraded = false;
-        try {
-          this.onOutputRecoveredCallback?.();
-        } catch {
-          // ignore
+        // Symmetric hysteresis: as many consecutive healthy ticks to recover as faulty ones to
+        // degrade, so a single lucky tick on a flapping renderer never toggles the UI.
+        this.watchdogHealthyTicks++;
+        if (this.watchdogHealthyTicks >= OUTPUT_WATCHDOG_FAULT_TICKS) {
+          this.watchdogHealthyTicks = 0;
+          this.watchdogDegraded = false;
+          try {
+            this.onOutputRecoveredCallback?.();
+          } catch {
+            // ignore
+          }
         }
+      } else {
+        this.watchdogHealthyTicks = 0;
       }
     }
   };
@@ -350,7 +387,8 @@ export class CloudMaskEngine {
       for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
       const rms = Math.sqrt(sum / buf.length);
       const dbfs = rms > 0 ? 20 * Math.log10(rms) : -Infinity;
-      if (!(dbfs >= OUTPUT_WATCHDOG_SILENCE_DBFS)) return "digital_silence";
+      const floorDbfs = outputWatchdogSilenceFloorDbfs(this.state.masterVolume, this.state.maskingLevel);
+      if (!(dbfs >= floorDbfs)) return "digital_silence";
     }
     return null;
   }

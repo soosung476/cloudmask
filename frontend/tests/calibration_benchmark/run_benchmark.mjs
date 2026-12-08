@@ -3,7 +3,7 @@
  * CloudMask Room Calibration AI synthetic acoustic benchmark (docs/ROOM_CALIBRATION_AI_DESIGN.md §8, C1–C6)
  * + Track B P0/P1: B1 Mode B 2-stage reference (phone roll-off cancellation), B2 per-axis
  * bidirectional PreferenceTuner, B3 5% THD unification / continuous low-end taper / ESS taper,
- * B4 C-H2 near-field placement detection (DRR / delay).
+ * B4 C-H2 near-field placement detection (DRR / delay), B5 C-H3 joint 6-band EQ overlap compensation.
  *
  * Runs the REAL production pipeline — probeGenerator → roomAnalyzer (ambient floor, dual-ESS
  * Farina RIR, Mode B leakage) → DspStiCalibrationSolver → PreferenceTuner — on deterministic
@@ -38,6 +38,7 @@ import {
   meanSquare,
   pinkNoise,
   powDb,
+  rng,
   scale,
   softClip,
   staticThd,
@@ -695,11 +696,12 @@ if (want("C3")) {
   const eq = Object.fromEntries(profile.eq_bands.map((b) => [b.freq, b.gain_db]));
   const d = profile.diagnostics;
   const lx = loudness(profile);
+  const eq360Cascaded = eqDbAt(profile.eq_bands, 360);
   report(
     "C3",
     "Gypsum wall · low-mid booming room (Mode B)",
     [
-      check("360Hz EQ ≤ −4.0dB", eq[360] <= -4.0, f2(eq[360])),
+      check("360Hz cascaded EQ ≤ −4.0dB", eq360Cascaded <= -4.0, `${f2(eq360Cascaded)} dB (band ${f2(eq[360])})`),
       check("body_peak_db_delta > 0", profile.masker_offsets.body_peak_db_delta > 0, profile.masker_offsets.body_peak_db_delta),
       check("leakage_type low_mid_wall", d.leakage_type === "low_mid_wall", d.leakage_type),
       check("STI_after ≤ 0.20", d.estimated_sti_after <= 0.2, `${f2(d.estimated_sti_before)} → ${f2(d.estimated_sti_after)}`),
@@ -1227,6 +1229,87 @@ if (want("B4")) {
   row("B4", "DRR 1.5 m / dry / low-SNR", `${normal.ess.drrDb.toFixed(1)} / ${dry.ess.drrDb.toFixed(1)} / ${lowSnr.ess.drrDb.toFixed(1)} dB`);
   row("B4", "DRR 0.15 m wired / behind BT", `${nearWired.ess.drrDb.toFixed(1)} / ${nearBt.ess.drrDb.toFixed(1)} dB`);
   row("B4", "far-field audit max DRR", `${Number.isFinite(farMaxDrr) ? farMaxDrr.toFixed(1) : "n/a"} dB over ${farAudit.length} sweeps`);
+}
+
+// ---- B5 -------------------------------------------------------------------
+if (want("B5")) {
+  const checks = [];
+  const EQF = types.CAL_EQ_FREQS;
+  const relOf = (entries) => {
+    const rel = new Float32Array(BANDS.length);
+    for (const [f, db] of Object.entries(entries)) rel[BANDS.indexOf(Number(f))] = db;
+    return rel;
+  };
+  const eqFor = (rel, cls) => sti.computeRoomEqBands(rel, cls ?? sti.classifySpeaker(rel, 0, 10).speakerClass);
+  const gainAt = (eq, f) => eq.find((b) => b.freq === f).gain_db;
+  const fmtEq = (eq) => eq.map((b) => `${b.freq}:${b.gain_db.toFixed(2)}`).join(" ");
+
+  // (1) Broad adjacent room peaks: cascaded response at the peaked centres = cut-first target.
+  const pairCase = (label, entries, peakDb, peakFreqs) => {
+    const rel = relOf(entries);
+    const eq = eqFor(rel);
+    const target = -0.8 * peakDb;
+    // Independent (pre-C-H3) design: each peaked band set to its own target.
+    const indep = eq.map((b) => (peakFreqs.includes(b.freq) ? { ...b, gain_db: target } : b));
+    const jointErr = Math.max(...peakFreqs.map((f) => Math.abs(eqDbAt(eq, f) - target)));
+    const indepOverCut = Math.max(...peakFreqs.map((f) => target - eqDbAt(indep, f)));
+    const shrinkOk = peakFreqs.every((f) => gainAt(eq, f) < 0 && gainAt(eq, f) >= target - 1e-9);
+    checks.push(check(`${label}: cascaded @ ${peakFreqs.join("/")} Hz within ≤ 0.5 dB of ${target.toFixed(1)} dB (independent over-cut ≥ 0.75 dB)`, jointErr <= 0.5 && indepOverCut >= 0.75 && shrinkOk, `joint |err| ${jointErr.toFixed(3)} dB vs independent over-cut ${indepOverCut.toFixed(2)} dB; ${fmtEq(eq)}`));
+    return { jointErr, indepOverCut, eq: fmtEq(eq) };
+  };
+  const p360 = pairCase("+6 dB @ 360 & 650 Hz", { 315: 6, 400: 6, 500: 6, 630: 6 }, 6, [360, 650]);
+  const p650 = pairCase("+5 dB @ 650 & 1150 Hz", { 630: 5, 800: 5, 1000: 5, 1250: 5 }, 5, [650, 1150]);
+
+  // (2) Single isolated peak: no neighbour skirt to compensate → exact target, neighbours stay 0.
+  const isoEq = eqFor(relOf({ 1250: 5 })); // only the 1150 Hz band sees it (peak window ±¼ oct)
+  const isoErr = Math.abs(eqDbAt(isoEq, 1150) - -4.0);
+  const isoGainErr = Math.abs(gainAt(isoEq, 1150) - -4.0);
+  const isoOthersZero = isoEq.every((b) => b.freq === 1150 || b.gain_db === 0);
+  checks.push(check("isolated +5 dB @ 1150 Hz: gain = cascaded = −4.0 dB (≤ 0.05 dB), other bands exactly 0", isoErr <= 0.05 && isoGainErr <= 0.05 && isoOthersZero, `cascaded err ${isoErr.toFixed(4)} dB, gain ${gainAt(isoEq, 1150)}; ${fmtEq(isoEq)}`));
+
+  // (3) Hard per-band caps survive the joint refinement.
+  const presEq = eqFor(relOf({ 1600: -5.5, 2000: -5.5, 2500: -5.5, 3150: -5.5, 4000: -5.5 }));
+  checks.push(check("broad −5.5 dB presence dip: 2000 ≤ 2.0, 3200 ≤ 1.5 dB", gainAt(presEq, 2000) <= sti.REFINE_2000_MAX_DB && gainAt(presEq, 3200) <= sti.CAL_BOUNDS.eqHarshMax && gainAt(presEq, 2000) > 0, fmtEq(presEq)));
+  const nullRel = relOf({ 400: -4, 500: -12, 630: -4 });
+  const nullEq = eqFor(nullRel);
+  const nullCascade = Math.max(eqDbAt(nullEq, 360), eqDbAt(nullEq, 650));
+  checks.push(check("−12 dB null @ 500 Hz: 360/650 gains ≤ 1.0 dB, cascaded there ≤ 1.05 dB", gainAt(nullEq, 360) <= sti.NULL_PROXIMITY_BOOST_MAX_DB && gainAt(nullEq, 650) <= sti.NULL_PROXIMITY_BOOST_MAX_DB && nullCascade <= sti.NULL_PROXIMITY_BOOST_MAX_DB + 0.05, `cascaded max ${nullCascade.toFixed(3)} dB; ${fmtEq(nullEq)}`));
+  const smallRel = relOf({ 160: -12, 200: -12, 250: -6 });
+  const smallEq = eqFor(smallRel, "small_portable");
+  checks.push(check("small_portable bass roll-off: 200 ≤ 0, 360 ≤ 1.5 dB", gainAt(smallEq, 200) <= 0 && gainAt(smallEq, 360) <= sti.CAL_BOUNDS.smallSpeaker360Max, fmtEq(smallEq)));
+
+  // (4) Seeded fuzz over random rooms: every hard cap holds for every band.
+  const rand = rng(9501);
+  let fuzzViolations = 0;
+  let firstViolation = "";
+  for (let n = 0; n < 300; n++) {
+    const rel = new Float32Array(BANDS.length);
+    for (let b = 0; b < rel.length; b++) rel[b] = -12 + 20 * rand();
+    const cls = n % 3 === 0 ? "small_portable" : sti.classifySpeaker(rel, 0, 10).speakerClass;
+    const eq = sti.computeRoomEqBands(rel, cls);
+    const small = cls === "small_portable" || sti.hasBassRollOff(rel);
+    const bad = eq.filter((b) => {
+      const g = b.gain_db;
+      if (!Number.isFinite(g) || g < sti.CAL_BOUNDS.eqGainMin - 1e-9 || g > sti.CAL_BOUNDS.eqGainMax + 1e-9) return true;
+      if (b.freq === 2000 && g > sti.REFINE_2000_MAX_DB + 1e-9) return true;
+      if (b.freq === 3200 && g > sti.CAL_BOUNDS.eqHarshMax + 1e-9) return true;
+      if (b.freq === 200 && g > sti.lowEndBoostCapDb(rel) + 0.005) return true;
+      if (b.freq === 200 && small && g > 0) return true;
+      if (b.freq === 360 && small && g > sti.CAL_BOUNDS.smallSpeaker360Max + 1e-9) return true;
+      if (b.freq !== 200 && sti.nearestNullDb(rel, b.freq) < sti.NULL_DEPTH_DB && g > sti.NULL_PROXIMITY_BOOST_MAX_DB + 1e-9) return true;
+      return false;
+    });
+    if (bad.length || eq.length !== EQF.length) {
+      fuzzViolations++;
+      if (!firstViolation) firstViolation = `room ${n} (${cls}): ${fmtEq(eq)}`;
+    }
+  }
+  checks.push(check("300 seeded random rooms: all hard caps (range, 2000, 3200, null, low-end taper, small speaker)", fuzzViolations === 0, fuzzViolations ? `${fuzzViolations} violations, e.g. ${firstViolation}` : "0 violations"));
+
+  report("B5", "C-H3 joint 6-band EQ overlap compensation", checks, { p360, p650, isoErr, nullCascade });
+  row("B5", "360/650 joint err / independent over-cut", `${p360.jointErr.toFixed(3)} / ${p360.indepOverCut.toFixed(2)} dB`);
+  row("B5", "650/1150 joint err / independent over-cut", `${p650.jointErr.toFixed(3)} / ${p650.indepOverCut.toFixed(2)} dB`);
+  row("B5", "isolated 1150 cascaded err", `${isoErr.toFixed(4)} dB`);
 }
 
 // ---------------------------------------------------------------------------
