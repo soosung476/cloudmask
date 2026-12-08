@@ -1,6 +1,6 @@
 # CloudMask 상담실 맞춤 음향 캘리브레이션 AI 설계서 (Room Calibration AI)
 
-> **한 줄 정의**: 기본 마이크 권한 0%·음성 미저장 원칙을 100% 유지하면서, 영업 전 빈 공간에서 20~35초 1회 계측(단일 기기 자동 진단 또는 폰·키오스크 듀얼 벽 투과 실측)만으로 **스피커 왜곡·방 잔향($RT_{60}$)·벽/문 투과 스펙트럼**을 분석하고, ANSI S3.5(STI) 제약 최적화 + 선택적 20초 A/B 선호 튜닝으로 **상담실마다 고유한 마스커 EQ·피아노 잔향·안전 볼륨 프로필**을 생성·적용하는 하이브리드 음향 캘리브레이션 엔진 설계서입니다.
+> **한 줄 정의**: 기본 마이크 권한 0%·음성 미저장 원칙을 100% 유지하면서, 영업 전 빈 공간에서 1회 계측(Mode A 단일 기기 ~25초 또는 Mode B 2단계 참조+투과 실측 ~45초)만으로 **스피커 왜곡·방 잔향($RT_{60}$)·벽/문 투과 손실 $TL(f)$**을 분석하고, ANSI S3.5(SII) 기반 Privacy Index 제약 최적화 + 선택적 20초 양방향 A/B 선호 튜닝으로 **상담실마다 고유한 마스커 EQ·피아노 잔향·안전 볼륨 프로필**을 생성·적용하는 하이브리드 음향 캘리브레이션 엔진 설계서입니다.
 
 ---
 
@@ -8,13 +8,13 @@
 
 | 영역 | 확정된 의사결정 | 설계 근거 |
 | :--- | :--- | :--- |
-| **현장 계측 시나리오** | **2단 계측 (Mode A 단일 기기 20초 기본 + Mode B 폰·키오스크 듀얼 벽 투과 실측 선택)** | 1인 원장님도 20초 만에 빠르게 세팅 가능하면서, 이미 WS 페어링된 폰(`/app`)과 태블릿(`/kiosk`)을 활용해 실제 문/벽 투과 손실과 추정 STI까지 정밀 실측 |
-| **AI · 최적화 전략** | **하이브리드 2단계 확장형 (`CalibrationSolver` 플러그인 인터페이스)** | 1차: 물리 DSP + ANSI S3.5(STI) 제약 최적화 + 선택적 20초 A/B 선호 튜닝(2~3회 탭)으로 실제 학습 데이터 없이 즉시 검증<br>2차: 합성 RIR·벽체 학습 경량 ONNX 공간 추론기를 기존 `/public/ml/ort/` WASM 위에 무중단 교체 |
+| **현장 계측 시나리오** | **2단 계측 (Mode A 단일 기기 ≤25초 + Mode B 2단계 참조·벽 투과 실측 ≤45초)** | 1인 원장님도 빠르게 세팅하면서, Mode B 2단계(1m 기준 참조 → 상담실 투과)로 폰 스피커 롤오프·기종 편차를 상쇄해 실제 $TL(f)$ 정밀 실측 |
+| **AI · 최적화 전략** | **하이브리드 2단계 확장형 (`CalibrationSolver` 플러그인 인터페이스)** | 1차: 단일 dBFS 기준계 + SII 기반 Privacy Index 제약 최적화(`ΔL_K ≤ +4.0 LU`) + 양방향 A/B 선호 튜닝<br>2차: 합성 RIR·벽체 학습 경량 ONNX 공간 추론기를 버전화 `/public/ml/ort/` WASM 위에 무중단 교체 |
 | **DSP 개입 깊이** | **풀 어쿠스틱 적응 (4공간 모드·스케줄 전환 시 공통 유지)** | 마스터 6밴드 룸 보정 EQ + `SpaceMasker` 투과 대역 오프셋(`ceilingHz`/`tiltDb`/`bodyPeakDb`/`textureRelDb`) + `PianoGenerator` 실측 $RT_{60}$ 연동 리버브 감쇄 + 추천 슬라이더·스피커 안전 볼륨 상한 |
-| **UX 진입점 & 실행 동선** | **관리자 `/app` 원격 리모컨 주도 + 키오스크 숨김 직원 패널 보조** | 평상시 원격 제어 동선과 일치하며 Mode B 시 폰(`/app`)이 상담실 안 음성 모의신호 재생기 역할 겸함. 최초 마이크 권한 미허용 시 `/kiosk`에 1탭 직원 승인 배너 표시 |
-| **프라이버시 UX & 결과 노출** | **이중 노출 분리 (`/app` 상세 리포트 vs `/kiosk` 안심 미니 배지)** | `/app`에는 보호 등급(`A+/A/B/C`)·추정 차폐율·잔향/스피커 진단·Before/After 청음 비교·스피커 배치 팁 제공. `/kiosk`에는 *"공간 맞춤 음향 적용 · 녹음 없음"*만 표시해 환자 불안 원천 차단 |
-| **요금제 권한 배치** | **계층형 차등 (`Solo` 기본 보정 / `Clinic`·`trial` 정밀 보정 + 듀얼 실측)** | `Solo`(1존)도 Mode A + A/B 튜닝으로 즉각적 가치 체감(리텐션 확보), `Clinic`·`trial`은 멀티존 개별 보정 + Mode B 듀얼 벽 투과 실측 + 상세 STI 리포트로 자연스러운 업셀 |
-| **데이터 저장 & 프라이버시** | **존별 최신 프로필 + 직전 백업(롤백용)만 DB 저장, 원음·외부 학습 수집 0%** | 순수 수치 JSON(`< 4KB`)만 `Zone`에 보관해 오프라인 PWA 동기화·기기 교체 복원·1탭 롤백/초기화 지원, 오디오 원음 및 외부 집계 일절 없음 |
+| **UX 진입점 & 실행 동선** | **관리자 `/app` 원격 주도 + 키오스크 현장 직원 PIN/2초 롱프레스 승인 필수** | 원격 무인증 핫마이크를 원천 차단하고, 측정 중 전체화면 안내·1탭 중단·배경 첫 2s VAD 점유 중단을 집행 |
+| **프라이버시 UX & 결과 노출** | **이중 노출 분리 (`/app` 상세 리포트 vs `/kiosk` 투명 안심 배지)** | `/app`에는 보호 등급(`A+/A/B/C`)·추정 차폐율·잔향/스피커 진단·±0.5 LU Before/After·배치 팁 제공. `/kiosk`는 측정 중 전체화면 고지, 평상시 안심 배지만 표시 |
+| **요금제 권한 배치** | **계층형 차등 (`Solo` 기본 보정 / `Clinic`·`trial` 정밀 보정 + 듀얼 실측)** | `Solo`(1존)도 Mode A + A/B 튜닝으로 즉각적 가치 체감, `Clinic`·`trial`은 멀티존 + Mode B 듀얼 실측 + 상세 리포트로 업셀 |
+| **데이터 저장 & 프라이버시** | **존별 최신 프로필 + 직전 백업(단방향 롤백용)만 DB 저장, 원음·외부 학습 수집 0%** | 순수 수치 JSON(일반 `< 4KB`, 서버 하드캡 `≤ 8KB`)만 `Zone`에 보관, `DELETE` 시 프로필·백업 원자적 즉시 삭제 |
 
 ---
 
@@ -34,12 +34,12 @@
 
 | 지표 | 목표 기준 | 비고 |
 | :--- | :--- | :--- |
-| **말소리 명료도 저하 (STI)** | 목표 최종 **`STI ≤ 0.20` (`A+` 경계 `0.18`)**, 심각 누출 방 **ΔSTI ≥ 0.12** | 15밴드 SII+잔향 MTF 계산, **대기실 쾌적 상한 `+4.0 dB` 준수** |
-| **스피커·룸 피크 평탄화** | `160Hz–4kHz` 1/3옥타브 피크 **`≥ 4 dB` 감쇄**, 딥 과보정 방지 | 부스트 상한 **`+3.5 dB`**, 딥(`<-6 dB`) 인접 `±0.6 oct` **`≤ +1.0 dB`** |
-| **잔향 시간($RT_{60}$) 추정 정확도** | `0.25s–1.8s` 합성 RIR 구간 상대 오차 **`≤ ±15%`** | Lundeby 노이즈 플로어 절단 Schroeder 적분 |
-| **스피커 왜곡(THD) 보호** | `THD > 5%` 또는 `min(H(160), H(200)) < -10 dB` → `safeMaxVolume ∈ [72, 80]` | 측정·적용 중 디지털 클리핑 **0건** |
-| **현장 소요 시간 & 연산 지연** | Mode A **`≤ 20초`**, Mode B **`≤ 35초`**, Worker 연산 **`< 400ms`** (워밍업 중앙값 `< 40ms`) | iPad / 보급형 안드로이드 태블릿 기준 |
-| **프라이버시 & 번들 비용** | 오디오 송신/저장 **`0 bytes`**, 완료 즉시 `track.stop()` | 미사용 사용자(랜딩/평상시) 추가 다운로드 **`0 bytes`** |
+| **말소리 명료도 저하 (SII 기반 Privacy Index)** | 목표 최종 **`PI ≤ 0.20` (`A+` 경계 `0.18`)**, 심각 누출 방 **`ΔPI ≥ 0.12`** | ANSI S3.5 15밴드 SII + 잔향 MTF 근사(내부 필드명 `estimated_sti_*` 호환 유지, IEC 60268-16 STI와 용어 구분), **대기실 쾌적 상한 BS.1770 `ΔL_K ≤ +4.0 LU` 준수** |
+| **스피커·룸 피크 평탄화** | `160Hz–4kHz` 1/3옥타브 피크 **`≥ 4 dB` 감쇄**, 딥 과보정 방지 | 전 구간·서버 공통 부스트 상한 **`+3.5 dB`**, 딥(`<-6 dB`) 인접 `±0.6 oct` **`≤ +1.0 dB`** |
+| **잔향 시간($RT_{60}$) 추정 정확도** | `0.25s–1.8s` 합성 RIR 구간 상대 오차 **`≤ ±15%`** | Lundeby 노이즈 플로어 절단 + 직접음(DRR) 제외 Schroeder 적분 |
+| **스피커 왜곡(THD) & 청각 안전 보호** | `THD > 5%` 또는 `min(H(160), H(200)) < -10 dB` → `safeMaxVolume ∈ [72, 80]` | 프로브 음압 **`≤ 70 dBA`** 하드캡, 측정·적용 중 디지털 클리핑 **0건** |
+| **현장 소요 시간 & 연산 지연** | Mode A **`≤ 25초`**, Mode B **`≤ 45초`**(2단계 참조 포함), Worker 연산 **`< 400ms`** (워밍업 중앙값 `< 40ms`) | iPad / 보급형 안드로이드 태블릿 기준 |
+| **프라이버시 & 번들 비용** | 오디오 송신/저장 **`0 bytes`**, 완료 즉시 캘리브레이션 리스 해제 | 미사용 사용자(랜딩/평상시) 추가 다운로드 **`0 bytes`** |
 
 ---
 
@@ -51,73 +51,77 @@
 flowchart LR
     subgraph Admin["관리자 스마트폰 / PC (/app)"]
         WIZ["CalibrationWizard UI\n(Mode A/B 선택 · 진행률 · 리포트)"]
-        LTASS["LTASSProbePlayer\n(Mode B 전용: 비언어 음성 모의신호)"]
-        AB["PreferenceTuner UI\n(20초 A/B 선호 튜닝 · Before/After)"]
+        LTASS["LTASSProbePlayer\n(Mode B 전용: 제스처 언락 + 로컬 카운트다운 + 처프 마커)"]
+        AB["PreferenceTuner UI\n(20초 양방향 A/B 선호 튜닝 · ±0.5 LU 매칭)"]
     end
 
-    subgraph Server["FastAPI 백엔드 (WS + PostgreSQL)"]
-        RELAY["ws_manager\nCalibrationSession 릴레이\n(TTL 120s, 수치 JSON만 전달)"]
-        DB["PostgreSQL zones\ncalibration_profile / backup"]
+    subgraph Server["FastAPI 백엔드 (WS + PostgreSQL + Redis 확장)"]
+        RELAY["ws_manager\nCalibrationSession (owner 바인딩 · 측정 리스 / 튜닝 드래프트 분리)"]
+        DB["PostgreSQL zones\ncalibration_profile / backup / revision"]
     end
 
     subgraph Kiosk["대기실 공용 태블릿 (/kiosk PWA)"]
-        BANNER["1탭 직원 승인 배너\n(마이크 권한 미허용 시)"]
-        ORCH["RoomCalibrator\n(엔진 일시정지 · 세션 제어)"]
-        PROBE["EssProbeGenerator\n(100Hz–6kHz ESS 스윕)"]
+        BANNER["현장 직원 승인 배너\n(권한 상태 무관 PIN/2s 롱프레스 필수)"]
+        ORCH["RoomCalibrator\n(로컬 상태별 워치독 · MicBroker 리스 · 엔진 제어)"]
+        PROBE["EssProbeGenerator\n(100Hz–6kHz ESS 스윕, ≤200Hz -12dB 테이퍼)"]
         WKLT["voice-capture.worklet.js\n(16kHz Raw Mic + Ref 동기 캡처)"]
-        WORKER["room-calibration.worker.ts\n(Farina RIR · RT60 · THD · STI Solver)"]
-        ENG["CloudMaskEngine\n(RoomEq + SpaceMasker + PianoGenerator)"]
+        WORKER["room-calibration.worker.ts\n(Farina RIR · RT60 · THD · SII/PI Solver)"]
+        ENG["CloudMaskEngine\n(roomBus → RoomEq → roomNormTrim → masterGain → ceilingTrim)"]
     end
 
     WIZ <-->|"WSS /ws/remote\nCALIBRATION_*"| RELAY
-    AB -->|"CALIBRATION_PREVIEW"| RELAY
+    AB -->|"CALIBRATION_PREVIEW (DTO 검증)"| RELAY
     RELAY <-->|"WSS /ws/kiosk\nCALIBRATION_*"| ORCH
-    WIZ -->|"PUT /zones/{id}/calibration"| DB
+    WIZ -->|"PUT /zones/{id}/calibration (draft 해시 대조)"| DB
     DB -->|"STATE_SYNC"| ENG
 
-    LTASS -. "공기 중 벽/문 투과 음파\n(Mode B 전용)" .-> WKLT
+    LTASS -. "Mode B 2단계: 1m 기준 재생 → 문 닫고 투과 재생" .-> WKLT
     ORCH --> BANNER
     ORCH --> PROBE
-    PROBE -->|"Ref 탭"| WKLT
+    PROBE -->|"masterGain·limiter·ceilingTrim 동일 경로 → Ref 탭"| WKLT
     WKLT -. "MessageChannel\nFloat32Array[1024]" .-> WORKER
     WORKER -. "스칼라 프로필 JSON (<4KB)" .-> ORCH
     ORCH --> ENG
 ```
 
-### 3.2 캘리브레이션 세션 상태 머신
+### 3.2 캘리브레이션 세션 상태 머신 (`[설계 개정 P0]`)
 
-캘리브레이션 중에는 일반 마스킹·피아노 재생과 `AdaptiveVoiceSensor`(VAD)를 일시 정지하며, 완료·취소·오류·연결 끊김 어떤 경로로 끝나더라도 **반드시 마이크 스트림 종료(`track.stop()`) → Worker 버퍼 0 덮어쓰기 → 이전 재생 상태 복원**을 `finally`로 보장합니다.
+- **세션 수명 2단계 분리**: 단일 `120s` TTL은 Mode B 실소요 시간 + 원장 이동 + A/B 튜닝을 수용할 수 없으므로, 세션을 **① 측정 리스(Measurement Lease: 마이크 ON, 10초 heartbeat 갱신, 하드캡 180초)**와 **② 튜닝 드래프트(Tuning Draft: 마이크 OFF, TTL 10분)**로 완전 분리합니다.
+- **키오스크 독립 로컬 워치독 & 전 상태 탈출 전이**: 서버 단절 시 취소 브로드캐스트가 끊긴 키오스크에 도달할 수 없으므로, **키오스크가 상태별 데드라인**(`MIC 30s / AMBIENT 8s / SWEEP 25s / PLACEMENT 60s / LEAKAGE 20s`)을 서버와 독립 집행하며, **모든 활성 상태에서 `* → ABORTING` 전이**(`visibilitychange`, `pagehide`, WS close, heartbeat 2회 누락)를 보장합니다.
+- **현장 승인 필수 & 핫마이크 차단**: 감응 모드가 이미 ON이라 마이크 권한이 허용된 기기라도 원격 명령만으로 대기실 마이크를 여는 것을 금지합니다. 항상 **키오스크 현장 직원 PIN 또는 2초 롱프레스 승인**을 거쳐야 하며, 영업 스케줄 동작 중 `START`는 차단합니다.
+- **리소스 복원**: 캘리브레이션은 `MicBroker`에서 raw 리스만 획득·반납하며, `AWAITING_ROOM_PLACEMENT` 대기 중에는 `track.enabled = false` + Worklet 게이트를 적용합니다. `PREVIEW_AB_TUNING` 이탈 시 영속 프로필로 자동 복귀합니다.
 
 ```mermaid
 stateDiagram-v2
     [*] --> IDLE
-    IDLE --> AWAITING_MIC: CALIBRATION_START (원격/숨김패널)
-    AWAITING_MIC --> MEASURING_AMBIENT: 마이크 권한 승인 (이미 허용 시 즉시 통과)
-    AWAITING_MIC --> CANCELLED: 거부 / 30초 타임아웃
-    MEASURING_AMBIENT --> MEASURING_SWEEP: 배경소음 5초 완료
-    MEASURING_SWEEP --> SOLVING: Mode A 완료 (ESS 2회 + 잔향꼬리)
-    MEASURING_SWEEP --> AWAITING_ROOM_PLACEMENT: Mode B 선택 시
-    AWAITING_ROOM_PLACEMENT --> MEASURING_LEAKAGE: 원장님 상담실 입장 후 '재생 시작' 탭
-    MEASURING_LEAKAGE --> SOLVING: 폰 LTASS 6초 투과 계측 완료
-    SOLVING --> PREVIEW_AB_TUNING: Worker STI 최적화 완료 (<400ms)
-    PREVIEW_AB_TUNING --> APPLIED: 원장님 '적용하기' (PUT /calibration)
-    PREVIEW_AB_TUNING --> CANCELLED: 취소 (기존 존 상태 100% 복원)
-    MEASURING_AMBIENT --> ERROR: 과도한 소음/마이크 단절
-    MEASURING_SWEEP --> ERROR: 스피커 무출력/클리핑 실패
-    MEASURING_LEAKAGE --> ERROR: 세션 120s TTL 만료/소켓 단절
+    IDLE --> AWAITING_STAFF_APPROVAL: CALIBRATION_START (영업시간 외, 존당 3회/10분 제한)
+    AWAITING_STAFF_APPROVAL --> MEASURING_AMBIENT: 현장 직원 PIN/2s 롱프레스 + 마이크 허용 (30s 데드라인)
+    AWAITING_STAFF_APPROVAL --> ABORTING: 거부 / 30s 타임아웃
+    MEASURING_AMBIENT --> MEASURING_SWEEP: 배경소음 5s 완료 (첫 2s VAD 점유 감지 시 즉시 ABORT)
+    MEASURING_SWEEP --> SOLVING: Mode A 완료 (ESS + 잔향꼬리, 25s 데드라인)
+    MEASURING_SWEEP --> AWAITING_ROOM_PLACEMENT: Mode B 선택 시 (마이크 게이트 OFF, 60s 데드라인)
+    AWAITING_ROOM_PLACEMENT --> MEASURING_REF_AND_LEAKAGE: Mode B 2단계 (1m 기준 재생 → 상담실 투과 재생, 폰 15s grace)
+    MEASURING_REF_AND_LEAKAGE --> SOLVING: 투과 계측 완료 → 즉시 측정 리스 종료(마이크 OFF)
+    SOLVING --> PREVIEW_AB_TUNING: Worker 최적화 완료 (<400ms) → 튜닝 드래프트(10분 TTL)
+    PREVIEW_AB_TUNING --> APPLIED: 원장님 '적용하기' (PUT /calibration + draft 해시 검증)
+    PREVIEW_AB_TUNING --> ABORTING: 취소 / 이탈 / 10분 만료 (영속 프로필 복귀)
+    MEASURING_AMBIENT --> ABORTING: VAD 사람 음성 / 과소음 / 단절 / 숨김
+    MEASURING_SWEEP --> ABORTING: 무출력 / >70dBA 안전차단 / 단절 / 숨김
+    AWAITING_ROOM_PLACEMENT --> ABORTING: 60s 만료 / 단절 / 숨김
+    MEASURING_REF_AND_LEAKAGE --> ABORTING: 20s 만료 / 단절 / 숨김
+    SOLVING --> ABORTING: Worker 오류 / 단절
+    ABORTING --> IDLE: 리스 해제 + 버퍼 0 덮어쓰기 + 이전 재생 복원
     APPLIED --> IDLE
-    CANCELLED --> IDLE
-    ERROR --> IDLE
 ```
 
 ---
 
 ## 4. 단계별 신호처리 및 AI 최적화 알고리즘 명세
 
-### 4.1 Stage 1 — 원시 캡처 및 안전 음량 프로브 (`RoomCalibrator` + `voice-capture.worklet.js`)
+### 4.1 Stage 1 — 원시 캡처 및 청각 안전 음량 프로브 (`RoomCalibrator` + `voice-capture.worklet.js`)
 
 1. **브라우저 DSP 비활성화 (필수)**:
-   - 기존 `AdaptiveVoiceSensor`는 에코 억제를 위해 `echoCancellation: true`를 쓰지만, **룸 캘리브레이션은 자기 스피커가 방을 거쳐 돌아온 응답 $H(f)$ 자체를 측정**해야 하므로 모든 브라우저 가공을 끕니다.
+   - 룸 캘리브레이션은 자기 스피커가 방을 거쳐 돌아온 응답 $H(f)$ 자체를 측정해야 하므로 모든 브라우저 가공을 끄고 `track.getSettings()`로 적용 여부를 검증합니다.
    ```ts
    navigator.mediaDevices.getUserMedia({
      audio: {
@@ -129,68 +133,67 @@ stateDiagram-v2
      video: false,
    });
    ```
-2. **기존 Worklet 100% 재사용**:
-   - [`frontend/public/worklets/voice-capture.worklet.js`](../frontend/public/worklets/voice-capture.worklet.js)의 `cloudmask-voice-capture` 프로세서를 그대로 연결합니다(`input[0]=mic`, `input[1]=probeRef`, 8차 Butterworth `7kHz` LPF + 16kHz 샘플 동기 리샘플링).
-   - Worker 내부 측정 링 버퍼는 활성 스윕 구간(최대 `4.5s` = 72,000 floats ≈ `288 KB`)만 RAM에 유지하고, 특징 추출이 끝나는 즉시 `.fill(0)`으로 덮어씁니다.
-3. **자동 음량 안전 가드 (Auto-Level Pilot, 0.8초)**:
-   - 측정 시작 전 `-24 dBFS` 핑크 노이즈 파일럿을 `0.8s` 짧게 재생해 수음 레벨을 점검합니다.
-   - `micPeak > -3 dBFS`(하울링/초근접 위험) → `-6 dB` 감쇄 후 재시도.
-   - `micRms < -52 dBFS`(스피커 볼륨 너무 작음) → 최대 `-15 dBFS`까지 `+6 dB` 상향(여전히 무응답이면 *"스피커 전원/볼륨을 확인해 주세요"* 안내).
+2. **기존 Worklet 100% 재사용 & 동일 출력 경로**:
+   - [`frontend/public/worklets/voice-capture.worklet.js`](../frontend/public/worklets/voice-capture.worklet.js)를 재사용합니다. 프로브는 마스커와 동일한 `masterGain → headroom(-2dB) → limiter(-2dB) → ceilingTrim(-1dBFS)` 경로를 거쳐 재생되고 `ceilingTrim`에서 `input[1]`(ref)을 탭하여, 경로 오프셋 없는 100% 정합을 보장합니다.
+   - Worker 측정 버퍼는 활성 스윕 구간만 RAM에 유지하고 분석 직후 `.fill(0)`으로 덮어씁니다.
+3. **청각 안전 음량 가드 (Auto-Level Pilot, 0.8초) (`[설계 개정 P0]`)**:
+   - `-24 dBFS` 핑크 노이즈 파일럿을 `0.8s` 재생해 수음 레벨을 점검합니다.
+   - **[현행 구현]**: `micPeak > -3 dBFS` 클리핑 감지 시 `-6 dB` 감쇄, `micRms < -52 dBFS` 시 최대 `-15 dBFS`까지 상향.
+   - **[개정 목표 — 실제 음압(SPL) 하드캡]**: `-3 dBFS`는 ADC 클리핑 기준일 뿐 일반 MEMS 마이크(`-26 dBFS @ 94 dB SPL`)에서 약 `117 dB SPL`에 해당해 청각 안전을 보장하지 못합니다. 기종별 마이크 감도표(미식별 기기는 보수적 기본값 `-26 dBFS @ 94 dB SPL`)로 추정 음압을 환산하여 **청취점 `≤ 70 dBA` 하드캡**을 집행하고, 밴드 SNR이 `≥ 25 dB`에 도달하면 즉시 상향을 중단합니다.
+4. **빈 공간 강제 집행 (Occupancy Guard)**:
+   - 배경소음 측정 첫 2초 동안 경량 Silero VAD(또는 음성 대역 변조 감지기)로 사람 말소리가 감지되면 즉시 `ABORT`하고 버퍼를 0으로 덮어씁니다.
 
 ---
 
-### 4.2 Stage 2 — Mode A: 단일 기기 룸·스피커 자동 진단 (약 20초)
+### 4.2 Stage 2 — Mode A: 단일 기기 룸·스피커 자동 진단 (약 20~25초)
 
 #### Step A1 — 1/3옥타브 배경소음 플로어 $N_{\text{amb}}(f_b)$ (5초)
-- 스피커 완전 무음 상태에서 16kHz PCM을 `2048-pt` Hann FFT(50% 오버랩, bin 폭 `7.8125Hz`)로 분석해 ANSI S3.5 핵심 **15개 1/3옥타브 밴드**(`160, 200, 250, 315, 400, 500, 630, 800, 1000, 1250, 1600, 2000, 2500, 3150, 4000 Hz`) 파워를 계산합니다.
-- 측정 도중 일시적인 문 닫힘·기침의 오염을 막기 위해 프레임별 파워의 평균 대신 **하위 20퍼센타일(robust floor)**을 $P_{\text{amb}}(f_b)$로 채택합니다.
-- 5초 구간 내 프레임 간 변동 표준편차가 `> 9 dB`이면 *"주변이 잠시 시끄러워 재측정이 필요합니다"* 경고를 띄우고 1회 재측정을 제안합니다.
+- 스피커 완전 무음 상태에서 16kHz PCM을 `2048-pt` Hann FFT(50% 오버랩, bin 폭 `7.8125Hz`)로 분석해 ANSI S3.5 핵심 **15개 1/3옥타브 밴드**(`160..4000 Hz`) 파워를 계산합니다.
+- 일시적 충격음 오염 방지를 위해 **하위 20퍼센타일(`bandPowers`, `ambientOverallDb`, `ambientRelDb`)**과 Mode B 비교용 **75퍼센타일(`bandPowersP75`)**을 함께 산출합니다(`[현행 roomAnalyzer.ts 반영]`).
+- 프레임 변동 표준편차 `> 9 dB`이거나 디지털 무음(`overallDb ≤ -110 dBFS`)이면 비정상(`isSteady = false`)으로 판정해 재측정을 안내합니다.
 
-#### Step A2 — Farina Exponential Sine Sweep(ESS) & RIR 추출 (약 10초)
-- **프로브 신호**: `100Hz → 6000Hz` 지수 사인 스윕($T = 3.0\text{ s}$, 앞뒤 `150ms` 코사인 페이드, 불쾌한 클릭·고주파 치찰음 없음)을 `1.2s` 무음 잔향 꼬리 간격으로 **2회 연속** 재생(`총 8.4초`).
-  $$s(t) = w(t)\cdot A \sin\!\left(\frac{\omega_1 T}{\ln(\omega_2/\omega_1)}\left(e^{\frac{t}{T}\ln(\omega_2/\omega_1)} - 1\right)\right)$$
-- **지연 정렬 & 동기 평균**: [`echoSuppressor.ts`](../frontend/src/audio/voice/echoSuppressor.ts)의 [`ComplexFft`](../frontend/src/audio/voice/echoSuppressor.ts#L114) 기반 GCC-PHAT로 각 스윕의 음향 지연 $\hat{\tau}_1, \hat{\tau}_2 \in [0, 350\text{ ms}]$를 추정한 뒤 2회 응답을 정렬·평균합니다(SNR `+3 dB` 개선 + 블루투스 지터 제거).
-- **Farina 역필터 컨볼루션 ($N = 131072$ FFT @ 16kHz)**:
-  - 시간 역전·지수 감쇄(`-6 dB/oct`) 역필터 $s^{-1}(t)$를 컨볼루션하면:
-    - $\tau = 0$ 지점에 **선형 룸 임펄스 응답 $h_1(t)$**가 깔끔하게 분리되고,
-    - 음의 시간 축 $\Delta t_k = T \frac{\ln k}{\ln(f_2/f_1)}$ ($k=2$: `-0.508s`, $k=3$: `-0.805s`) 지점에 **2차·3차 스피커 고조파 왜곡 임펄스 $h_2(t), h_3(t)$**가 분리됩니다.
+#### Step A2 — Farina Exponential Sine Sweep(ESS) & RIR 추출
+- **프로브 신호 (`[설계 개정 P0]`)**:
+  - **[현행 구현]**: `100Hz → 6000Hz` 지수 사인 스윕($T = 3.0\text{ s}$, 앞뒤 `150ms` 페이드, `1.2s` 잔향 꼬리) 2회 연속.
+  - **[개정 목표]**: `T = 3.0s`에서는 $h_3 \to h_2$ 간격이 `0.297s`에 불과해 $RT_{60}=1.1\text{ s}$ 방에서 잔향 감쇄가 `16.2 dB`밖에 되지 않아 $E_{h_2}$가 오염되며, `100–200Hz` 풀 진폭 사인은 소형 스피커 과변위를 유발합니다. 따라서 **200Hz 이하 `-12 dB` 테이퍼를 적용한 `T = 6.0s` 단일 스윕**(동일 SNR, 고조파 간격 2배 `0.594s`, 정렬 오차 0)으로 개정합니다.
+- **지연 정렬 & 탐색 범위 (`[현행 600ms 반영 / 0–500ms 통일]`)**:
+  - `roomAnalyzer.ts`의 대역 제한(`200Hz–4kHz`) 선형 GCC-PHAT로 음향 지연 $\hat{\tau} \in [0, 500\text{ ms}]$ (현행 `maxDelayMs = 600`)을 서브샘플 추정합니다(A0 `420ms` BT 완벽 커버).
+- **Farina 역필터 컨볼루션 ($N \ge 131072$ FFT @ 16kHz)**:
+  - $\tau = 0$ 지점에 **선형 룸 임펄스 응답 $h_1(t)$**, 음의 시간 축 $\Delta t_k = -T \frac{\ln k}{\ln(f_2/f_1)}$ 지점에 **2차·3차 고조파 왜곡 $h_2(t), h_3(t)$**를 분리합니다.
 - **추출되는 음향 지문 (순수 스칼라)**:
-  1. **상대 주파수 응답 $H_{\text{rel}}(f_b)$ (15개 1/3옥타브 밴드, dB)**:
-     - $h_1(t)$의 초기+확산 응답(`0..250ms`)을 FFT한 뒤 1/3옥타브 에너지 평균으로 평활화하고, 말소리 핵심 대역(`250Hz–2.5kHz`) 평균을 `0 dB`로 정규화합니다.
-     - **효과**: 소비자용 아이패드/태블릿 마이크의 미보정 절대 감도 오차를 제거하고, 공간·스피커의 상대적 부밍·공진·롤오프만 정확히 포착합니다.
-  2. **대역별 잔향 시간 $RT_{60}(f)$ 및 $EDT$**:
-     - $h_1(t)$를 3개 옥타브 밴드(`500Hz`, `1kHz`, `2kHz`) 2차 버터워스 필터로 분리한 뒤, **Lundeby 노이즈 플로어 교차점**까지만 Schroeder 역적분하여 $T_{20}$ 외삽으로 $RT_{60}$을 계산합니다.
-     - 대표 방 잔향: $RT_{60,\text{room}} = 0.25\,RT_{60}(500) + 0.50\,RT_{60}(1000) + 0.25\,RT_{60}(2000)$.
-  3. **음향 지연 & 블루투스 판별**: $\hat{\tau} \ge 75\text{ ms}$이면 `is_bluetooth = true` 플래그 및 `echoSuppressor` 초기 지연 힌트 기록.
-  4. **스피커 등급 & 안전 최대 볼륨(`safeMaxVolume`)**:
-     - $\text{THD}(\%) = 100 \cdot \sqrt{(E_{h_2} + E_{h_3}) / E_{h_1}}$와 저역 롤오프($H_{\text{rel}}(200\text{Hz})$)를 결합:
-       - `small_portable`: $H_{\text{rel}}(200\text{Hz}) < -10\text{ dB}$ 또는 $\text{THD} > 6\%$ → `safeMaxVolume`을 `72–80`으로 제한.
-       - `standard_bt`: 일반 블루투스/데스크톱 스피커 → `safeMaxVolume = 85–90`.
-       - `full_range`: 평탄한 외장 스피커 → `safeMaxVolume = 95`.
+  1. **절대 루프백 이득 `essPassbandDb` & 상대 주파수 응답 $H_{\text{rel}}(f_b)$ (`[현행 반영]`)**:
+     - $h_1(t)$의 `0..250ms` 응답에서 15개 1/3옥타브 파워를 추출하고, **`250Hz–2.5kHz` 절대 통과대역 루프백 이득 `essPassbandDb`를 보존**(STI 솔버 단일 기준계 결합용)하면서 EQ 계산용 정규화 응답 $H_{\text{rel}}(f_b)$(`250–2500Hz` 평균 `0 dB`)를 병행 산출합니다.
+  2. **대역별 잔향 시간 $RT_{60}(f)$ 및 근접장 가드 (`[설계 개정 P1]`)**:
+     - $h_1(t)$를 3개 옥타브 밴드(`500Hz`, `1kHz`, `2kHz`)로 분리 후 **Lundeby 노이즈 플로어 교차점**까지 Schroeder 역적분하여 $RT_{60,\text{room}} = 0.25\,RT_{60}(500) + 0.50\,RT_{60}(1000) + 0.25\,RT_{60}(2000)$을 산출합니다.
+     - **근접장·구조전달음 보정**: 스피커–마이크 거리가 10–20cm(임계거리 $r_c \approx 0.40\text{ m}$ 내부, DRR `+8~12 dB`)이면 직접음 직후 Schroeder 급락으로 $T_{20}$이 과소추정됩니다. 따라서 위저드에서 **스피커–마이크 `≥ 1m` 이격(또는 폰 원격 마이크)**을 안내하고, 직접음 구간을 제외한 확산 꼬리 피팅 + DRR 기반 `rt60Confidence` 플래그를 기록합니다. `300Hz` 이하 모드 지배 영역은 컷 전용(또는 2–3점 공간평균)으로 제한합니다.
+  3. **음향 지연 & 블루투스 판별**: $\hat{\tau} \ge 75\text{ ms}$이면 `is_bluetooth` 참고 플래그와 `echoSuppressor` 사전 중심(±50ms) 힌트로 기록합니다(저가 Android 유선 오분류 방지를 위해 출력장치 메타데이터 병행 참조).
+  4. **스피커 등급 & 안전 최대 볼륨(`safeMaxVolume`) (`[임계값 5% 단일화 + P0 개정]`)**:
+     - **[현행 구현]**: $\text{THD}(\%) = 100\sqrt{(E_{h_2}+E_{h_3})/E_{h_1}}$로 `THD > 5%`부터 `safeMaxVolume` 감쇄(`≤ 80`), `THD > 6%` 또는 `min(H(160),H(200)) < -10 dB`이면 `small_portable` 분류.
+     - **[개정 목표]**: 7kHz LPF 하에서 고조파 대역 제한($f_2<3.5\text{kHz}$, $f_3<2.33\text{kHz}$)과 단일 레벨 외삽 한계를 해소하기 위해 **임계값을 `5%`로 단일화**하고, `−12 / −6 / 0 dB` **3단계 프로브 THD 계측**으로 비선형 압축 무릎점 `−3 dB` 지점을 `safeMaxVolume`으로 산정합니다.
 
 ---
 
-### 4.3 Stage 3 — Mode B: 듀얼 기기 벽/문 투과 실측 (선택 +15초, `Clinic` / `trial`)
+### 4.3 Stage 3 — Mode B: 듀얼 기기 벽/문 투과 실측 (선택 +20초, `Clinic` / `trial`) (`[설계 개정 P0]`)
 
-실제 사람 대화 녹음 없이 **그 상담실 문과 벽의 실제 투과 특성**을 측정합니다.
+실제 사람 대화 녹음 없이 **그 상담실 문과 벽의 실제 투과 손실 $TL(f)$**을 측정합니다.
 
-1. **원장님 폰(`/app`) 프로브 재생 (`LTASSProbePlayer`)**:
-   - 위저드 안내: *"상담실 안 내담자 의자에 폰을 두고 평소 대화 크기(폰 볼륨 약 75%)로 맞춘 뒤 문을 닫아주세요."*
-   - 원장님이 `투과 측정 시작`을 누르면 `5초` 카운트다운(문 닫고 이동할 여유 시간) 후 폰 Web Audio가 **6초간 비언어 한국어 음성 스펙트럼 모의신호**를 로컬 합성·재생합니다(오디오 파일 다운로드 0 bytes).
-   - 신호 구성: ANSI S3.5 장기 평균 음성 스펙트럼(LTASS) 성형 노이즈 + `4.0Hz` 음절 변조 포락선(`m = 0.5`, 실제 말소리의 시간-주파수 특성 재현, 언어 내용 없음).
-2. **대기실 키오스크(`/kiosk`) 투과 수음 & 분석**:
-   - 서버 `CALIBRATION_PLAY_PROBE` 수신 직후 7.5초 창(`0.5s` 여유 + `6.0s` 신호 + `1.0s` 여유) 동안 15개 1/3옥타브 밴드 파워를 수집하고, 안정 중앙 구간(`1.0s–5.5s`)의 75퍼센타일 파워 $P_{\text{rx}}(f_b)$를 산출합니다.
-   - 직전 배경소음 $P_{\text{amb}}(f_b)$와 비교해 대역별 투과 신호 에너지 $P_{\text{leak}}(f_b) = \max(0,\, P_{\text{rx}}(f_b) - P_{\text{amb}}(f_b))$ 및 투과 SNR 계산:
-     $$\text{SNR}_{\text{leak}}(f_b) = 10\log_{10}\!\left(\frac{P_{\text{leak}}(f_b)}{P_{\text{amb}}(f_b) + \epsilon}\right)$$
+1. **2단계 참조 측정법 (폰 스피커 롤오프·기종별 SPL 편차 완전 상쇄)**:
+   - 기존 단일 측정은 폰 스피커의 `250Hz` `−15~−25 dB` 롤오프와 기종별 `10 dB+` 볼륨 편차가 그대로 반영되어 석고벽 저역 누출(`low_mid_wall`)을 체계적으로 과소측정하는 물리적 결함이 있었습니다.
+   - **Step B1 (1m 기준 참조 재생, 3초)**: 원장님이 대기실 키오스크 앞 1m에서 폰의 `'기준음 측정'`을 탭 → 사용자 제스처에서 폰 `AudioContext` 언락 + `Screen Wake Lock` 획득 → 폰이 로컬 1초 카운트다운 후 선두 처프 마커 + 3초 결정론적 LTASS 재생 → 키오스크가 기준 수신 파워 $P_{\text{ref}}(f_b)$ 기록.
+   - **Step B2 (상담실 투과 재생, 6초)**: 안내 문구 통일 — *"상담실 안 내담자 의자에 폰을 두고 `'투과 측정 시작'`을 누른 뒤 5초 안에 나와 문을 닫아주세요."* 폰은 서버 푸시(`PLAY_PROBE`)에 의존하지 않고 **로컬 5초 카운트다운 후 선두 처프 마커 + 6초 LTASS(`4.0Hz`, `m=0.5`)를 자율 재생**합니다. 이동 중 Wi-Fi↔LTE 핸드오프·화면 잠금으로 폰 WS가 잠시 끊겨도 **15초 grace**를 허용해 세션이 취소되지 않습니다.
+2. **대기실 키오스크(`/kiosk`) 정합 온셋 검출 & 투과 손실 산출**:
+   - **[현행 구현 (`roomAnalyzer.ts`)]**: 고정 리드인 대신 GCC-PHAT / 최대 초과에너지 창으로 프로브 구간을 동적 탐지하고 **`rxP75 - noiseP75` (동일 75퍼센타일 비교)**로 `P75 vs P20` 유령 누출 편향을 제거했습니다.
+   - **[개정 목표]**: 10–12초 가드 창에서 선두 처프 마커 정합필터로 온셋을 확정하고, 프로브 **직전·직후 각 2초 동시 배경소음**을 측정하며, 양측에 **동일 추정량(포락선 주기 정수배 에너지 평균)**을 적용합니다.
+   - 대역별 벽 투과 손실 $TL(f_b) = P_{\text{ref}}(f_b) - P_{\text{rx}}(f_b)$를 산출(참조 SNR `< 10 dB` 밴드는 무효 처리 후 사전분포 폴백)하고, ANSI S3.5 표준 정상 발화 스펙트럼 대비 투과 레벨 $S_{\text{leak}}(f_b) = L_{\text{ANSI,normal}}(f_b) - TL(f_b)$를 단일 dBFS 기준계로 투입합니다. 밴드별 신뢰구간 하한이 `0 dB`를 초과할 때만 누출로 인정합니다.
 3. **누출 패턴 분류 (`leakage_type`)**:
-   - `minimal`: 전 대역 가중 평균 $\text{SNR}_{\text{leak}} < +2.5\text{ dB}$ (방음이 이미 우수 → 과도한 마스킹 방지).
+   - `minimal`: 전 대역 가중 양(+) 초과 평균 `< +2.5 dB` (방음 우수 → 과도한 마스킹 방지).
    - `low_mid_wall`: `250–800Hz` 평균 SNR이 `1.25–3.15kHz`보다 `≥ 4.5 dB` 높음 (석고 가벽·두꺼운 목문형).
    - `high_mid_gap`: `1.25–3.15kHz` 평균 SNR이 `250–800Hz`보다 `≥ 3.0 dB` 높음 (유리 파티션·문틈·환기구형).
    - `broadband`: 전 대역 균일 누출 (얇은 파티션·오픈 복도형).
 
 ---
 
-### 4.4 Stage 4 — `CalibrationSolver` 인터페이스 & Phase 1 STI 제약 최적화
+### 4.4 Stage 4 — `CalibrationSolver` 인터페이스 & Phase 1 SII/Privacy Index 제약 최적화
 
 기존 [`LOCAL_VOICE_AI_DESIGN.md`](./LOCAL_VOICE_AI_DESIGN.md)의 `VoiceDetector` 패턴과 동일하게, 2차 ONNX 모델로 무중단 교체할 수 있는 추상 인터페이스를 정의합니다.
 
@@ -199,20 +202,25 @@ export interface RoomMeasurement {
   mode: "single" | "dual";
   /** 15개 1/3옥타브 밴드 (160Hz..4kHz) 상대 배경소음 dB */
   ambientRelDb: Float32Array;
+  /** 배경소음 절대 총 파워 dBFS (단일 dBFS 기준계 결합용, [현행 구현 반영]) */
+  ambientOverallDb?: number;
   /** 15개 밴드 스피커+공간 상대 주파수 응답 H_rel (dB, 250–2500Hz 평균 = 0) */
   roomResponseRelDb: Float32Array;
+  /** ESS 250–2500Hz 절대 루프백 통과대역 이득 dB (단일 dBFS 기준계 결합용, [현행 구현 반영]) */
+  essPassbandDb?: number;
   /** 대역별 실측 잔향 RT60 (초): [500Hz, 1kHz, 2kHz] */
   rt60BandsSec: [number, number, number];
   /** 대표 잔향 시간 (초) */
   roomRt60Sec: number;
-  /** GCC-PHAT 추정 음향 지연 (ms) */
+  /** GCC-PHAT 추정 음향 지연 (ms, 0–500ms 탐색) */
   delayMs: number;
   /** Farina 2/3차 고조파 기반 왜곡률 (%) */
   thdPercent: number;
-  /** Mode B 전용: 15개 밴드 벽/문 투과 초과 SNR (dB). Mode A에서는 null */
+  /** Mode B 전용: 15개 밴드 벽/문 투과 초과 SNR 또는 2단계 TL 기반 투과 레벨 (dB). Mode A에서는 null */
   leakageSnrDb: Float32Array | null;
-  /** 측정 당시 키오스크 마스터 볼륨 (0–100) 및 마스킹 기준선 */
+  /** 측정 당시 키오스크 마스터 볼륨 (0–100) 및 미클램프 프로브 게인(dB) */
   referenceMasterVolume: number;
+  referenceGainDb?: number;
 }
 
 export interface CalibrationSolver {
@@ -224,26 +232,26 @@ export interface CalibrationSolver {
 
 #### Phase 1 구현체: `DspStiCalibrationSolver` (`"dsp-sti-v1"`)
 
-1. **6밴드 룸 보정 EQ 산출 (Cut-First, 과보정 금지)**:
+1. **6밴드 룸 보정 EQ 산출 (Cut-First, 딥 보호, 연속 저역 테이퍼)**:
    - 중심 주파수: `f_c = [200, 360, 650, 1150, 2000, 3200] Hz` (Peaking Biquad, $Q = [1.0, 1.2, 1.2, 1.3, 1.3, 1.1]$).
-   - 각 밴드 $j$의 국부 응답 편차 $\Delta_j = H_{\text{rel}}(f_{c,j})$에 대해 역보상을 계산하되, **물리적 안전 비대칭 클램핑**을 적용합니다:
-     $$g_j = \begin{cases} \max(-6.0,\; -0.80\,\Delta_j) & \text{if } \Delta_j > 0 \text{ (룸 피크/부밍 감쇄 우선)} \\ \min(+3.5,\; -0.45\,\Delta_j) & \text{if } \Delta_j \le 0 \text{ (정재파 딥 과보정 방지)} \end{cases}$$
-   - **소형 스피커 보호 규칙**: $H_{\text{rel}}(200\text{Hz}) < -10\text{ dB}$이면 $g_0(200\text{Hz}) = \min(g_0, 0)$으로 저역 부스트를 동결하고, `360Hz` 부스트도 `+1.5 dB`로 캡합니다.
-   - **고역 자극 보호**: `3200Hz` 밴드는 최대 `+1.5 dB`를 절대 넘지 않도록 제한(8시간 치찰음 피로 방지).
+   - **[현행 구현 (`stiSolver.ts`)]**:
+     - 피크는 중심 ±1/4옥타브 최댓값으로 과소추정을 막고, 딥은 3-탭(¼, ½, ¼) 평활과 원본 중 얕은 값을 취해 좁은 정재파 노치를 추격하지 않습니다.
+     - 비대칭 클램핑(`Δ > 0`: `max(-6.0, -0.80·Δ)`, `Δ ≤ 0`: `min(+3.5, -0.45·Δ)`)에 더해 **`nearestNullDb(freq) < -6.0 dB` (±0.6 oct 이내 깊은 딥 존재 시) 부스트를 `+1.0 dB` 이하로 하드 캡**합니다.
+     - 고역 자극 보호: `2000Hz ≤ +2.0 dB`, `3200Hz ≤ +1.5 dB`.
+   - **[개정 목표 (`P1`)]**:
+     - 소형 스피커 저역 보호의 `-10 dB` 불연속 절벽(`-9.9 dB → +3.5 dB` vs `-10.1 dB → 0 dB`)을 **`H_rel(200) ∈ [-6, -10 dB]` 구간 연속 선형 테이퍼(`3.5 → 0 dB`)**로 교체합니다.
+     - 인접 `Q≈1.2` 필터 간 대역폭 중첩 과보정을 방지하기 위해 실제 $\sum\text{biquad}$ 합성 응답 기반 제약 최소제곱(QP)으로 산출하고, `roomNormTrim`은 `250Hz–4kHz` RMS 대신 마스커 PSD 가중 **K-weighting `160Hz–4kHz` 전체 적분**으로 200Hz 변화까지 포함합니다.
 
-2. **ANSI S3.5 기반 SII / 추정 STI 목적함수 최적화**:
-   - 15개 1/3옥타브 밴드(`160Hz–4kHz`)의 음성 명료도 중요도 가중치 $I_b$ ($\sum I_b = 1$, ANSI S3.5 표준, `500Hz–2.5kHz`에 약 78% 집중)를 사용합니다.
-   - Mode A에서는 공간 유형·잔향·클리닉 업종(`counseling` / `psychiatry` / `dermatology` / `dental`)으로부터 보수적 표준 벽 투과 사전분포 $\hat{S}_{\text{leak}, b}$를 생성하고, Mode B에서는 실측 `leakageSnrDb`를 직접 투입합니다.
-   - 후보 파라미터 $\phi = (\text{mode}, \text{maskingLevel}, \text{ceilingHzDelta}, \text{tiltDbDelta}, \text{bodyPeakDbDelta}, \text{textureRelDbDelta})$에 대해:
-     - 보정 EQ + 마스커 오프셋 + 실측 $H_{\text{rel}}(f_b)$를 통과한 예측 마스커 스펙트럼 $M_b(\phi)$ 계산(기존 `SpaceMasker.ts`의 `biquadMagSq`·`pinkPsd` 해석식을 순수 TS 모듈로 공유).
-     - 대역별 실효 말소리-대-마스커 비 $\text{SNR}_{\text{eff}, b}(\phi) = S_{\text{leak}, b} - 10\log_{10}(10^{M_b(\phi)/10} + 10^{N_{\text{amb}, b}/10})$와 방 잔향에 의한 변조 감쇄 $m_b(RT_{60})$를 결합해 추정 명료도 $\widehat{\text{STI}}(\phi) \in [0, 1]$ 계산.
-     - 경량 좌표 하강(Coordinate Descent, `< 15ms` in Worker)으로 아래 목적함수를 최소화합니다:
-       $$\mathcal{L}(\phi) = \max\!\big(0,\; \widehat{\text{STI}}(\phi) - 0.18\big)^2 \cdot 12.0 + 0.15\,\widehat{\text{STI}}(\phi) + 0.08\,\text{Sharpness}(\phi) + 0.04\,\|\phi_{\text{delta}}\|^2$$
+2. **단일 기준계(dBFS) 기반 SII / Privacy Index 제약 최적화 (`[현행 반영 + P0 개정]`)**:
+   - **단일 기준계 정합 (`measuredCouplingDb`, `[현행 stiSolver.ts 반영]`)**: 정규화 응답 $H_{\text{rel}}$에 절대 루프백 이득 `essPassbandDb`, `referenceGainDb`, 배경 총 파워 `ambientOverallDb`를 결합해 모든 항($M_b, N_{\text{amb}}, S_{\text{leak}}$)을 **키오스크 마이크 단일 dBFS 도메인**으로 환산합니다.
+   - **지표 명명 정정**: ANSI S3.5는 18밴드 **SII**이며 IEC 60268-16 **STI**와 구분됩니다. 본 솔버가 15밴드(`160Hz–4kHz`) SII 중요도 가중치 $I_b$($\sum I_b=1$)에 잔향 MTF 감쇄를 결합해 산출하는 지표는 **"SII 기반 Privacy Index (`PI ∈ [0, 1]`)"**로 정의하며(기존 API/DB 호환을 위해 JSON 키 `estimated_sti_before/after`는 유지), 등급 경계(`A+ ≤ 0.18`, `A ≤ 0.28`, `B ≤ 0.42`, `C > 0.42`)를 적용합니다.
+   - **무차원 정규화 목적함수 & 하드 라우드니스 제약 (`[현행 반영 + BS.1770 개정]`)**:
+     - **[현행 구현 (`stiSolver.ts`)]**: 후보 평가 전 `withinLoudnessCap` 하드 제약(`+4.0 dB` 초과 시 `∞` 반환)을 먼저 적용하며, 정규화항은 모든 축을 범위로 나눈 무차원 값(`offsetReg`: `(ceiling-prior)/450`, `(tilt-prior)/1.5`, `(body-prior)/2.0`, `(texture-prior)/2.0` + `levelVolumeReg`)을 사용합니다. *(구 문서의 Hz 원단위 `‖φ_delta‖²` 오기 및 라우드니스 제약 누락 정정)*
+     - **[개정 목표]**: 라우드니스 척도를 **BS.1770 K-weighting `ΔL_K ≤ +4.0 LU`** 하드 제약으로 명문화하고, 목표 이하(`PI ≤ 0.18`) 구간에서는 불필요한 음량 상승 유인을 주는 선형항(`0.15·PI`)을 제거해 hinge 기반 최적화로 전환합니다:
+       $$\mathcal{L}(\phi) = \begin{cases} \infty & \text{if } \Delta L_K(\phi) > +4.0\text{ LU} \\ \max(0,\; \text{PI}(\phi) - 0.18)^2 \cdot W_{\text{hinge}} + 0.08\,\text{Sharpness}(\phi) + 0.04\,\|\tilde{\phi}_{\text{delta}}\|^2 + 0.04\,\text{LevelVolReg}(\phi) & \text{otherwise} \end{cases}$$
    - 오프셋 안전 범위:
      - `ceilingHzDelta ∈ [-350, +450] Hz` (실제 적용 시 최종 `ceilingHz ∈ [1700, 2900] Hz` 보장)
-     - `tiltDbDelta ∈ [-1.5, +1.5] dB`
-     - `bodyPeakDbDelta ∈ [-1.5, +2.0] dB`
-     - `textureRelDbDelta ∈ [-2.0, +2.0] dB`
+     - `tiltDbDelta ∈ [-1.5, +1.5] dB`, `bodyPeakDbDelta ∈ [-1.5, +2.0] dB`, `textureRelDbDelta ∈ [-2.0, +2.0] dB`.
 
 3. **`PianoGenerator` 실측 잔향 연동 스케일링**:
    - 기준 일반 방 잔향 $RT_{60,\text{ref}} = 0.45\text{ s}$ 초과 시 울림 중복을 막기 위해 합성 리버브 자동 감쇄:
@@ -251,88 +259,88 @@ export interface CalibrationSolver {
      $$\text{rt60Scale} = \text{clamp}\!\left(\sqrt{\max\big(0.25,\; 1 - 0.45\,(RT_{60,\text{room}} - 0.45)\big)},\; 0.55,\; 1.0\right)$$
 
 4. **프라이버시 보호 등급 & 배치 개선 팁 규칙**:
-   - `A+`: $\widehat{\text{STI}}_{\text{after}} \le 0.18$ ("대화 내용 식별 불가 수준")
-   - `A`: $0.18 < \widehat{\text{STI}}_{\text{after}} \le 0.28$ ("실용적 대화 프라이버시 확보")
-   - `B`: $0.28 < \widehat{\text{STI}}_{\text{after}} \le 0.42$ ("일부 단어 유출 가능 — 배치 개선 권장")
-   - `C`: $\widehat{\text{STI}}_{\text{after}} > 0.42$ ("물리적 문틈/스피커 거리 보완 필요")
-   - 자동 생성 팁(최대 3개, 진단 기반 결정론적 매핑): 예) `high_mid_gap` → *"상담실 문 앞 1~2m 이내에 스피커를 배치하면 문틈 고음 누출 차폐가 크게 향상됩니다"*, `small_portable` → *"스피커 저역 한계가 감지되었습니다. 벽면 가까이 두면 자연스러운 저음 보강에 도움이 됩니다"*, `roomRt60 > 0.85s` → *"공간 울림이 커 피아노 잔향을 자동으로 줄였습니다"*.
+   - `A+`: $\text{PI}_{\text{after}} \le 0.18$ / `A`: `≤ 0.28` / `B`: `≤ 0.42` / `C`: `> 0.42` (서버 `dto.py`가 저장 시 항상 `estimated_sti_after`로부터 재계산).
+   - 자동 생성 팁(최대 3개, 허용 코드 열거형 결정론적 매핑).
 
 ---
 
-### 4.5 Stage 5 — 선택적 20초 A/B 주관 선호 튜닝 (`PreferenceTuner`)
+### 4.5 Stage 5 — 선택적 20초 A/B 주관 선호 튜닝 (`PreferenceTuner`) (`[현행 순수함수 반영 + P1 개정]`)
 
-물리 측정 직후 원장님이 현장에서 실제 보정된 소리를 들으며 **최대 3라운드(라운드당 5~7초)** 1탭 피드백으로 3개 심리음향 잠재축 $\mathbf{u} = (u_{\text{mask}}, u_{\text{warm}}, u_{\text{piano}}) \in [-1, +1]^3$을 수렴시킵니다.
+물리 측정 직후 원장님이 현장에서 실제 보정된 소리를 들으며 **최대 3라운드** 1탭 피드백으로 3개 심리음향 잠재축 $\mathbf{u} = (u_{\text{mask}}, u_{\text{warm}}, u_{\text{piano}}) \in [-1, +1]^3$을 수렴시킵니다.
 
-| 원장님 1탭 피드백 | 잠재축 업데이트 ($\eta_t \in \{0.55, 0.35, 0.20\}$) | 실제 오디오 매핑 |
+- **순수함수 재계산 (`[현행 preferenceTuner.ts 반영]`)**: 매 라운드마다 파라미터를 누적 변경하지 않고, 불변 물리 해 `baseProfile`로부터 `applyPreferenceAxes(baseProfile, u, rescore)`를 매번 순수함수로 재계산하므로 웅웅↔날카 번갈아 탭해도 히스테리시스가 발생하지 않습니다.
+- **양방향 버튼 · 축별 스텝 · 라우드니스 매칭 · 빈 방 프로브 (`[설계 개정 P1]`)**:
+  - 현행 `u_mask` 단방향(`+η` only) 래칫과 공유 스텝 `η_t ∈ {0.55, 0.35, 0.20}`(다축 목표 `(0.6, -0.6, 0.6)` 최소 오차 `0.40 > 0.25`)을 해결하기 위해, **모든 3축에 양방향 버튼 쌍**을 두고 **축별 탭 횟수 기반 독립 $\eta_{\text{axis}}$**를 적용하며 재클램프에 BS.1770 라우드니스 상한(`+4.0 LU`)을 포함합니다.
+  - 영업 전 빈 방에서도 "말소리 차폐감"을 판단할 수 있도록 튜닝 중 폰이 상담실 안에서 **LTASS 모의음성을 반복 재생**할 수 있게 지원하며, Before/After 비교 시 **`±0.5 LU` 라우드니스 매칭**과 **통일된 램프 시정수(`0.4s`)**를 적용해 "큰 쪽 선호" 편향과 과도 응답을 제거합니다.
+
+| 원장님 1탭 피드백 | 축별 잠재축 업데이트 (독립 $\eta_{\text{axis}} \in \{0.55, 0.35, 0.20\}$) | `baseProfile` 대비 순수 매핑 |
 | :--- | :--- | :--- |
 | **딱 좋아요 (확정)** | 튜닝 종료 → 최종 프로필 확정 | 현재 상태 유지 |
-| **말소리가 아직 조금 들려요** | $u_{\text{mask}} \mathrel{+}= \eta_t$ | `masking_level` $+6\eta_t$, `textureRelDbDelta` $+1.2\eta_t$, `ceilingHzDelta` $+180\eta_t$ |
-| **소리가 웅웅거려요 (답답함)** | $u_{\text{warm}} \mathrel{-}= \eta_t$ | `200/360Hz` EQ $-1.8\eta_t\text{ dB}$, `bodyPeakDbDelta` $-1.0\eta_t$, `tiltDbDelta` $+0.8\eta_t$ |
-| **소리가 조금 날카로워요** | $u_{\text{warm}} \mathrel{+}= \eta_t$ | `2000/3200Hz` EQ $-1.8\eta_t\text{ dB}$, `ceilingHzDelta` $-250\eta_t$ |
-| **피아노를 좀 더 잔잔하게 / 선명하게** | $u_{\text{piano}} \mathrel{\mp}= \eta_t$ | `piano_density` $\mp 12\eta_t$, `wetScale` 미세 조정 |
-
-- 모든 스텝 결과는 Stage 4의 안전 클램핑(EQ `[-6, +3.5] dB`, `safeMaxVolume`)을 재적용한 뒤 `CALIBRATION_PREVIEW` WS 이벤트로 키오스크에 **`0.5초` 크로스페이드 즉시 반영**됩니다.
-- **Before/After 즉시 비교 버튼**: *"보정 전(기본) ↔ 보정 후(맞춤)"* 토글 시 키오스크의 `roomEq`·`maskerOffsets`·`pianoReverb`를 `0.4초` 페이드로 전환 청음할 수 있습니다.
+| **말소리 차폐 더 강하게 / 더 부드럽게** | $u_{\text{mask}} \mathrel{\pm}= \eta_{\text{mask}}$ | `masking_level` $\pm 6u_m$, `textureRelDbDelta` $\pm 1.2u_m$, `ceilingHzDelta` $\pm 180u_m$ |
+| **웅웅거림 완화 / 날카로움 완화** | $u_{\text{warm}} \mathrel{\mp}= \eta_{\text{warm}}$ | $u_w<0$: `200/360Hz` EQ $-1.8|u_w|$, `bodyPeak` $-1.0|u_w|$, `tilt` $+0.8|u_w$<br>$u_w>0$: `2000/3200Hz` EQ $-1.8u_w$, `ceiling` $-250u_w$ |
+| **피아노 더 잔잔하게 / 더 선명하게** | $u_{\text{piano}} \mathrel{\mp}= \eta_{\text{piano}}$ | `piano_density` $\pm 12u_p$, `wetScale` $\mp 0.06u_p$ |
 
 ---
 
 ### 4.6 Stage 6 — Phase 2 확장 로드맵: `OnnxRoomSolver` (`"onnx-room-v2"`)
 
-- `CalibrationSolver` 인터페이스 뒤에 무중단 교체 가능하며, 이미 배포된 [`frontend/public/ml/ort/`](../frontend/public/ml/ort/) 단일 스레드 WASM SIMD 런타임을 재사용합니다(`COOP/COEP` 헤더 불필요).
-- **합성 학습 데이터 파이프라인 (실제 녹음 0건)**:
-  - `Pyroomacoustics` RIR (면적 6–80㎡, 유리/석고/타일/카펫 흡음 조합) × 측정된 소형/블루투스 스피커 IR × 벽체 투과 곡선(STC 25–45) × 한국어 음성.
-  - 입력: 15밴드 `roomResponseRelDb` + 15밴드 `ambientRelDb` + `rt60BandsSec` + `thdPercent` + `delayMs` (35차원) → 경량 MLP/1D-CNN (`INT8` ONNX `< 120KB`) → 공간 유형 분류(6클래스) + Mode A용 벽 투과 사전분포 $\hat{S}_{\text{leak}}$ + 최적 파라미터 초기값 추론.
+- `CalibrationSolver` 인터페이스 뒤에 무중단 교체 가능하며, 버전화된 [`frontend/public/ml/ort/1.31.1/`](../frontend/public/ml/ort/) 단일 스레드 WASM SIMD 런타임을 재사용합니다(`COOP/COEP` 헤더 불필요).
+- **합성 학습 데이터 파이프라인 (실제 녹음 0건)**: `Pyroomacoustics` RIR × 스피커 IR × 벽체 투과 곡선(STC 25–45) × 한국어 음성 → 35차원 입력 경량 MLP/1D-CNN (`INT8` ONNX `< 120KB`).
 
 ---
 
-### 4.7 기존 로컬 음성 감지 AI (`AdaptiveVoiceSensor`)와의 시너지
+### 4.7 기존 로컬 음성 감지 AI (`AdaptiveVoiceSensor`)와의 시너지 (`[개정 P1]`)
 
-- 보정 프로필이 적용되거나 ON/OFF 전환될 때 `fft_enabled`가 활성 상태라면 [`CloudMaskEngine`](../frontend/src/audio/CloudMaskEngine.ts)가 즉시 `fftSensor.recalibrate()`를 호출해 바뀐 스피커-공간 커플링으로 인한 오탐 부스트를 원천 차단합니다.
-- 캘리브레이션에서 실측한 음향 지연 `delayMs`를 `echoSuppressor`의 초기 지연 힌트로 전달해 블루투스 스피커 환경의 초기 수렴 시간을 `1.5s → 0.5s`로 단축합니다.
+- **마이크 소유권 단일화 (`MicBroker`)**: 캘리브레이션 시작 시 `AdaptiveVoiceSensor`를 `pause`하고 별도 raw 리스를 획득하며, 종료 시 캘리브레이션 리스만 해제하고 `AdaptiveVoiceSensor`를 재개합니다(iOS Safari에서 사용자 제스처 없이 마이크 재획득이 실패하는 위험 방지).
+- **지연 힌트 & 경로 변경 연동**:
+  - 양 문서 지연 탐색창을 **`0–500 ms`**로 통일합니다.
+  - DB 영속 `delayMs`는 BT 재연결/코덱 변경 시 수십~150ms 달라질 수 있으므로 **고정값이 아닌 초기 사전 중심(`±50ms`) 힌트**로만 사용하고, 출력장치 지문 변경(`devicechange`) 시 즉시 무효화해 매 세션 재추정합니다.
+  - 보정 프로필 적용/토글/`PreferenceTuner` 변경 시 `CloudMaskEngine`이 즉시 `fftSensor.notifyRoomProfileChange(roomRt60Sec)` 및 `recalibrate()`를 호출합니다.
 
 ---
 
 ## 5. 오디오 엔진 통합 명세 (`frontend/src/audio/`)
 
-### 5.1 신호 그래프 통합 위치 (헤드룸 & AEC 일관성 보장)
+### 5.1 신호 그래프 통합 위치 (3개 문서 공통 단일 그래프)
 
 ```mermaid
 flowchart LR
     M["SpaceMasker\n(+ RoomMaskerOffsets)"] --> RB["roomBus"]
     P["PianoGenerator\n(+ wetScale / rt60Scale)"] --> RB
     RB --> EQ["6-Band RoomCalibrationEq\n(Peaking Biquad × 6)"]
-    EQ --> RT["roomNormTrim\n(250Hz–4kHz RMS 정규화)"]
+    EQ --> RT["roomNormTrim\n(K-Weighted 160Hz–4kHz Norm)"]
     RT --> MG["masterGain"]
     MG --> HR["headroom (-2dB)"]
     HR --> LIM["limiter (-2dB thr)"]
     LIM --> CT["ceilingTrim (-1dBFS)"]
+    CT --> WD["OutputWatchdog (1s RMS/Clock)"]
     CT --> ANA["analyser → destination"]
-    CT -. "Post-EQ Reference Tap" .-> VAD["AdaptiveVoiceSensor\n(EchoSuppressor)"]
+    CT -. "Post-EQ/Post-Limiter Reference Tap" .-> VAD["AdaptiveVoiceSensor\n(EchoSuppressor)"]
 ```
 
-- **왜 `roomBus → roomEq → roomNormTrim → masterGain` 위치인가?**
-  1. `SpaceMasker`와 `PianoGenerator` 모두 동일한 스피커·방 공진 보정을 함께 받습니다.
-  2. `roomNormTrim`이 `biquadMagSq` 해석 적분으로 6밴드 EQ의 `250Hz–4kHz` RMS 변화를 상쇄해 **리미터 헤드룸(`-1dBFS`)과 슬라이더 볼륨감을 완벽히 유지**합니다.
-  3. `ceilingTrim`이 이미 EQ가 반영된 최종 스피커 출력을 탭하므로 `AdaptiveVoiceSensor`의 자기 출력 제거(NLMS)가 추가 보정 없이 100% 정합성을 유지합니다.
-  4. 보정 OFF / Before-After 토글 시 6개 `BiquadFilterNode.gain`을 `0 dB`로 `setTargetAtTime(0, now, 0.12)` 램핑하여 **클릭·무음 0%**로 전환합니다.
+- **왜 `roomBus → roomEq → roomNormTrim → masterGain → headroom → limiter → ceilingTrim` 위치인가?**
+  1. `SpaceMasker`와 `PianoGenerator`가 동일한 스피커·방 공진 보정을 함께 받습니다.
+  2. `roomNormTrim`이 6밴드 EQ의 대역 내 라우드니스 변화를 상쇄해 리미터 헤드룸(`-1dBFS`)과 슬라이더 볼륨감을 유지합니다(피크 헤드룸 보장은 `headroom(-2dB)` + `limiter`가 담당).
+  3. 캘리브레이션 프로브도 동일한 `masterGain → headroom → limiter → ceilingTrim` 경로를 통해 재생되고 `ceilingTrim`에서 `refTap`을 공유하므로, 경로 오프셋 없이 `AdaptiveVoiceSensor`와 100% 정합됩니다.
+  4. 보정 OFF / Before-After 토글 시 6개 `BiquadFilterNode.gain`과 `maskerOffsets`/`pianoReverb`를 통일된 `0.4s` 시정수로 램핑하여 클릭·과도 응답 없이 전환합니다.
 
 ### 5.2 모듈별 변경 계획
 
 | 파일 | 변경 내용 |
 | :--- | :--- |
-| `frontend/src/audio/biquadMath.ts` (신규, 추출) | [`SpaceMasker.ts`](../frontend/src/audio/SpaceMasker.ts#L284-L394)의 RBJ `biquadCoefficients`, `biquadMagSq`, `pinkPsd`, `integrateLog`를 순수 무의존 모듈로 분리해 `SpaceMasker`·`CloudMaskEngine`·`CalibrationSolver`가 공유 |
-| [`SpaceMasker.ts`](../frontend/src/audio/SpaceMasker.ts) | `setRoomOffsets(offsets \| null, rampSec = 0.6)` 추가. `SPACE_DSP[mode]`에 오프셋 합성(`blue_sky`는 `0.25×` 스케일) 후 `computeCalibration` 재계산 및 `bedFilters`/`textureTrim` 부드러운 램핑 |
-| [`PianoGenerator.ts`](../frontend/src/audio/PianoGenerator.ts) | `setRoomReverbScale(wetScale, rt60Scale, rampSec = 0.8)` 추가. `wetGain`/`dryGain` 즉시 램핑, `rt60Scale`은 `0.05` 단위 양자화 키(`${mode}:${q}`)로 `contextReverbCache`에 캐싱 후 `switchReverb` 클릭 없는 크로스페이드 |
-| [`CloudMaskEngine.ts`](../frontend/src/audio/CloudMaskEngine.ts) | `roomEq` 6밴드 + `roomNormTrim` 체인 삽입, `applyCalibration(profile \| null, rampSec)`·`setCalibrationPreview(profile \| null)` 추가, 캘리브레이션 중 일시정지/복원 헬퍼 및 완료 시 `fftSensor.recalibrate()` 연동 |
-| `frontend/src/audio/calibration/` (신규, 온디맨드 동적 import) | `types.ts`, `probeGenerator.ts`(ESS + LTASS), `roomAnalyzer.ts`(Farina 역필터·1/3옥타브·Schroeder/Lundeby $RT_{60}$·THD), `stiSolver.ts`(`DspStiCalibrationSolver`), `preferenceTuner.ts`(A/B 튜닝), `room-calibration.worker.ts`, `RoomCalibrator.ts` |
+| `frontend/src/audio/biquadMath.ts` | RBJ `biquadCoefficients`, `biquadMagSq`, `pinkPsd`, `integrateLog`, `roomNormTrimFor` 순수 공유 모듈 |
+| [`SpaceMasker.ts`](../frontend/src/audio/SpaceMasker.ts) | `setRoomOffsets(offsets \| null, rampSec = 0.4)` (`blue_sky` `0.25×` 스케일) |
+| [`PianoGenerator.ts`](../frontend/src/audio/PianoGenerator.ts) | `setRoomReverbScale(wetScale, rt60Scale, rampSec = 0.4)` (`0.05` 양자화 캐시 + 듀얼 Convolver 크로스페이드) |
+| [`CloudMaskEngine.ts`](../frontend/src/audio/CloudMaskEngine.ts) | `roomEq` 6밴드 + `roomNormTrim`, `applyCalibration`·`setCalibrationPreview`, `MicBroker` 연동 및 `fftSensor.notifyRoomProfileChange()` |
+| `frontend/src/audio/calibration/` (온디맨드 동적 import) | `types.ts`, `probeGenerator.ts`, `roomAnalyzer.ts`, `stiSolver.ts`, `preferenceTuner.ts`, `room-calibration.worker.ts`, `RoomCalibrator.ts` |
 
 ---
 
 ## 6. 데이터베이스 스키마, REST API & WebSocket 프로토콜
 
-### 6.1 DB 스키마 변경 (Alembic `0003_zone_calibration.py`)
+### 6.1 DB 스키마 변경 (Alembic `0003_zone_calibration.py` + 후속 보강)
 
-신규 테이블 없이 [`backend/app/models/entities.py`](../backend/app/models/entities.py#L97-L117)의 `Zone` 모델에 3개 컬럼만 추가합니다(PostgreSQL & SQLite 테스트 환경 100% 호환).
+[`backend/app/models/entities.py`](../backend/app/models/entities.py#L97-L117)의 `Zone` 모델에 캘리브레이션 컬럼을 추가합니다.
 
 ```python
 class Zone(Base):
@@ -340,8 +348,14 @@ class Zone(Base):
     calibration_enabled: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False
     )
-    calibration_profile: Mapped[dict | None] = mapped_column(JSON, nullable=True)
-    calibration_backup: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # PostgreSQL에서는 JSONB variant + CHECK(jsonb_typeof='object' AND octet_length<=8192) 적용
+    calibration_profile: Mapped[dict | None] = mapped_column(
+        JSON(none_as_null=True).with_variant(JSONB, "postgresql"), nullable=True
+    )
+    calibration_backup: Mapped[dict | None] = mapped_column(
+        JSON(none_as_null=True).with_variant(JSONB, "postgresql"), nullable=True
+    )
+    calibration_revision: Mapped[int] = mapped_column(Integer, default=0, nullable=False)  # [동시성 개정]
 ```
 
 ### 6.2 `RoomCalibrationProfile` 스키마 (Pydantic v2 / TypeScript)
@@ -366,21 +380,9 @@ class Zone(Base):
     "body_peak_db_delta": 0.6,
     "texture_rel_db_delta": 0.8
   },
-  "piano_reverb": {
-    "wet_scale": 0.72,
-    "rt60_scale": 0.82
-  },
-  "preference_axes": {
-    "masking": 0.2,
-    "warmth": 0.35,
-    "piano": 0.0
-  },
-  "recommended": {
-    "space_mode": "canyon",
-    "masking_level": 72,
-    "piano_density": 50,
-    "master_volume": 68
-  },
+  "piano_reverb": { "wet_scale": 0.72, "rt60_scale": 0.82 },
+  "preference_axes": { "masking": 0.2, "warmth": 0.35, "piano": 0.0 },
+  "recommended": { "space_mode": "canyon", "masking_level": 72, "piano_density": 50, "master_volume": 68 },
   "diagnostics": {
     "room_rt60_sec": 0.96,
     "delay_ms": 142.0,
@@ -397,7 +399,13 @@ class Zone(Base):
 }
 ```
 
-- **엄격한 서버 측 경계 검증**: `eq_bands` 길이 정확히 6개, `freq ∈ [100, 5000]`, `q ∈ [0.5, 4.0]`, `gain_db ∈ [-6.0, 4.0]`, 직렬화 크기 `≤ 8 KB`, `tips`는 허용된 코드 열거형만 통과(XSS/임의 데이터 주입 원천 차단).
+- **엄격한 서버 측 경계 검증 (`[현행 dto.py 일치]`)**:
+  - `eq_bands`: 정확히 6개 정준 주파수(`[200, 360, 650, 1150, 2000, 3200]`), `q ∈ [0.5, 4.0]`, **`gain_db ∈ [-6.0, +3.5]`** (`2000Hz ≤ +2.0`, `3200Hz ≤ +1.5`, `small_portable`: `200Hz ≤ 0.0`, `360Hz ≤ +1.5`). *(구 문서 `+4.0` 오기 정정)*
+  - `recommended.master_volume ≤ diagnostics.safe_max_volume ≤ SPEAKER_SAFE_MAX[speaker_class]` 강제.
+  - `piano_reverb`: `wet_scale ∈ [0.45, 1.0]`, `rt60_scale ∈ [0.55, 1.0]`.
+  - `privacy_grade`: 클라이언트 입력값을 신뢰하지 않고 서버가 `estimated_sti_after`로부터 항상 재계산.
+  - 직렬화 크기: 일반 프로필 `< 4 KB`, 서버 하드 바이트 캡 `≤ 8192 bytes` (`413 Content Too Large`, 파싱 전 스트림 단계 차단).
+  - **동일 검증 적용 범위**: `PUT /calibration`뿐만 아니라 **WS `CALIBRATION_RESULT` 및 `CALIBRATION_PREVIEW`**에도 동일한 `RoomCalibrationProfileDto` 검증을 적용합니다(`[현행 main.py 반영]`).
 
 ### 6.3 요금제 권한 매트릭스 ([`backend/app/services/plans.py`](../backend/app/services/plans.py))
 
@@ -406,23 +414,26 @@ class Zone(Base):
 | `room_calibration_basic` (Mode A 단일 기기 + A/B 튜닝 + 롤백) | ✅ | ✅ (1존) | ✅ (최대 5존) | ❌ (기존 적용값 유지) |
 | `room_calibration_dual` (Mode B 듀얼 벽 투과 실측 + 상세 STI 리포트) | ✅ | ❌ | ✅ | ❌ |
 
-- `serialize_zone(zone, tier)` 처리:
-  - `calibration_enabled`, `calibration_profile`, `has_calibration_backup: bool`을 `ZoneOut`에 포함.
-  - `solo`에서 `calibration_profile` 조회 시 `diagnostics`는 기본 항목(`room_rt60_sec`, `speaker_class`, `safe_max_volume`, `is_bluetooth`)만 제공하고, Mode B 저장/시작 요청 시 `403 plan_forbidden` 반환.
-  - `kiosk` 수신용 `STATE_SYNC` 및 `/kiosks/me/bootstrap`에는 DSP 실행에 필요한 프로필이 포함되어 **오프라인 PWA 재부팅 시에도 맞춤 EQ와 잔향 보정이 100% 유지**됩니다.
+- `serialize_zone(zone, tier)` 및 WS `CALIBRATION_RESULT` (`[현행 main.py 반영]`):
+  - `solo` 조회 및 WS `RESULT` 모두 `filter_calibration_profile(profile, tier)`를 거쳐 기본 항목(`room_rt60_sec`, `speaker_class`, `safe_max_volume`, `is_bluetooth`)만 제공하고, Mode B 저장/시작 요청 시 `403 plan_forbidden`을 반환합니다.
+  - **`PUT` 플랜 우회 방지 (`[설계 개정 P1]`)**: `PUT /calibration`에 `session_id`를 필수로 두고, 서버가 `RESULT` 릴레이 시 보관한 검증된 `draft` 해시·`mode`와 대조해 허용된 변경(선호 축 매핑 범위) 외 임의 위조 프로필·위조 `A+` 등급 저장을 차단합니다.
 
-### 6.4 REST API 엔드포인트 (`/api/v1`)
+### 6.4 REST API 엔드포인트 (`/api/v1`) (`[현행 routes.py 반영 + 동시성/백업 개정]`)
 
 | Method & Path | 설명 | 권한 |
 | :--- | :--- | :--- |
-| `PUT /zones/{zone_id}/calibration` | 캘리브레이션 프로필 저장(기존 값은 `calibration_backup`으로 자동 보관) + `calibration_enabled = true` + 선택적 추천 슬라이더 반영 → `STATE_SYNC` 브로드캐스트 | JWT + `basic` (Mode B는 `dual`) |
-| `PATCH /zones/{zone_id}/calibration/toggle` | `{ enabled: boolean }` — 보정 1탭 ON/OFF 전환 → `STATE_SYNC` | JWT |
-| `POST /zones/{zone_id}/calibration/rollback` | `calibration_profile` ↔ `calibration_backup` 스왑 복원 → `STATE_SYNC` | JWT + `basic` |
-| `DELETE /zones/{zone_id}/calibration` | 보정 프로필 초기화(`enabled = false`, `profile = null`) → `STATE_SYNC` | JWT |
+| `PUT /zones/{zone_id}/calibration` | `session_id` draft 해시 검증 + `If-Match(calibration_revision)` + `SELECT … FOR UPDATE`. 기존 프로필이 존재하고 해시가 변경된 경우에만 `{profile, enabled, slider_snapshot, revision}`을 `calibration_backup`으로 보관 → `STATE_SYNC` | JWT (테넌트·관리자 역할) + `basic` (Mode B는 `dual`) |
+| `PATCH /zones/{zone_id}/calibration/toggle` | `{ enabled: boolean }` — 보정 1탭 ON/OFF 전환 → `STATE_SYNC` | JWT (테넌트·관리자 역할) |
+| `POST /zones/{zone_id}/calibration/rollback` | **단방향 복원**(현행 스왑 방식에서 개정: `profile + slider_snapshot` 복원 후 `calibration_backup = None` 초기화로 2회 호출 시 redo 방지) → `STATE_SYNC` | JWT (테넌트·관리자 역할) + `basic` |
+| `DELETE /zones/{zone_id}/calibration` | 보정 프로필 완전 초기화(**`enabled = false`, `calibration_profile = None`, `calibration_backup = None` 원자적 삭제**, `[현행 routes.py 일치]`) → `STATE_SYNC` | JWT (테넌트·관리자 역할) |
 
-### 6.5 실시간 WebSocket 릴레이 프로토콜 (`/ws/remote` ↔ `/ws/kiosk`)
+### 6.5 실시간 WebSocket 릴레이 프로토콜 (`/ws/remote` ↔ `/ws/kiosk`) (`[보안·분산 개정]`)
 
-[`backend/app/ws/manager.py`](../backend/app/ws/manager.py)에 존당 최대 1개의 인메모리 `CalibrationSession(session_id, clinic_id, zone_id, device_id, mode, expires_at)`를 관리합니다(TTL `120초`, 소켓 단절 시 자동 취소 브로드캐스트).
+- **세션 소유권 & 동시성**: `CalibrationSession`을 `(clinic_id, zone_id)` 키로 관리하되 **`owner_user_id`, `owner_conn_id`, `kiosk_device_id`**를 엄격 바인딩하여, 같은 클리닉의 다른 소켓이 `session_id`만으로 `LEAKAGE_READY`/`PREVIEW`를 주입(하이재킹)하는 것을 차단합니다.
+- **경합·남용 방지**:
+  - 점유 중 `CALIBRATION_START`는 `409 calibration_busy`로 응답하며, 관리자 명시적 takeover 시 기존 키오스크 `ABORT` ACK 이후 시작합니다.
+  - `CALIBRATION_START`에 **존당 3회/10분 레이트리밋**과 영업 스케줄 중 차단 가드를 적용합니다.
+  - 멀티 워커 환경에서는 인메모리 딕셔너리 대신 **Redis `SET NX PX` + Pub/Sub**으로 세션 단일성과 릴레이를 보장합니다.
 
 ```mermaid
 sequenceDiagram
@@ -430,27 +441,22 @@ sequenceDiagram
     participant API as FastAPI WS Broker
     participant T as 대기실 태블릿 (/kiosk)
 
-    P->>API: CALIBRATION_START {zone_id, mode: "dual"}
-    API->>API: 플랜 권한 검증 + session_id 발급 (TTL 120s)
+    P->>API: CALIBRATION_START {zone_id, mode: "dual"} (레이트리밋 + 영업시간 외 검증)
+    API->>API: 플랜 권한 검증 + session_id 발급 (owner 바인딩, 측정 리스 180s 캡)
     API-->>T: CALIBRATION_START {zone_id, session_id, mode: "dual"}
-    Note over T: 마이크 권한 미허용 시 1탭 직원 배너 표시
-    T-->>API: CALIBRATION_STATUS {stage: "measuring_ambient", progress: 15}
-    API-->>P: CALIBRATION_STATUS (진행률 UI 갱신)
-    T-->>API: CALIBRATION_STATUS {stage: "measuring_sweep", progress: 45}
+    Note over T: 권한 상태 무관 현장 직원 PIN / 2s 롱프레스 승인 + 전체화면 측정 안내
+    T-->>API: CALIBRATION_STATUS {stage: "measuring_ambient", progress: 15} (10s heartbeat)
     API-->>P: CALIBRATION_STATUS
-    T-->>API: CALIBRATION_STATUS {stage: "awaiting_room_placement", progress: 65}
-    API-->>P: CALIBRATION_STATUS ("상담실 안에 폰을 두고 문을 닫아주세요")
-    P->>API: CALIBRATION_LEAKAGE_READY {zone_id, session_id}
-    API-->>T: CALIBRATION_START_LEAKAGE {zone_id, session_id}
-    T-->>API: CALIBRATION_STATUS {stage: "measuring_leakage", progress: 75}
-    API-->>P: CALIBRATION_PLAY_PROBE {zone_id, session_id, duration_ms: 6000}
-    Note over P: 폰에서 6초 LTASS 모의신호 재생 (녹음 없음)
-    Note over T: 투과 수음 완료 → 즉시 track.stop() → Worker STI 최적화 (<400ms)
+    T-->>API: CALIBRATION_STATUS {stage: "measuring_sweep", progress: 45}
+    T-->>API: CALIBRATION_STATUS {stage: "awaiting_room_placement", progress: 65} (마이크 게이트 OFF)
+    Note over P: Mode B 2단계: (1) 키오스크 1m 앞 기준 LTASS 3s → (2) 상담실 입장·문 닫고 로컬 카운트다운 6s LTASS 자율 재생 (15s WS grace)
+    Note over T: 처프 마커 온셋 검출 → 투과 수음 완료 → 즉시 측정 리스 종료(마이크 OFF) → Worker 최적화 (<400ms)
     T-->>API: CALIBRATION_RESULT {zone_id, session_id, draft_profile}
-    API-->>P: CALIBRATION_RESULT (상세 리포트 + A/B 튜닝 화면 진입)
-    P->>API: CALIBRATION_PREVIEW {zone_id, session_id, profile | null}
-    API-->>T: CALIBRATION_PREVIEW (0.5초 크로스페이드 실시간 청음)
-    P->>API: PUT /api/v1/zones/{zone_id}/calibration (확정 저장)
+    API->>API: DTO 검증 + draft 해시 저장 + Solo 필터링 + 튜닝 드래프트(10분 TTL) 전환
+    API-->>P: CALIBRATION_RESULT (상세 리포트 + 양방향 A/B 튜닝 화면 진입)
+    P->>API: CALIBRATION_PREVIEW {zone_id, session_id, profile | null} (owner 검증 + DTO 검증)
+    API-->>T: CALIBRATION_PREVIEW (0.4초 크로스페이드 실시간 청음)
+    P->>API: PUT /api/v1/zones/{zone_id}/calibration {session_id, profile} (draft 해시 대조)
     API-->>T: STATE_SYNC (calibration_enabled: true + 최종 프로필 영구 반영)
 ```
 
@@ -458,20 +464,23 @@ sequenceDiagram
 
 ## 7. 프라이버시 보증, UI/UX 및 i18n 카피 분리
 
-### 7.1 Zero-Recording 구조적 검증 체크리스트
+### 7.1 Zero-Recording 구조적 검증 체크리스트 (`[보안·투명성 개정]`)
 - [ ] 평상시 영업 중(`IDLE` / `APPLIED`) 캘리브레이션 모듈은 `getUserMedia`를 절대 호출하지 않음(마이크 권한 0% 유지).
-- [ ] `RoomCalibrator`는 모든 종료 경로(완료·취소·오류·탭 숨김·WS 단절·120초 타임아웃)의 `finally`에서 `stream.getTracks().forEach(t => t.stop())` 실행.
-- [ ] `room-calibration.worker.ts`는 각 스윕/투과 창 분석 직후 PCM 버퍼를 `.fill(0)`으로 즉시 소거하며, 네트워크·스토리지 API를 일절 호출하지 않음.
-- [ ] `CALIBRATION_RESULT` 및 `PUT /calibration` 페이로드는 오직 스칼라 수치(`RoomCalibrationProfile`, `< 4KB`)만 전송, 오디오 데이터 0 bytes.
-- [ ] 외부 서버 학습·익명 통계 집계 0% (해당 존의 DB 레코드에만 보관, `DELETE /calibration` 시 즉시 삭제).
+- [ ] `CALIBRATION_START`는 권한 허용 여부와 무관하게 **키오스크 현장 직원 PIN / 2초 롱프레스 승인**을 필수로 요구하며, 영업 스케줄 중 차단 및 오디오 미포함 감사 로그(사용자·존·시각)를 기록.
+- [ ] 측정 진행 중에는 키오스크 전체화면에 **"음향 측정 중 · 마이크 사용 · 저장 없음"**, 남은 카운트다운, **1탭 즉시 중단 버튼**을 표시.
+- [ ] 배경 측정 첫 2초 Silero VAD 사람 음성 감지 시 즉시 `ABORT` 및 버퍼 0 덮어쓰기.
+- [ ] `RoomCalibrator`는 모든 종료 경로(완료·취소·오류·탭 숨김·WS 단절·로컬 데드라인 만료)의 `finally`에서 캘리브레이션 `MicBroker` 리스(0개) 해제 및 Worker PCM `.fill(0)` 소거 보장.
+- [ ] `CALIBRATION_RESULT` 및 `PUT /calibration` 페이로드는 오직 스칼라 수치(`RoomCalibrationProfile`, 일반 `< 4KB`, 서버 하드캡 `≤ 8KB`)만 전송, 오디오 데이터 0 bytes.
+- [ ] 외부 서버 학습·익명 통계 집계 0%, `DELETE /calibration` 시 `calibration_profile`과 `calibration_backup` 원자적 즉시 삭제.
 
 ### 7.2 환자 안심 우선 카피 분리 (`ko.json` / `en.json`)
 
 | 노출 위치 | 한국어 카피 (`ko.json`) | 영문 카피 (`en.json`) | 의도 |
 | :--- | :--- | :--- | :--- |
 | **대기실 `/kiosk` 안심 배지 (보정 적용, 감응 OFF)** | `대화 프라이버시 음향 보호 중 · 공간 맞춤 음향 적용 · 녹음 없음` | `Speech Privacy Active · Room-Tuned Sound · No Recording` | "AI·측정·등급" 용어 배제, 자연스러운 안심감 전달 |
-| **대기실 `/kiosk` 안심 배지 (보정 적용, 감응 ON)** | `대화 프라이버시 음향 보호 중 · 공간 맞춤 · 로컬 음향 감응 · 녹음·변환·전송 없음` | `Speech Privacy Active · Room-Tuned · Local Sound Response · No Recording or Transcription` | 기존 프라이버시 봉인 문구와 일관 유지 |
-| **대기실 `/kiosk` 1탭 직원 승인 배너** | `공간 음향 최적화 요청 · 빈 공간에서 시작을 눌러주세요 (완료 즉시 마이크 자동 종료)` | `Room Sound Calibration Requested · Tap Start in an Empty Room (Mic Closes Automatically)` | 원격 요청 시 명확한 직원 동의·즉시 종료 고지 |
+| **대기실 `/kiosk` 안심 배지 (보정 적용, 감응 ON)** | `공간 맞춤 · 마이크로 주변 소리 크기만 기기 내 실시간 측정 · 녹음·변환·전송 없음` | `Room-Tuned · Real-time level sensing via mic · No Recording or Transcription` | OS 마이크 표시등과 정합되는 투명 고지 |
+| **대기실 `/kiosk` 측정 중 전체화면 오버레이** | `음향 측정 중 · 마이크 사용 · 저장/전송 없음 (남은 시간 XX초 · 탭하여 즉시 중단)` | `Measuring Room Acoustics · Mic Active · No Storage/Upload (XXs left · Tap to Abort)` | 핫마이크 오해 차단 및 즉각 중단권 보장 |
+| **대기실 `/kiosk` 직원 승인 배너 (PIN / 2초 롱프레스)** | `공간 음향 최적화 요청 · 빈 공간 확인 후 직원 PIN 또는 2초 길게 눌러 시작` | `Room Calibration Requested · Confirm Empty Room & Staff PIN / 2s Hold to Start` | 환자 오탭 및 원격 무인증 활성화 차단 |
 | **관리자 `/app` 존 카드 배지** | `공간 맞춤 적용됨 (A+)` / Solo: `공간 맞춤 적용됨` | `Room Calibrated (A+)` / Solo: `Room Calibrated` | 관리자에게 보정 상태와 신뢰 등급 즉시 가시화 |
 | **관리자 `/app` A/B 튜닝 안내** | `보정된 소리를 5초 들어보시고 느낌을 선택해 주세요` | `Listen for 5 seconds and pick how it feels` | 음향 전문 용어 없이 직관적 언어 사용 |
 
@@ -483,30 +492,20 @@ sequenceDiagram
 
 | # | 시나리오 | 합성 입력 구성 | 합격 기준 |
 | :---: | :--- | :--- | :--- |
-| **A0** | **DSP · 계측 정합성 & 가드** | LTASS 스펙트럼, Mode B 리드인(`0/0.25/0.5/1.5s`), `refDual` 리드 무음(`0/100/300ms`), `420ms` BT, 무신호 노이즈, `NaN` 오프셋, 무음 배경 | LTASS 15밴드 오차 `≤ ±1 dB`, 리드인 변동 `≤ 1.5 dB`, `refDual` 지연 오차 `0 ms`, 무신호 PMR 거부(`isValid === false`), `NaN`→유한 출력, 무음 `isSteady === false` |
-| **C1** | **소형 블루투스 스피커 왜곡** | `220Hz` 24dB/oct HPF + `2.2kHz` `+7dB` 공진 피크 + `160ms` 지연 + `5%` 소프트 클리핑 + THD 스윕(`4.5/5.5/7%`) | `2.2kHz` 잔여 피크 `≥ 3.5 dB` 감쇄(`2000Hz EQ ≤ -4 dB`), `200Hz ≤ 0 dB`, `is_bluetooth`, `delayMs` 오차 `≤ 3ms`, `small_portable`(저역 롤오프), THD 증가 시 `safe_max_volume` 단조 감쇄(`≤ 80`) |
-| **C2** | **유리 파티션 · 긴 잔향 복도 (Mode B)** | 합성 RIR $RT_{60} = 1.1\text{s}$ + 문틈 고역 투과(`1.2–3.5kHz`) + 실제 `counseling_speech.mp3` + 실측 음향 커플링 | $RT_{60}$ 오차 `≤ ±15%`, `wet_scale ≤ 0.72`, `ceiling_hz_delta > 0`, **라우드니스 초과 `≤ +4.0 dB` 유지**, 최종 `STI ≤ 0.20 (A+)` & **ΔSTI ≥ 0.05**, 실음성 SII `≥ 0.05` 개선, 워밍업 연산 중앙값 `< 40ms` |
-| **C3** | **석고 가벽 · 저중역 부밍 방 (Mode B)** | `350Hz` `+8dB` 룸 공진 + 저중역(`250–900Hz`) 벽 투과 음성 | `360Hz` EQ `≤ -4 dB` 감쇄, `body_peak_db_delta > 0`, `leakage_type === "low_mid_wall"`, 최종 `STI ≤ 0.20`, 라우드니스 `≤ +4.0 dB` |
-| **C4** | **정재파 깊은 딥 (Mode A & B 과보정 방지)** | `800Hz` 깊은 노치(`H_rel(800) ≤ -8 dB` 사전 조건 확인), Mode A·B 양쪽 | `800Hz ±0.6 oct` 내 EQ 부스트 `≤ +1.0 dB`, 전 대역 `[-6.0, +3.5] dB`, `roomNormTrim` 후 `250Hz–4kHz` RMS 편차 `≤ ±0.5 dB` |
-| **C5** | **방음 우수 vs 심각 누출 분별 + 폭주 방지** | `+1 dB`(우수) vs `+15 dB`(심각) vs `+8 dB`·Mode A 상담실 | 우수: `A+` · `minimal` · 과도 부스트 없음 / 심각: 배치 팁 · **ΔSTI ≥ 0.12** / 전 케이스 라우드니스 `≤ +4.0 dB` (95/95 폭주 0건) |
-| **C6** | **다축 A/B 선호 튜닝 · 실시간 등급 갱신 · 보안 클램프** | 6종 가상 원장님(단축 4 + 다축 2) 3라운드 + 경계선 치과 `harsh` 탭 `rescoreProfile` + 악의적 JSON 퍼징 6종 | 3라운드 내 목표 축 오차 `≤ 0.25`, 튜닝 시 `estimated_sti_after`/`privacy_grade` 즉시 재계산, 역순 EQ·위조 enum·등급 불일치 등 `clampCalibrationProfile` 6/6 차단 |
-| **C7** | **권한·롤백·WS 안전성 & E2E** | Backend `pytest` + Playwright E2E | `Solo` Mode B 차단(`plan_forbidden`), `expired` 신규 측정 차단, 롤백·초기화 정상, WS 단절 시 120s TTL·마이크 즉시 해제·이전 재생 복원, 오프라인 PWA 재부팅 후 EQ 유지 |
+| **A0** | **DSP · 계측 정합성 & 가드** | LTASS 스펙트럼, Mode B 지터(`0–3s`)·비정상 소음, `refDual` 리드 무음(`0/100/300ms`), `420ms` BT, 무신호 노이즈, `NaN` 오프셋, 무음 배경 | LTASS 15밴드 오차 `≤ ±1 dB`, 리드인 변동 `≤ 1.5 dB`, `refDual` 지연 오차 `0 ms`, 무신호 PMR 거부(`isValid === false`), `NaN`→유한 출력, 무음 `isSteady === false` |
+| **C1** | **소형 블루투스 스피커 왜곡 & 청각 안전** | `220Hz` 24dB/oct HPF + `2.2kHz` `+7dB` 공진 피크 + `160ms` 지연 + 다단 THD(`4.5/5.5/7%`) + 근접장/SPL 상한 | `2.2kHz` 잔여 피크 `≥ 3.5 dB` 감쇄(`2000Hz EQ ≤ -4 dB`), `200Hz ≤ 0 dB`, `delayMs` 오차 `≤ 3ms`, `THD > 5%` 일관 감쇄(`safe_max_volume ≤ 80`), 프로브 `≤ 70 dBA` |
+| **C2** | **유리 파티션 · 긴 잔향 복도 (Mode B 2단계)** | 합성 RIR $RT_{60} = 1.1\text{s}$(근접장 DRR 시나리오 포함) + 문틈 고역 투과(`1.2–3.5kHz`) + 폰 스피커 250Hz 롤오프 + `counseling_speech.mp3` | $RT_{60}$ 오차 `≤ ±15%`, `wet_scale ≤ 0.72`, `ceiling_hz_delta > 0`, **BS.1770 `ΔL_K ≤ +4.0 LU`**, 최종 `PI ≤ 0.20 (A+)` & **ΔPI ≥ 0.05**, 실음성 SII `≥ 0.05` 개선 |
+| **C3** | **석고 가벽 · 저중역 부밍 방 (Mode B 2단계)** | `350Hz` `+8dB` 룸 공진 + 저중역(`250–900Hz`) 벽 투과 + **폰 250Hz −20 dB 롤오프** | 2단계 참조로 롤오프 상쇄 → `leakage_type === "low_mid_wall"` 정확 분류, `360Hz` EQ `≤ -4 dB`, `body_peak_db_delta > 0`, `PI ≤ 0.20`, `ΔL_K ≤ +4.0 LU` |
+| **C4** | **정재파 깊은 딥 (Mode A & B 과보정 방지)** | `800Hz` 깊은 노치(`H_rel(800) ≤ -8 dB`), Mode A·B 양쪽 | `800Hz ±0.6 oct` 내 EQ 부스트 `≤ +1.0 dB`, 전 대역 `[-6.0, +3.5] dB`, `roomNormTrim` 후 대역 라우드니스 편차 `≤ ±0.5 dB` |
+| **C5** | **방음 우수 vs 심각 누출 분별 + 폭주 방지** | `+1 dB`(우수) vs `+15 dB`(심각) vs `+8 dB`·Mode A 상담실 | 우수: `A+` · `minimal` · 유령 누출 0건 / 심각: 배치 팁 · **ΔPI ≥ 0.12** / 전 케이스 `ΔL_K ≤ +4.0 LU` |
+| **C6** | **다축 양방향 A/B 선호 튜닝 · 보안 클램프** | 6종 가상 원장님(단축 4 + 다축 2, `(0.6,-0.6,0.6)` 포함) 3라운드 + `rescoreProfile` + 악의적 JSON 퍼징 6종 | 축별 독립 $\eta$로 3라운드 내 목표 축 오차 **`≤ 0.25`** 달성, `ΔL_K ≤ +4.0 LU` 유지, `clampCalibrationProfile` 6/6 차단 |
+| **C7** | **권한·세션 보안·롤백·WS 안전성 & E2E** | Backend `pytest` + Playwright E2E | `Solo` Mode B 차단, 타 소켓 세션 하이재킹 차단, `PUT` draft 해시 검증, `DELETE` 후 롤백 부활 불가, 측정 리스/튜닝 드래프트 분리, 현장 PIN·VAD 점유 중단·15s 폰 grace E2E 통과 |
 
 ---
 
-## 9. 단계별 구현 로드맵
+## 9. 단계별 구현 로드맵 (P0 → P2 개정 반영)
 
-설계서 리뷰 확정 후 아래 5단계 순서로 구현 및 검증합니다.
-
-1. **Step 1 — 순수 음향 DSP & STI 최적화 코어 + 합성 벤치마크 (C1–C6)**:
-   - `biquadMath.ts` 공통 추출 + `probeGenerator.ts`, `roomAnalyzer.ts`, `stiSolver.ts`, `preferenceTuner.ts` 작성.
-   - `frontend/tests/calibration_benchmark/`로 C1–C6 정량 통과 확인.
-2. **Step 2 — `CloudMaskEngine` 풀 어쿠스틱 통합**:
-   - `SpaceMasker.setRoomOffsets()`, `PianoGenerator.setRoomReverbScale()`, `CloudMaskEngine` 6밴드 `roomEq` + `roomNormTrim` + Before/After 클릭 없는 크로스페이드 + `RoomCalibrator` & `room-calibration.worker.ts` 연결.
-3. **Step 3 — 백엔드 스키마·권한·REST·WS 세션 릴레이**:
-   - Alembic `0003_zone_calibration.py`, `plans.py` 계층형 권한(`room_calibration_basic/dual`), `dto.py`/`serializers.py`, REST 4종(`PUT/PATCH/POST rollback/DELETE`), `ws/manager.py` 세션 릴레이 + `pytest` 스위트 통과.
-4. **Step 4 — 프론트엔드 원격 마법사·리포트·키오스크 UI & i18n**:
-   - `/app` 존 카드 내 캘리브레이션 마법사(Mode A/B), `LTASSProbePlayer`, 20초 A/B 선호 튜닝, Before/After 청음 토글, 상세 리포트(등급·팁·롤백).
-   - `/kiosk` 1탭 직원 승인 배너, 숨김 패널 단독 실행, 안심 배지 업데이트 및 `ko.json`/`en.json` 반영.
-5. **Step 5 — 통합 E2E 검증 (C7) & 최종 안정화**:
-   - 기존 백엔드 `pytest` + 프론트엔드 `e2e_smoke.py` + `voice_ai_benchmark` 회귀 없음 확인 및 C7 신규 E2E 통과.
+1. **Step 1 — 청각 안전 · 세션 수명 · 핫마이크 차단 (P0)**: `RoomCalibrator` SPL `≤ 70 dBA` 하드캡 + `T=6s` 테이퍼 스윕 + 다단 THD(5% 단일화), 측정 리스(로컬 워치독) / 튜닝 드래프트 분리, 현장 직원 PIN/2s 롱프레스 + 전체화면 측정 오버레이 + 배경 첫 2s VAD 점유 중단.
+2. **Step 2 — Mode B 2단계 참조 측정 & 모바일 프로토콜 (P0)**: `LTASSProbePlayer` 제스처 언락 + 로컬 카운트다운 + 선두 처프 마커, 1m 기준 참조 + 상담실 투과 2단계 $TL(f)$ 산출, 직전/직후 동시 배경 + 동일 추정량, 폰 WS 15s grace.
+3. **Step 3 — 솔버 · EQ · PreferenceTuner · 백엔드 보안 정교화 (P1)**: BS.1770 `ΔL_K ≤ +4.0 LU` 하드 제약, `H_rel(200)` 연속 테이퍼 + QP 6-band EQ, 양방향 축별 `PreferenceTuner`, `MicBroker` 통합, WS `owner` 바인딩 + `START` 레이트리밋 + `PUT` draft 해시 검증 + 단방향 롤백/revision.
+4. **Step 4 — 벤치마크(A0, C1–C6) & E2E(C7) 전체 재검증**: 근접장 DRR·폰 250Hz 롤오프·세션 하이재킹·다축 `(0.6,-0.6,0.6)` 시나리오까지 100% 통과 확인.
